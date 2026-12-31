@@ -383,7 +383,7 @@ func smallClouds() map[string]smallCloud {
 				return instabox.New(instabox.Config{Account: account("instabox"), Key: key, Transport: w, TemplateID: "agent-browser"})
 			}, "metadata",
 			`{"id":"op","machineId":"vm","type":"create","state":"succeeded"}`,
-			`{"id":"vm","state":"running","runtime":{"ready":true},"deleteAt":"2000-01-01T01:05:00Z","metadata":LABELS}`,
+			`{"id":"vm","state":"running","runtime":{"ready":true},"deleteAt":"2000-01-01T01:05:00Z","vault":false,"metadata":LABELS}`,
 			`{"error":{"code":"not_found"}}`,
 			map[string]string{
 				"/v1/orgs": `{"orgs":[{"id":"a","tier":"pro"}]}`, "/v1/usage": `{"machines":0}`,

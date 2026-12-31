@@ -582,7 +582,14 @@ func NewInstabox(t testing.TB) *Cloud {
 			}
 		}
 		secs, _ := vm.body["deleteAfterSeconds"].(float64)
-		return node{"id": vm.id, "state": state, "metadata": vm.labels, "createdAt": stamp(vm.born), "deleteAt": stamp(vm.born.Add(time.Duration(secs) * time.Second)), "runtime": node{"ready": up}, "name": vm.body["name"]}
+		out := node{"id": vm.id, "state": state, "metadata": vm.labels, "createdAt": stamp(vm.born), "deleteAt": stamp(vm.born.Add(time.Duration(secs) * time.Second)), "runtime": node{"ready": up}, "name": vm.body["name"], "vault": false}
+		if asked := obj(vm.body["networkPolicy"]); asked != nil {
+			out["networkPolicy"] = maps.Clone(asked)
+		}
+		if c.Drift != nil {
+			c.Drift(out)
+		}
+		return out
 	}
 	mux.HandleFunc("GET /v1/orgs", func(w http.ResponseWriter, r *http.Request) {
 		specs := []node{{"vcpus": 4, "memMiB": 8192, "persistentDiskGiB": 20}}
