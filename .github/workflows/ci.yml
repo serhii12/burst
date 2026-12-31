@@ -74,7 +74,7 @@ jobs:
         run: >
           docker run --rm -v "$PWD:/mnt:ro"
           koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
-          -s sh .github/release/package.sh .github/release/formula.sh
+          -s sh install.sh .github/release/package.sh .github/release/formula.sh
 
   secrets:
     runs-on: ubuntu-latest

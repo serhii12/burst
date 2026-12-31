@@ -20,7 +20,7 @@ fuzz:
 	go test -run xxx -fuzz FuzzInspect -fuzztime 60s ./internal/patch
 
 shellcheck:
-	shellcheck -s sh .github/release/*.sh
+	shellcheck -s sh install.sh .github/release/*.sh
 
 # Four static binaries, outside the repo.
 dist:
@@ -33,7 +33,7 @@ dist:
 # Packs a release and checks it. It needs no secret and no network, and publishes nothing.
 release-dry-run:
 	sh .github/release/package.sh v0.0.1 "$(DIST)/dry-run"
-	go test -count=1 -run 'TestFormulaScript' ./internal/app
+	BURST_DIST="$(DIST)/dry-run" BURST_TAG=v0.0.1 go test -count=1 -run 'TestFormulaScript|TestInstallScript' ./internal/app
 
 # For the maintainer: make release VERSION=vX.Y.Z signs and pushes that one tag, which starts
 # release.yml. It never forces, never moves a tag, and wants a green main first.

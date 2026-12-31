@@ -1,13 +1,22 @@
 package app
 
 import (
+	"archive/tar"
 	"bytes"
 	"fmt"
+	"io/fs"
+	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/serhii12/burst/internal/provider/providertest"
 )
 
 // repoRoot is the top of the checkout. Tests run in the directory of their package.
@@ -20,16 +29,11 @@ func repoRoot(t *testing.T) string {
 	return root
 }
 
-// platforms lists the release targets in the order of SHA256SUMS.
-func platforms() []string {
-	return []string{"darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64"}
-}
-
 // sums writes a SHA256SUMS whose digests are easy to tell apart.
 func sums(tag string) string {
 	var b strings.Builder
-	for i, p := range platforms() {
-		fmt.Fprintf(&b, "%s  burst_%s_%s.tar.gz\n", strings.Repeat(string("abcd"[i]), 64), tag, p)
+	for i, p := range providertest.Targets() {
+		fmt.Fprintf(&b, "%s  %s\n", strings.Repeat(string("abcd"[i]), 64), providertest.AssetName(tag, p))
 	}
 	return b.String()
 }
@@ -58,7 +62,7 @@ func TestFormulaScript(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v %s", err, errs)
 	}
-	for i, p := range platforms() {
+	for i, p := range providertest.Targets() {
 		want := fmt.Sprintf("url \"https://github.com/serhii12/burst/releases/download/%s/burst_%s_%s.tar.gz\"\n      sha256 \"%s\"\n", tag, tag, p, strings.Repeat(string("abcd"[i]), 64))
 		if strings.Count(out, want) != 1 {
 			t.Errorf("no block for %s in\n%s", p, out)
@@ -170,5 +174,655 @@ func TestReleaseTarget(t *testing.T) {
 	}
 	if got := git(t, r.origin, "tag", "-l", "--format=%(refname:short) %(objecttype)"); got != "v0.10.0 commit\n"+next+" tag\nv0.9.0 commit\n" {
 		t.Errorf("the origin has %q, want one new annotated tag", got)
+	}
+}
+
+// shells returns each POSIX shell of this machine once.
+func shells(t *testing.T) []string {
+	t.Helper()
+	found := map[string]string{}
+	for _, name := range []string{"sh", "dash", "bash"} {
+		if bin, err := exec.LookPath(name); err == nil {
+			real, _ := filepath.EvalSymlinks(bin)
+			found[real] = bin
+		}
+	}
+	if len(found) == 0 {
+		t.Fatal("no shell")
+	}
+	return slices.Sorted(maps.Values(found))
+}
+
+// kit holds the tools that every laptop shares. They are written once, because macOS looks
+// at each new program for a while before it runs the first time.
+type kit struct{ base, curl, hash, shasum string }
+
+func newKit(t *testing.T) kit {
+	t.Helper()
+	dir := t.TempDir()
+	k := kit{filepath.Join(dir, "base"), filepath.Join(dir, "curl"), filepath.Join(dir, "hash"), filepath.Join(dir, "shasum")}
+	for _, d := range []string{k.base, k.curl, k.hash, k.shasum} {
+		os.Mkdir(d, 0o755)
+	}
+	for _, name := range []string{"gzip", "tar", "mktemp", "awk", "grep", "find", "chmod", "mkdir", "mv", "rm", "tr", "wc", "readlink"} {
+		wrap(t, k.base, name)
+	}
+	tool(t, k.base, "id", `[ "$1" = -u ] && echo "$FAKE_UID"`)
+	tool(t, k.base, "uname", `case $1 in -s) echo "$FAKE_OS" ;; -m) echo "$FAKE_ARCH" ;; esac`)
+	tool(t, k.base, "sysctl", `[ "$*" = "-n sysctl.proc_translated" ] && [ -n "$FAKE_ROSETTA" ] && echo "$FAKE_ROSETTA"`)
+	tool(t, k.base, "sudo", `echo sudo >>"$HOME/sudo"; exit 1`)
+	_, noSum := exec.LookPath("sha256sum")
+	_, noPerl := exec.LookPath("shasum")
+	switch {
+	case noSum != nil:
+		wrap(t, k.hash, "shasum")
+		wrap(t, k.shasum, "shasum")
+	case noPerl != nil: // a small Linux has only sha256sum
+		wrap(t, k.hash, "sha256sum")
+		tool(t, k.shasum, "shasum", `[ "$*" = "-a 256" ] && PATH='`+os.Getenv("PATH")+`' exec sha256sum`)
+	default:
+		wrap(t, k.hash, "sha256sum")
+		wrap(t, k.shasum, "shasum")
+	}
+	real, err := exec.LookPath("curl")
+	if err != nil {
+		t.Fatal("the installer needs curl, and so does its test")
+	}
+	tool(t, k.curl, "curl", fmt.Sprintf(`[ "$1" = -q ] || { echo "curl reads the config of the user" >&2; exit 99; }
+shift
+for arg in "$@"; do
+	case $arg in
+	-L | --location | --location-trusted | -k | --insecure) echo "curl got $arg" >&2; exit 99 ;;
+	https://github.com/serhii12/burst/* | %s*) ;;
+	*://*) echo "curl may not open $arg" >&2; exit 99 ;;
+	esac
+done
+echo call >>"$SITE_LOG"
+exec '%s' -q --noproxy '*' --cacert "$SITE_CA" --connect-to "github.com:443:$SITE" --connect-to "release-assets.githubusercontent.com:443:$SITE" "$@"`, providertest.AssetURL, real))
+	return k
+}
+
+func tool(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// wrap offers a tool of this machine in dir. The tool itself still gets the PATH of the
+// machine, because it can be a wrapper that looks for the next one.
+func wrap(t *testing.T, dir, name string) {
+	t.Helper()
+	bin, err := exec.LookPath(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool(t, dir, name, "PATH='"+os.Getenv("PATH")+"' exec '"+bin+`' "$@"`)
+}
+
+// laptop is one user without burst. Its PATH holds only the tools that a test allows.
+type laptop struct {
+	t               *testing.T
+	kit             kit
+	site            *providertest.Releases
+	shell           string
+	home, own, temp string // own holds tools that replace those of the kit
+	path            []string
+	env             map[string]string
+}
+
+const (
+	oldBurst = "#!/bin/sh\necho 'burst 0.0.9'\n"
+	otherUID = 65534 // stands in for root, so that no test looks at /usr/local/bin
+)
+
+// newBurst is a release that runs on every machine and names its target.
+func newBurst(target string) []byte {
+	return []byte("#!/bin/sh\n# " + target + "\necho 'burst 9.9.9'\n")
+}
+
+func newLaptop(t *testing.T, k kit, shell string) *laptop {
+	t.Helper()
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	l := &laptop{t: t, kit: k, site: providertest.NewReleases(t), shell: shell, home: filepath.Join(dir, "my home"), own: filepath.Join(dir, "own"), temp: filepath.Join(dir, "tmp")}
+	l.site.Publish("v9.9.9", newBurst)
+	for _, d := range []string{l.home, l.own, l.temp} {
+		os.Mkdir(d, 0o755)
+	}
+	uid := os.Geteuid()
+	if uid == 0 {
+		uid = otherUID
+		os.MkdirAll(l.bin(), 0o755)
+		os.Chown(l.bin(), uid, uid)
+	}
+	l.path = []string{l.own, k.base, k.curl, k.hash}
+	l.env = map[string]string{"HOME": l.home, "TMPDIR": l.temp, "SITE": l.site.Addr, "SITE_CA": l.site.CertFile, "SITE_LOG": l.log(),
+		"FAKE_UID": fmt.Sprint(uid), "FAKE_OS": "Linux", "FAKE_ARCH": "x86_64", "FAKE_ROSETTA": ""}
+	return l
+}
+
+func (l *laptop) log() string { return filepath.Join(filepath.Dir(l.temp), "curl.log") }
+
+// without takes one directory of the kit off the PATH.
+func (l *laptop) without(dir string) {
+	l.path = slices.DeleteFunc(l.path, func(d string) bool { return d == dir })
+}
+
+func (l *laptop) bin() string { return filepath.Join(l.home, ".local/bin") }
+
+func (l *laptop) tool(name, body string) { tool(l.t, l.own, name, body) }
+
+// old puts an earlier burst in place.
+func (l *laptop) old() string {
+	os.MkdirAll(l.bin(), 0o755)
+	file := filepath.Join(l.bin(), "burst")
+	os.WriteFile(file, []byte(oldBurst), 0o755)
+	if os.Geteuid() == 0 {
+		os.Chown(file, otherUID, otherUID)
+	}
+	return file
+}
+
+func (l *laptop) command(script string) *exec.Cmd {
+	cmd := exec.CommandContext(l.t.Context(), l.shell)
+	cmd.Stdin, cmd.Dir = strings.NewReader(script), l.temp
+	cmd.Env = []string{"PATH=" + strings.Join(l.path, ":")}
+	for k, v := range l.env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	return cmd
+}
+
+// install pipes the script into the shell, as the README says. It returns all output.
+func (l *laptop) install() (string, error) {
+	out, err := l.command(installer(l.t)).CombinedOutput()
+	return string(out), err
+}
+
+func (l *laptop) calls() int {
+	raw, _ := os.ReadFile(l.log())
+	return bytes.Count(raw, []byte("\n"))
+}
+
+// files lists everything below the home and the temporary directory of the laptop.
+func (l *laptop) files() []string {
+	var out []string
+	for _, root := range []string{l.home, l.temp} {
+		filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if rel, _ := filepath.Rel(root, p); rel != "." {
+				out = append(out, rel)
+			}
+			return err
+		})
+	}
+	return out
+}
+
+func installer(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func content(t *testing.T, file string) string {
+	t.Helper()
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestInstallScript(t *testing.T) {
+	t.Parallel()
+	k := newKit(t)
+	for _, shell := range shells(t) {
+		t.Run(filepath.Base(shell), func(t *testing.T) {
+			t.Parallel()
+			t.Run("good", func(t *testing.T) { t.Parallel(); goodInstalls(t, k, shell) })
+			t.Run("bad", func(t *testing.T) { t.Parallel(); badInstalls(t, k, shell) })
+			t.Run("cut off", func(t *testing.T) { t.Parallel(); cutInstalls(t, k, shell) })
+			t.Run("stopped", func(t *testing.T) { t.Parallel(); stoppedInstall(t, k, shell) })
+		})
+	}
+	if dist := os.Getenv("BURST_DIST"); dist != "" {
+		t.Run("real", func(t *testing.T) { t.Parallel(); realInstall(t, k, dist, os.Getenv("BURST_TAG")) })
+	}
+}
+
+func goodInstalls(t *testing.T, k kit, shell string) {
+	for _, tt := range []struct{ name, os, arch, rosetta, want string }{
+		{"mac arm64", "Darwin", "arm64", "", "darwin_arm64"},
+		{"mac amd64", "Darwin", "x86_64", "0", "darwin_amd64"},
+		{"rosetta", "Darwin", "x86_64", "1", "darwin_arm64"},
+		{"linux amd64", "Linux", "x86_64", "", "linux_amd64"},
+		{"linux amd64 with a mac answer", "Linux", "amd64", "1", "linux_amd64"},
+		{"linux arm64", "Linux", "aarch64", "", "linux_arm64"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			l := newLaptop(t, k, shell)
+			l.env["FAKE_OS"], l.env["FAKE_ARCH"], l.env["FAKE_ROSETTA"] = tt.os, tt.arch, tt.rosetta
+			rc := []string{".zshrc", ".bashrc", ".profile"}
+			for _, name := range rc {
+				os.WriteFile(filepath.Join(l.home, name), []byte("mine\n"), 0o644)
+			}
+			out, err := l.install()
+			if err != nil {
+				t.Fatalf("%v %s", err, out)
+			}
+			file := filepath.Join(l.bin(), "burst")
+			info, _ := os.Stat(file)
+			if content(t, file) != string(newBurst(tt.want)) || info.Mode().Perm() != 0o755 {
+				t.Errorf("installed %v %q", info.Mode(), content(t, file))
+			}
+			for _, want := range []string{"installed burst 9.9.9 at " + file + "\n", `  export PATH="$HOME/.local/bin:$PATH"` + "\n"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("no %q in %s", want, out)
+				}
+			}
+			if !strings.HasSuffix(out, "\nnext: burst demo\n") {
+				t.Errorf("the last line of %s", out)
+			}
+			for _, name := range rc {
+				if content(t, filepath.Join(l.home, name)) != "mine\n" {
+					t.Errorf("%s has changed", name)
+				}
+			}
+			if got := l.files(); len(got) != 6 { // three rc files, .local, .local/bin and burst
+				t.Errorf("left %v", got)
+			}
+			name := "burst_v9.9.9_" + tt.want + ".tar.gz"
+			want := []string{"github.com/serhii12/burst/releases/latest"}
+			for _, f := range []string{"SHA256SUMS", name} {
+				want = append(want, "github.com/serhii12/burst/releases/download/v9.9.9/"+f, "release-assets.githubusercontent.com/github-production-release-asset/1/"+f)
+			}
+			if got := l.site.Requests(); !slices.Equal(got, want) {
+				t.Errorf("requests %v", got)
+			}
+		})
+	}
+	t.Run("pinned version", func(t *testing.T) {
+		t.Parallel()
+		l := newLaptop(t, k, shell)
+		l.site.Publish("v9.9.8", newBurst)
+		l.site.Latest = "v9.9.9"
+		l.env["BURST_VERSION"] = "v9.9.8"
+		if out, err := l.install(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		for _, r := range l.site.Requests() {
+			if strings.HasSuffix(r, "/latest") {
+				t.Error("asked for the latest release")
+			}
+		}
+	})
+	t.Run("answer without a redirect", func(t *testing.T) {
+		t.Parallel()
+		l := newLaptop(t, k, shell)
+		l.site.Hook = func(w http.ResponseWriter, r *http.Request) bool {
+			body := l.site.Files[filepath.Base(r.URL.Path)]
+			if body != nil {
+				w.Write(body)
+			}
+			return body != nil
+		}
+		if out, err := l.install(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+	})
+	t.Run("replaces an old one on the PATH", func(t *testing.T) {
+		t.Parallel()
+		l := newLaptop(t, k, shell)
+		file := l.old()
+		l.path = append(l.path, l.bin())
+		out, err := l.install()
+		if err != nil || content(t, file) != string(newBurst("linux_amd64")) || strings.Contains(out, "export PATH") || strings.Contains(out, "careful") {
+			t.Errorf("%v %s", err, out)
+		}
+	})
+	t.Run("another one comes first", func(t *testing.T) {
+		t.Parallel()
+		l := newLaptop(t, k, shell)
+		l.old()
+		l.tool("burst", "echo other")
+		l.path = append(l.path, l.bin())
+		if out, err := l.install(); err != nil || !strings.Contains(out, "careful: "+l.own+"/burst comes first") {
+			t.Errorf("%v %s", err, out)
+		}
+	})
+	t.Run("only shasum", func(t *testing.T) {
+		t.Parallel()
+		l := newLaptop(t, k, shell)
+		l.without(k.hash)
+		l.path = append(l.path, k.shasum)
+		if out, err := l.install(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+	})
+}
+
+// badInstalls keeps an old burst in place each time. It must survive byte for byte.
+func badInstalls(t *testing.T, k kit, shell string) {
+	members := func() []providertest.Member { return providertest.ReleaseMembers(newBurst("linux_amd64")) }
+	const asset = "burst_v9.9.9_linux_amd64.tar.gz"
+	pack := func(change func([]providertest.Member) []providertest.Member) func(*laptop) {
+		return func(l *laptop) {
+			l.site.Files[asset] = providertest.Gzip(providertest.Tar(change(members())...))
+			l.site.Sum("v9.9.9")
+		}
+	}
+	redirect := func(suffix string, to ...string) func(*laptop) {
+		return func(l *laptop) {
+			l.site.Hook = func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Host != "github.com" || !strings.HasSuffix(r.URL.Path, suffix) {
+					return false
+				}
+				w.Header()["Location"] = to
+				w.WriteHeader(302)
+				return true
+			}
+		}
+	}
+	rewrite := func(change func(string) string) func(*laptop) {
+		return func(l *laptop) {
+			l.site.Files["SHA256SUMS"] = []byte(change(string(l.site.Files["SHA256SUMS"])))
+		}
+	}
+	answer := func(suffix string, reply func(w http.ResponseWriter)) func(*laptop) {
+		return func(l *laptop) {
+			l.site.Hook = func(w http.ResponseWriter, r *http.Request) bool {
+				if !strings.HasSuffix(r.URL.Path, suffix) {
+					return false
+				}
+				reply(w)
+				return true
+			}
+		}
+	}
+	endless := func(size int) func(w http.ResponseWriter) {
+		return func(w http.ResponseWriter) {
+			chunk := bytes.Repeat([]byte("x"), 64<<10)
+			for sent := 0; sent <= size; sent += len(chunk) {
+				w.Write(chunk)
+				http.NewResponseController(w).Flush() // chunked, so without a length
+			}
+		}
+	}
+	const good, page = providertest.AssetURL + "1/x", "https://github.com/serhii12/burst/releases"
+	type attempt struct {
+		spoil    func(l *laptop)
+		want     string // in the output
+		requests int    // at most
+	}
+	cases := map[string]attempt{
+		"no release":              {func(l *laptop) { l.site.Latest = "" }, "no release is published yet", 1},
+		"no repo":                 {answer("/latest", func(w http.ResponseWriter) { w.WriteHeader(404) }), "no release is published yet", 1},
+		"latest without redirect": {answer("/latest", func(w http.ResponseWriter) { w.WriteHeader(200) }), "HTTP 200", 1},
+		"latest elsewhere":        {redirect("/latest", "https://evil.example/serhii12/burst/releases/tag/v9.9.9"), "unexpected", 1},
+		"latest of another repo":  {redirect("/latest", "https://github.com/serhii12/burst2/releases/tag/v9.9.9"), "unexpected", 1},
+		"latest is a prerelease":  {redirect("/latest", page+"/tag/v9.9.9-rc1"), "unexpected tag", 1},
+		"latest is a path":        {redirect("/latest", page+"/tag/../../x"), "unexpected tag", 1},
+		"latest twice":            {redirect("/latest", page+"/tag/v9.9.9", page+"/tag/v9.9.8"), "didn't say", 1},
+
+		"redirect to http":         {redirect(asset, "http://release-assets.githubusercontent.com/github-production-release-asset/1/x"), "somewhere unexpected", 4},
+		"redirect elsewhere":       {redirect(asset, "https://evil.example/github-production-release-asset/1/x"), "somewhere unexpected", 4},
+		"redirect to raw":          {redirect(asset, "https://raw.githubusercontent.com/github-production-release-asset/1/x"), "somewhere unexpected", 4},
+		"redirect with a port":     {redirect(asset, "https://release-assets.githubusercontent.com:444/github-production-release-asset/1/x"), "somewhere unexpected", 4},
+		"redirect with a user":     {redirect(asset, "https://release-assets.githubusercontent.com@evil.example/github-production-release-asset/1/x"), "somewhere unexpected", 4},
+		"redirect to a wrong path": {redirect(asset, "https://release-assets.githubusercontent.com/other/1/x"), "somewhere unexpected", 4},
+		"redirect with dots":       {redirect(asset, providertest.AssetURL+"../other/x"), "somewhere unexpected", 4},
+		"redirect with %2e":        {redirect(asset, providertest.AssetURL+"%2e%2e/other/x"), "somewhere unexpected", 4},
+		"redirect with #":          {redirect(asset, good+"#x"), "somewhere unexpected", 4},
+		"redirect with backslash":  {redirect(asset, good+`\x`), "somewhere unexpected", 4},
+		"redirect with a space":    {redirect(asset, good+" x"), "somewhere unexpected", 4},
+		"redirect twice":           {redirect(asset, good, good), "nowhere", 4},
+		"redirect to nothing":      {redirect(asset), "nowhere", 4},
+		"redirect again": {answer("/1/"+asset, func(w http.ResponseWriter) {
+			w.Header().Set("Location", good)
+			w.WriteHeader(302)
+		}), "HTTP 302", 5},
+		"part of a file":  {answer("/1/"+asset, func(w http.ResponseWriter) { w.WriteHeader(206) }), "HTTP 206", 5},
+		"moved for ever":  {answer(asset, func(w http.ResponseWriter) { w.Header().Set("Location", good); w.WriteHeader(301) }), "HTTP 301", 4},
+		"asset is gone":   {func(l *laptop) { delete(l.site.Files, asset) }, "HTTP 404", 4},
+		"sums are gone":   {func(l *laptop) { delete(l.site.Files, "SHA256SUMS") }, "HTTP 404", 2},
+		"sums too large":  {answer("/1/SHA256SUMS", endless(4096)), "", 3},
+		"asset too large": {answer("/1/"+asset, endless(32<<20)), "", 5},
+		"too large for an old curl": {func(l *laptop) {
+			// Before 8.4, curl looked only at Content-Length.
+			l.tool("curl", `for arg; do
+	shift
+	case $arg in
+	--max-filesize) skip=1 ;;
+	*) if [ -n "$skip" ]; then skip=; else set -- "$@" "$arg"; fi ;;
+	esac
+done
+exec '`+l.kit.curl+`/curl' "$@"`)
+			answer("/1/SHA256SUMS", endless(4096))(l)
+		}, "is larger than 4096 bytes", 3},
+		"cut in the middle": {answer("/1/"+asset, func(w http.ResponseWriter) {
+			w.Header().Set("Content-Length", "1000")
+			w.Write([]byte("half"))
+			panic(http.ErrAbortHandler)
+		}), "failed", 5},
+
+		"wrong digest":   {rewrite(swapDigests), "checksum mismatch", 5},
+		"sums lack one":  {rewrite(func(s string) string { return strings.Join(strings.SplitAfter(s, "\n")[:3], "") }), "not valid", 3},
+		"sums with more": {rewrite(func(s string) string { return s + strings.SplitAfter(s, "\n")[0] }), "not valid", 3},
+		"sums doubled": {rewrite(func(s string) string {
+			r := strings.SplitAfter(s, "\n")
+			return r[0] + r[1] + r[2] + r[2]
+		}), "not valid", 3},
+		"sums of another tag":  {rewrite(func(s string) string { return strings.ReplaceAll(s, "v9.9.9", "v9.9.8") }), "not valid", 3},
+		"sums with 63 digits":  {rewrite(func(s string) string { return s[1:] }), "not valid", 3},
+		"sums in upper case":   {rewrite(strings.ToUpper), "not valid", 3},
+		"sums with CR":         {rewrite(func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }), "not valid", 3},
+		"sums with NUL":        {rewrite(func(s string) string { return s[:9] + "\x00" + s[9:] }), "not valid", 3},
+		"sums without the end": {rewrite(func(s string) string { return strings.TrimSuffix(s, "\n") }), "not valid", 3},
+		"sums are empty":       {rewrite(func(string) string { return " " }), "not valid", 3},
+
+		"no gzip": {func(l *laptop) { l.site.Files[asset] = []byte("plain"); l.site.Sum("v9.9.9") }, "damaged", 5},
+		"broken gzip": {func(l *laptop) {
+			raw := l.site.Files[asset]
+			raw[len(raw)-6] ^= 1
+			l.site.Sum("v9.9.9")
+		}, "damaged", 5},
+		"text after the gzip": {func(l *laptop) { l.site.Files[asset] = append(l.site.Files[asset], "tail"...); l.site.Sum("v9.9.9") }, "damaged", 5},
+		"one file more":       {pack(func(m []providertest.Member) []providertest.Member { x := m[2]; x.Name = "x"; return append(m, x) }), "unexpected files", 5},
+		"one file less":       {pack(func(m []providertest.Member) []providertest.Member { return m[:2] }), "unexpected files", 5},
+		"other order":         {pack(func(m []providertest.Member) []providertest.Member { m[0], m[1] = m[1], m[0]; return m }), "unexpected files", 5},
+		"path escape":         {pack(func(m []providertest.Member) []providertest.Member { m[2].Name = "../README.md"; return m }), "unexpected files", 5},
+		"symlink": {pack(func(m []providertest.Member) []providertest.Member {
+			m[0].Header, m[0].Body = tar.Header{Name: "burst", Typeflag: tar.TypeSymlink, Linkname: "/bin/sh", Format: tar.FormatUSTAR}, ""
+			return m
+		}), "more than regular files", 5},
+		"fifo": {pack(func(m []providertest.Member) []providertest.Member {
+			m[1].Header, m[1].Body = tar.Header{Name: "LICENSE", Typeflag: tar.TypeFifo, Format: tar.FormatUSTAR}, ""
+			return m
+		}), "more than regular files", 5},
+		"hard link": {pack(func(m []providertest.Member) []providertest.Member {
+			m[2].Header, m[2].Body = tar.Header{Name: "README.md", Typeflag: tar.TypeLink, Linkname: "LICENSE", Format: tar.FormatUSTAR}, ""
+			return m
+		}), "more than regular files", 5},
+		"empty binary": {pack(func([]providertest.Member) []providertest.Member { return providertest.ReleaseMembers(nil) }), "wrong size", 5},
+		"binary that can't run": {pack(func([]providertest.Member) []providertest.Member {
+			return providertest.ReleaseMembers([]byte("#!/nonexistent/loader\n"))
+		}), "doesn't run", 5},
+		"binary that fails": {pack(func([]providertest.Member) []providertest.Member {
+			return providertest.ReleaseMembers([]byte("#!/bin/sh\nexit 126\n"))
+		}), "doesn't run", 5},
+
+		"no hash tool":        {func(l *laptop) { l.without(k.hash) }, "neither sha256sum nor shasum", 0},
+		"broken hash tool":    {func(l *laptop) { l.tool("sha256sum", "exit 1") }, "hash tool failed", 3},
+		"silent hash tool":    {func(l *laptop) { l.tool("sha256sum", ":") }, "hash tool failed", 3},
+		"no curl":             {func(l *laptop) { l.without(k.curl) }, "no curl", 0},
+		"other system":        {func(l *laptop) { l.env["FAKE_OS"] = "FreeBSD" }, "macOS and Linux only", 0},
+		"other processor":     {func(l *laptop) { l.env["FAKE_ARCH"] = "riscv64" }, "no build for this processor", 0},
+		"empty HOME":          {func(l *laptop) { l.env["HOME"] = "" }, "absolute path", 0},
+		"relative HOME":       {func(l *laptop) { l.env["HOME"] = "home" }, "absolute path", 0},
+		"HOME with dots":      {func(l *laptop) { l.env["HOME"] = l.home + "/../x" }, "'..'", 0},
+		"HOME with a line":    {func(l *laptop) { l.env["HOME"] = l.home + "\nx" }, "control character", 0},
+		"open to a group":     {func(l *laptop) { os.Chmod(l.bin(), 0o775) }, "your own directory", 0},
+		"open to all":         {func(l *laptop) { os.Chmod(l.bin(), 0o757) }, "your own directory", 0},
+		"dir of another user": {func(l *laptop) { l.env["FAKE_UID"] = "4242" }, "your own directory", 0},
+	}
+	for _, tag := range append(hostileTags(), "") {
+		cases[fmt.Sprintf("version %q", tag)] = attempt{func(l *laptop) { l.env["BURST_VERSION"] = tag }, "BURST_VERSION must look like", 0}
+	}
+	for name, tt := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := newLaptop(t, k, shell)
+			file := l.old()
+			tt.spoil(l)
+			had := l.files()
+			out, err := l.install()
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || !strings.Contains(out, tt.want) {
+				t.Errorf("%v, want exit 1 with %q\n%s", err, tt.want, out)
+			}
+			if n := l.calls(); n > tt.requests {
+				t.Errorf("%d requests, want at most %d", n, tt.requests)
+			}
+			if content(t, file) != oldBurst {
+				t.Error("the old burst has changed")
+			}
+			if got := l.files(); !slices.Equal(got, had) {
+				t.Errorf("left %v, had %v", got, had)
+			}
+			if strings.Contains(out, "sig=secret") {
+				t.Errorf("shows a signed URL: %s", out)
+			}
+		})
+	}
+
+	// These have something else than a regular file where burst goes.
+	for name, tt := range map[string]struct {
+		put  func(file string)
+		want string
+	}{
+		"symlink":       {func(f string) { os.Symlink("/bin/sh", f) }, "is a symlink; refusing to replace"},
+		"dangling link": {func(f string) { os.Symlink("/nowhere", f) }, "is a symlink; refusing to replace"},
+		"homebrew":      {func(f string) { os.Symlink("../Cellar/burst/1.0.0/bin/burst", f) }, "run: brew upgrade burst"},
+		"homebrew opt":  {func(f string) { os.Symlink("/opt/homebrew/opt/burst/bin/burst", f) }, "run: brew upgrade burst"},
+		"own opt":       {func(f string) { os.Symlink("/opt/burst/bin/burst", f) }, "is a symlink; refusing to replace"},
+		"directory":     {func(f string) { os.Mkdir(f, 0o755) }, "not a regular file"},
+		"fifo":          {func(f string) { syscall.Mkfifo(f, 0o600) }, "not a regular file"},
+	} {
+		t.Run("target is a "+name, func(t *testing.T) {
+			t.Parallel()
+			l := newLaptop(t, k, shell)
+			file := l.old()
+			os.Remove(file)
+			tt.put(file)
+			before, _ := os.Lstat(file)
+			out, err := l.install()
+			after, _ := os.Lstat(file)
+			if err == nil || !strings.Contains(out, tt.want) || l.calls() != 0 || !os.SameFile(before, after) || len(l.files()) != 3 {
+				t.Errorf("%v %v %s", err, l.files(), out)
+			}
+		})
+	}
+	t.Run("directory is a symlink", func(t *testing.T) {
+		t.Parallel()
+		l := newLaptop(t, k, shell)
+		os.RemoveAll(filepath.Join(l.home, ".local"))
+		os.Mkdir(filepath.Join(l.home, ".local"), 0o755)
+		os.Symlink(l.temp, l.bin())
+		if out, err := l.install(); err == nil || !strings.Contains(out, "is a symlink") || l.calls() != 0 {
+			t.Errorf("%v %s", err, out)
+		}
+	})
+}
+
+// swapDigests gives each archive the digest of another one.
+func swapDigests(s string) string {
+	rows := strings.SplitAfter(s, "\n")[:4]
+	out := ""
+	for i, row := range rows {
+		out += rows[(i+1)%4][:64] + row[64:]
+	}
+	return out
+}
+
+// cutInstalls runs the first part of the script, as a broken download would.
+func cutInstalls(t *testing.T, k kit, shell string) {
+	l := newLaptop(t, k, shell)
+	script := installer(t)
+	const last = "main \"$@\"\n"
+	if !strings.HasSuffix(script, "}\n\n"+last) || strings.Count(script, last) != 1 {
+		t.Fatal("the last line must be the only one that starts anything")
+	}
+	had := l.files()
+	body := len(script) - len(last)
+	for i := 1; i <= 20; i++ {
+		out, _ := l.command(script[:body*i/20]).CombinedOutput()
+		if got := l.files(); !slices.Equal(got, had) || l.calls() != 0 {
+			t.Fatalf("%d of %d bytes left %v after %d requests: %s", body*i/20, len(script), got, l.calls(), out)
+		}
+	}
+}
+
+// stoppedInstall sends the signal of Ctrl-C while the archive is on its way.
+func stoppedInstall(t *testing.T, k kit, shell string) {
+	l := newLaptop(t, k, shell)
+	file := l.old()
+	had := l.files()
+	started := make(chan struct{})
+	l.site.Hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasSuffix(r.URL.Path, "/1/burst_v9.9.9_linux_amd64.tar.gz") {
+			return false
+		}
+		w.Header().Set("Content-Length", "1000")
+		w.Write([]byte("half"))
+		http.NewResponseController(w).Flush()
+		close(started)
+		<-r.Context().Done()
+		return true
+	}
+	cmd := l.command(installer(t))
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(30 * time.Second):
+		t.Error("no download has started")
+	}
+	syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
+	err := cmd.Wait()
+	if got := l.files(); err == nil || !slices.Equal(got, had) || content(t, file) != oldBurst {
+		t.Errorf("%v left %v %s", err, got, out.String())
+	}
+}
+
+// realInstall takes the archives that a release is about to publish, on the real platform.
+func realInstall(t *testing.T, k kit, dist, tag string) {
+	for _, shell := range shells(t) {
+		l := newLaptop(t, k, shell)
+		l.site.Latest = tag
+		clear(l.site.Files)
+		l.site.Files["SHA256SUMS"] = []byte(content(t, filepath.Join(dist, "SHA256SUMS")))
+		for _, target := range providertest.Targets() {
+			name := providertest.AssetName(tag, target)
+			l.site.Files[name] = []byte(content(t, filepath.Join(dist, name)))
+		}
+		wrap(t, l.own, "uname")
+		if _, err := exec.LookPath("sysctl"); err == nil {
+			wrap(t, l.own, "sysctl")
+		}
+		out, err := l.install()
+		if err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		got, err := exec.Command(filepath.Join(l.bin(), "burst"), "version").Output()
+		if want := "burst " + strings.TrimPrefix(tag, "v") + "\n"; err != nil || string(got) != want {
+			t.Errorf("%s: installed %q, want %q (%v)", shell, got, want, err)
+		}
 	}
 }
