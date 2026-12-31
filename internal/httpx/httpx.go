@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -335,9 +336,11 @@ func timing(from http.Header) http.Header {
 		kept.Set("Date", t.UTC().Format(http.TimeFormat))
 	}
 	after := strings.TrimSpace(from.Get("Retry-After"))
-	if n, err := strconv.ParseUint(after, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
-		if n > 0 {
-			kept.Set("Retry-After", strconv.FormatUint(min(n, uint64(maxWait/time.Second)), 10))
+	if s, err := strconv.ParseFloat(after, 64); err == nil && !math.IsInf(s, 0) || errors.Is(err, strconv.ErrRange) {
+		if s > 0 { // false for NaN
+			// Whole milliseconds, because a long fraction could spell a key of digits.
+			s = max(1, math.Round(min(s, maxWait.Seconds())*1000)) / 1000
+			kept.Set("Retry-After", strconv.FormatFloat(s, 'f', -1, 64))
 		}
 	} else if t, err := http.ParseTime(after); err == nil {
 		kept.Set("Retry-After", t.UTC().Format(http.TimeFormat))
