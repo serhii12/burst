@@ -282,9 +282,9 @@ func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Respons
 	if c.auth != nil && !r.NoAuth {
 		c.auth(req.Header)
 	}
-	if keyed := req.Header["Idempotency-Key"] != nil || req.Header["X-Idempotency-Key"] != nil; keyed && size == 0 && !r.Replay {
-		// No body at all counts as one that can be rewound. Only here, because an opaque one goes
-		// out in chunks, and a store behind a signed URL refuses an empty file like that.
+	if size == 0 && !r.Replay && resends(req) {
+		// Only here, because an opaque body of a PUT or a POST goes out in chunks, and a store
+		// behind a signed URL refuses an empty file like that. A GET still announces no body.
 		req.Body = io.NopCloser(struct{ io.Reader }{http.NoBody})
 	}
 	release, err := c.turn(ctx, r.Cleanup)
@@ -311,6 +311,18 @@ func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Respons
 	}
 	resp.Body = &pacedBody{ReadCloser: resp.Body, release: sync.OnceFunc(release)}
 	return resp, nil
+}
+
+// resends reports whether net/http may send req, which has no body, twice by itself. For that
+// it wants only the name of the key in the header, so one without a value counts too.
+func resends(req *http.Request) bool {
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+		return true
+	}
+	_, keyed := req.Header["Idempotency-Key"]
+	_, extended := req.Header["X-Idempotency-Key"]
+	return keyed || extended
 }
 
 // turn waits for the Pacer. The check of ctx has the last word, because it may

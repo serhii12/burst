@@ -344,8 +344,8 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 		return obs, err
 	}
 	obs.Ref.ID, err = l.name(e.op, ref.ID, m)
-	if err == nil && ref.DeleteOp != "" {
-		err = named("delete", ref.ID, obs.Ref.ID)
+	if err == nil {
+		err = named(e.op, ref.ID, obs.Ref.ID)
 	}
 	if err != nil {
 		return obs, err

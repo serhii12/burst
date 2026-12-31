@@ -757,16 +757,15 @@ func TestInspectNamesTheReply(t *testing.T) {
 			"sfo/vm_x": func(m node) { m["vm_id"], m["region"] = "vm_x", "sfo" },
 		} {
 			c.change = change
-			obs, err := a.Inspect(t.Context(), provider.Ref{ID: ref.ID, DeleteOp: destroyed})
-			providertest.RefusesReply(t, "a deletion", named, obs, err)
-			if f := provider.AsFault(err); f == nil || f.Status != 200 || f.Outage() {
-				t.Errorf("%q: looks like no reply at all: %+v", named, f)
-			}
-			if obs.Owner != (provider.Owner{}) {
-				t.Errorf("%q: hands on the owner of another machine", named)
-			}
-			if obs, _ := a.Inspect(t.Context(), ref); obs.Ref.ID != named {
-				t.Errorf("%q: hands on %q", named, obs.Ref.ID)
+			for about, asked := range map[string]provider.Ref{"a machine": ref, "a deletion": {ID: ref.ID, DeleteOp: destroyed}} {
+				obs, err := a.Inspect(t.Context(), asked)
+				providertest.RefusesReply(t, about, named, obs, err)
+				if f := provider.AsFault(err); f == nil || f.Status != 200 || f.Outage() {
+					t.Errorf("%s, %q: looks like no reply at all: %+v", about, named, f)
+				}
+				if obs.Phase != provider.PhaseUnknown || obs.Owner != (provider.Owner{}) {
+					t.Errorf("%s, %q: hands on the state of another machine: %+v", about, named, obs)
+				}
 			}
 		}
 		for _, id := range []string{"a/b", "..", "a b", "a\n"} {

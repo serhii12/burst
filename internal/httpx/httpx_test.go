@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -207,9 +208,15 @@ func TestParseRetryAfter(t *testing.T) {
 	}
 }
 
-// TestCreateIsOnePostOnTheWire uses the real transport. It resends a POST with an
-// Idempotency-Key by itself when a kept connection dies, unless the body is opaque.
-func TestCreateIsOnePostOnTheWire(t *testing.T) {
+// TestOneRequestOnTheWire uses the real transport. It resends a GET, or a POST with an
+// Idempotency-Key, by itself when a kept connection dies, unless the body is opaque.
+func TestOneRequestOnTheWire(t *testing.T) {
+	keyed := func(key []string, fill func(*Req)) func(*Req) {
+		return func(r *Req) {
+			r.Method, r.Header = "POST", http.Header{"idempotency-key": key}
+			fill(r)
+		}
+	}
 	kinds := map[string]func(*Req){
 		"json": func(r *Req) { r.JSON = 1 },
 		"raw":  func(r *Req) { r.Raw = []byte("1") },
@@ -219,23 +226,33 @@ func TestCreateIsOnePostOnTheWire(t *testing.T) {
 		"empty body": func(r *Req) { r.Body = strings.NewReader("") },
 		"no body":    func(*Req) {},
 	}
+	for kind, fill := range maps.Clone(kinds) {
+		kinds[kind] = keyed([]string{"k"}, fill)
+		kinds[kind+" and a key without a value"] = keyed(nil, fill)
+	}
+	for _, method := range []string{"GET", "HEAD", "OPTIONS"} {
+		kinds[method] = func(r *Req) { r.Method = method }
+	}
 	for kind, fill := range kinds {
-		want := "1"
-		if kind == "no body" || strings.HasPrefix(kind, "empty") {
-			want = ""
+		want := ""
+		if strings.HasPrefix(kind, "json") || strings.HasPrefix(kind, "raw") || strings.HasPrefix(kind, "body") {
+			want = "1"
 		}
 		for _, replay := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/replay=%v", kind, replay), func(t *testing.T) {
-				var posts atomic.Int32
+				var sent atomic.Int32
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method == http.MethodGet {
+					if r.URL.Path == "/warm" {
 						io.WriteString(w, "{}")
 						return
+					}
+					if r.Method != "POST" && (r.ContentLength != 0 || r.TransferEncoding != nil || r.Header["Content-Length"] != nil) {
+						t.Errorf("announces a body: %d %q %q", r.ContentLength, r.TransferEncoding, r.Header)
 					}
 					if got, err := io.ReadAll(r.Body); string(got) != want || err != nil {
 						t.Errorf("body %q %v", got, err)
 					}
-					if posts.Add(1) > 1 {
+					if sent.Add(1) > 1 {
 						io.WriteString(w, "{}")
 						return
 					}
@@ -252,19 +269,19 @@ func TestCreateIsOnePostOnTheWire(t *testing.T) {
 				defer srv.Close()
 				c := New(Options{BaseURL: srv.URL})
 				if _, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/warm", Replay: true}, nil, 100); err != nil {
-					t.Fatal(err) // this connection is reused by the POST
+					t.Fatal(err) // this connection is reused
 				}
-				post := Req{Method: "POST", Path: "/", Replay: replay, Header: http.Header{"Idempotency-Key": {"k"}}}
-				fill(&post)
-				_, err := c.Call(t.Context(), post, nil)
+				req := Req{Path: "/", Replay: replay}
+				fill(&req)
+				_, err := c.Call(t.Context(), req, nil)
 				if replay {
-					if err != nil || posts.Load() != 2 {
-						t.Errorf("the control run made %d posts (%v), so this test proves nothing", posts.Load(), err)
+					if err != nil || sent.Load() != 2 {
+						t.Errorf("the control run sent %d requests (%v), so this test proves nothing", sent.Load(), err)
 					}
 					return
 				}
-				if f := provider.AsFault(err); posts.Load() != 1 || f == nil || f.Effect != provider.EffectUncertain {
-					t.Errorf("%d posts, %v", posts.Load(), err)
+				if f := provider.AsFault(err); sent.Load() != 1 || f == nil || f.Effect != provider.EffectUncertain {
+					t.Errorf("sent %d times, %v", sent.Load(), err)
 				}
 			})
 		}
