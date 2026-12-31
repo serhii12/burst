@@ -131,6 +131,7 @@ func boxSize(s provider.Size) (string, machineSize, bool) {
 // Preflight checks the org, its variables, the region and the machine size.
 func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	info, e, id := provider.AccountInfo{Account: a.c.Account}, errand{op: "preflight"}, a.c.Account.AccountID
+	a.noVars.Store(false) // an old answer must not outlive a check that fails
 	if err := a.member(ctx, e); err != nil {
 		return info, err
 	}
@@ -190,6 +191,13 @@ func (a *Adapter) member(ctx context.Context, e errand) error {
 // checkVars refuses an org or a person with variables, because boxd puts them into every
 // machine and no create can keep them out. One that is added later stays unseen.
 func (a *Adapter) checkVars(ctx context.Context, e errand) error {
+	a.noVars.Store(false)
+	err := a.askVars(ctx, e)
+	a.noVars.Store(err == nil)
+	return err
+}
+
+func (a *Adapter) askVars(ctx context.Context, e errand) error {
 	for _, org := range []string{a.c.Account.AccountID, ""} {
 		for _, kind := range []string{"env", "secret"} {
 			n, err := unary(ctx, a, call{errand: e, method: listVars, lane: a.base, message: encodeVarsRequest(org, kind), replay: true}, decodeVars)
@@ -197,14 +205,12 @@ func (a *Adapter) checkVars(ctx context.Context, e errand) error {
 				return err
 			}
 			if n > 0 {
-				a.noVars.Store(false)
 				f := provider.Reject(provider.FaultConfig, name, e.op, "%d variables of the kind %q would reach every sandbox, use an org and an account without any", n, kind)
 				f.Status, f.Code = http.StatusOK, "ambient_vars"
 				return f
 			}
 		}
 	}
-	a.noVars.Store(true)
 	return nil
 }
 

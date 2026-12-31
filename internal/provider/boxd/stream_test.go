@@ -255,6 +255,23 @@ func TestAColdCollectAsksForVariables(t *testing.T) {
 		if f := provider.AsFault(call(a)); f == nil || f.Code != "ambient_vars" {
 			t.Errorf("%s after a later variable: %+v", what, f)
 		}
+		// So does one that gets no clear answer.
+		for _, broken := range []string{"ListVars", "ListOrgs"} {
+			c.vars, c.over = nil, map[string]func(request) *answer{}
+			if _, err := a.Preflight(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			c.over[broken] = func(request) *answer { return c.refuse(7, hidden, "") }
+			if _, err := a.Preflight(t.Context()); err == nil {
+				t.Fatalf("%s: a preflight without %s passed", what, broken)
+			}
+			c.over["ListVars"] = func(request) *answer { return c.refuse(7, hidden, "") }
+			c.forget()
+			if f := provider.AsFault(call(a)); f == nil || f.Code != "permission_denied" || f.Effect != provider.EffectRejected || len(c.calls("ListVars")) == 0 || len(c.calls("Exec", "FsRead", "FsWrite")) != 0 {
+				t.Errorf("%s after a recheck without %s: %+v, sent %d calls", what, broken, f, len(c.calls()))
+			}
+		}
+		c.vars, c.over = map[string][]node{"/env": {{}}}, map[string]func(request) *answer{}
 	}
 	c.forget()
 	a := c.adapter(nil)
