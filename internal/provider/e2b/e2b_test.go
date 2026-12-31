@@ -126,6 +126,9 @@ func TestOnlyTheCloudsOwn404IsGone(t *testing.T) {
 		{404, `{"code":400,"message":"x"}`, false},
 		{404, `{"code":"404","message":"x"}`, false},
 		{404, `{"message":"x"}`, false},
+		{404, `{"Code":404,"message":"x"}`, false}, {404, `{"code":404,"Message":"x"}`, false}, {404, `{"CODE":404,"MESSAGE":"x"}`, false},
+		{404, `{"code":404,"message":"x","Error_Code":"sandbox_not_found"}`, false}, {404, `{"code":404,"me\u017f\u017fage":"x"}`, false},
+		{404, "{\"code\":404,\"message\":\"\xff\"}", false}, {404, "{\"code\":404,\"message\":\"x\",\"\xff\":1}", false},
 		{404, `{}`, false}, {404, `null`, false}, {404, `[]`, false}, {404, `"gone"`, false}, {404, `404 page not found`, false}, {404, `<html></html>`, false},
 		{410, `{"code":410,"message":"gone"}`, false}, {410, `{}`, false},
 	} {
@@ -457,6 +460,34 @@ func TestShouldRetry(t *testing.T) {
 	}
 }
 
+// TestShouldRetryIsAboutCreates: the header clears a create that made no sandbox. Next to any
+// other answer it says nothing about what has happened.
+func TestShouldRetryIsAboutCreates(t *testing.T) {
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	for _, code := range []string{"sandbox_capacity_unavailable", "sandbox_placement_timeout", "sandbox_no_compatible_node", "sandbox_create_failed", "sandbox_create_refused"} {
+		body, _ := json.Marshal(providertest.E2BError(503, code))
+		says(c, 503, string(body), "Should-Retry", "true")
+		for about, call := range map[string]func() error{
+			"delete":    func() error { _, err := a.Delete(t.Context(), provider.Ref{ID: "i"}, "k"); return err },
+			"inspect":   func() error { _, err := a.Inspect(t.Context(), provider.Ref{ID: "i"}); return err },
+			"read-back": func() error { _, err := a.Inspect(t.Context(), provider.Ref{ID: "i", DeleteOp: "kill"}); return err },
+			"preflight": func() error { _, err := a.Preflight(t.Context()); return err },
+			"list": func() error {
+				for _, err := range a.List(t.Context(), pool) {
+					return err
+				}
+				return nil
+			},
+		} {
+			want(t, about+" with "+code, call(), provider.FaultRetryable, provider.EffectUncertain, code)
+		}
+		if _, err := a.Create(t.Context(), spec(t)); provider.AsFault(err).Effect != provider.EffectRejected {
+			t.Errorf("create with %s: %+v", code, err)
+		}
+	}
+}
+
 func TestControlFaults(t *testing.T) {
 	c := providertest.NewE2B(t)
 	a := adapter(t, c, nil)
@@ -540,6 +571,11 @@ func TestListNeedsAClearEnd(t *testing.T) {
 		"a row with a path":          {[]page{{total("0"), "[" + row("a/b", "") + "]"}}, "bad_row", 0},
 		"a row without metadata":     {[]page{{total("0"), `[{"sandboxID":"a","state":"running"}]`}}, "bad_row", 0},
 		"null metadata":              {[]page{{total("0"), `[{"sandboxID":"a","state":"running","metadata":null}]`}}, "bad_row", 0},
+		"loose spaces":               {[]page{{total("1"), `[ { "sandboxID" : "a" , "state" : "running" , "startedAt" : "2026-12-31T00:00:00Z" , "metadata" : { "burst.pool" : "` + pool + `" } } ]`}}, "", 1},
+		"a null label":               {[]page{{total("0"), `[{"sandboxID":"a","state":"running","metadata":{"burst.pool":"` + pool + `","a":null}}]`}}, "bad_row", 0},
+		"a null label of the pool":   {[]page{{total("1"), `[{"sandboxID":"a","state":"running","metadata":{"burst.pool":null}}]`}}, "bad_row", 0},
+		"a null label elsewhere":     {[]page{{total("2"), "[" + row("a", "") + `,{"sandboxID":"b","state":"running","metadata":{"burst.pool":"other","a":null}}]`}}, "bad_row", 0},
+		"a label with an object":     {[]page{{total("0"), `[{"sandboxID":"a","state":"running","metadata":{"a":{}}}]`}}, "bad_row", 0},
 		"metadata with a number":     {[]page{{total("0"), `[{"sandboxID":"a","state":"running","metadata":{"a":1}}]`}}, "bad_row", 0},
 		"the same row twice":         {[]page{{total("0"), "[" + row("a", "") + "," + row("a", "") + "]"}}, "repeated_row", 0},
 		"the same row on two pages":  {[]page{good, {total("0"), "[" + row("a", "") + "]"}}, "repeated_row", 1},

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/serhii12/burst/internal/httpx"
 	"github.com/serhii12/burst/internal/provider"
@@ -243,10 +244,21 @@ type errorReply struct {
 	ErrorCode *string `json:"error_code"`
 }
 
-// readError reports false for a reply that doesn't repeat its own status, which no part of
-// E2B has written.
+// readError reports false for a reply that doesn't repeat its own status in the exact form of
+// E2B. encoding/json alone would mend broken UTF-8 and take "Code" for "code".
 func readError(se *httpx.StatusError) (errorReply, bool) {
 	var e errorReply
+	var fields map[string]json.RawMessage
+	if !utf8.Valid(se.Body) || json.Unmarshal(se.Body, &fields) != nil {
+		return e, false
+	}
+	for field := range fields {
+		for _, exact := range []string{"code", "message", "error_code"} {
+			if field != exact && strings.EqualFold(field, exact) {
+				return e, false
+			}
+		}
+	}
 	err := json.Unmarshal(se.Body, &e)
 	return e, err == nil && e.Code != nil && *e.Code == se.Status && e.Message != nil
 }
@@ -296,7 +308,7 @@ func ctlFault(op string, err error) *provider.Fault {
 			if f.Code == "idempotency_in_progress" {
 				f.Kind = provider.FaultRetryable
 			}
-		case se.Status >= 500:
+		case se.Status >= 500 && op == "create":
 			refusal(se, f)
 		}
 	})
@@ -627,10 +639,28 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 }
 
 type listedSandbox struct {
-	ID        string            `json:"sandboxID"`
-	State     string            `json:"state"`
-	StartedAt time.Time         `json:"startedAt"`
-	Metadata  map[string]string `json:"metadata"`
+	ID        string     `json:"sandboxID"`
+	State     string     `json:"state"`
+	StartedAt time.Time  `json:"startedAt"`
+	Metadata  textLabels `json:"metadata"`
+}
+
+// textLabels refuses each value that is no text. encoding/json would read a null as "", and
+// such a row would count as one that is complete.
+type textLabels map[string]string
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (l *textLabels) UnmarshalJSON(b []byte) error {
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal(b, &values); err != nil {
+		return err
+	}
+	for _, v := range values {
+		if v[0] != '"' {
+			return errors.New("a label is no text")
+		}
+	}
+	return json.Unmarshal(b, (*map[string]string)(l))
 }
 
 func (r listedSandbox) phase() provider.Phase {
