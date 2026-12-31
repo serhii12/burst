@@ -559,6 +559,29 @@ func goodInstalls(t *testing.T, k kit, shell string) {
 			t.Fatalf("%v %s", err, out)
 		}
 	})
+	t.Run("many gzip headers in the data", func(t *testing.T) {
+		t.Parallel()
+		l := newLaptop(t, k, shell)
+		const header, asset = "\x1f\x8b\x08", "burst_v9.9.9_linux_amd64.tar.gz"
+		binary := string(newBurst("linux_amd64")) + "exit 0\n" + strings.Repeat(header+" ", 200)
+		var stored bytes.Buffer
+		w, _ := gzip.NewWriterLevel(&stored, gzip.NoCompression)
+		w.Write(providertest.Tar(providertest.ReleaseMembers([]byte(binary))...))
+		w.Close()
+		if n := bytes.Count(stored.Bytes(), []byte(header)); n != 201 {
+			t.Fatalf("the archive holds %d headers, want 201", n)
+		}
+		l.site.Files[asset] = stored.Bytes()
+		l.site.Sum("v9.9.9")
+		log := filepath.Join(filepath.Dir(l.temp), "gzip.log")
+		l.tool("gzip", fmt.Sprintf(`echo call >>'%s'; exec '%s/gzip' "$@"`, log, k.base))
+		if out, err := l.install(); err != nil || content(t, filepath.Join(l.bin(), "burst")) != binary {
+			t.Fatalf("%v %s", err, out)
+		}
+		if n := strings.Count(content(t, log), "\n"); n > 3 {
+			t.Errorf("ran gzip %d times, want at most 3 for any archive", n)
+		}
+	})
 	t.Run("only shasum", func(t *testing.T) {
 		t.Parallel()
 		l := newLaptop(t, k, shell)
@@ -727,9 +750,24 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 			m[2].Header, m[2].Body = tar.Header{Name: "README.md", Typeflag: tar.TypeLink, Linkname: "LICENSE", Format: tar.FormatUSTAR}, ""
 			return m
 		}), "more than regular files", 5},
-		"second gzip":         {regzip(func(raw []byte) []byte { return append(raw, raw...) }), "damaged", 5},
-		"empty gzip last":     {regzip(func(raw []byte) []byte { return append(raw, providertest.Gzip(nil)...) }), "damaged", 5},
-		"empty gzip first":    {regzip(func(raw []byte) []byte { return append(providertest.Gzip(nil), raw...) }), "damaged", 5},
+		"second gzip":        {regzip(func(raw []byte) []byte { return append(raw, raw...) }), "damaged", 5},
+		"empty gzip last":    {regzip(func(raw []byte) []byte { return append(raw, providertest.Gzip(nil)...) }), "damaged", 5},
+		"empty gzip first":   {regzip(func(raw []byte) []byte { return append(providertest.Gzip(nil), raw...) }), "damaged", 5},
+		"empty gzip between": {regzip(func(raw []byte) []byte { return slices.Concat(raw, providertest.Gzip(nil), raw) }), "damaged", 5},
+		"empty gzips around": {regzip(func(raw []byte) []byte { return slices.Concat(providertest.Gzip(nil), raw, providertest.Gzip(nil)) }), "damaged", 5},
+		"long empty gzip first": {regzip(func(raw []byte) []byte {
+			var empty bytes.Buffer
+			w := gzip.NewWriter(&empty)
+			for range 1000 {
+				w.Flush() // one more block without data
+			}
+			w.Close()
+			return append(empty.Bytes(), raw...)
+		}), "damaged", 5},
+		"gzip with a file name": {regzip(func(raw []byte) []byte {
+			raw[3] = 8
+			return slices.Concat(raw[:10], []byte("burst.tar\x00"), raw[10:])
+		}), "damaged", 5},
 		"zero after the gzip": {regzip(func(raw []byte) []byte { return append(raw, 0) }), "damaged", 5},
 		"PAX": {pack(func(m []providertest.Member) []providertest.Member {
 			m[0].Format, m[0].PAXRecords = tar.FormatPAX, map[string]string{"comment": "x"}
@@ -769,6 +807,22 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 		"group above":         {func(l *laptop) { os.Chmod(l.home, 0o775) }, "no other user may write to it", 0},
 		"own sticky above":    {func(l *laptop) { os.Chmod(l.home, 0o777|os.ModeSticky); l.chown(l.home) }, "no other user may write to it", 0},
 		"dir of another user": {func(l *laptop) { l.env["FAKE_UID"] = "4242" }, "your own directory", 0},
+	}
+	for i, name := range []string{"burst", "LICENSE", "README.md"} {
+		for field, change := range map[string]func(*tar.Header){
+			"mode 0600":     func(h *tar.Header) { h.Mode = 0o600 },
+			"mode 0777":     func(h *tar.Header) { h.Mode = 0o777 },
+			"setuid":        func(h *tar.Header) { h.Mode |= 0o4000 },
+			"mode of other": func(h *tar.Header) { h.Mode ^= 0o755 ^ 0o644 },
+			"uid 501":       func(h *tar.Header) { h.Uid = 501 },
+			"gid 501":       func(h *tar.Header) { h.Gid = 501 },
+			"a time":        func(h *tar.Header) { h.ModTime = time.Unix(1, 0) },
+		} {
+			cases[name+" with "+field] = attempt{pack(func(m []providertest.Member) []providertest.Member {
+				change(&m[i].Header)
+				return m
+			}), name + " in the archive has a wrong mode, owner or time", 5}
+		}
 	}
 	for _, tag := range append(hostileTags(), "") {
 		cases[fmt.Sprintf("version %q", tag)] = attempt{func(l *laptop) { l.env["BURST_VERSION"] = tag }, "BURST_VERSION must look like", 0}

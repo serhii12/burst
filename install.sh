@@ -246,19 +246,21 @@ expected_digest() {
 one_member() {
 	claims=$(tail -c 4 "$1" | od -An -v -tu1 | awk 'NF { print $1 + 256 * ($2 + 256 * ($3 + 256 * $4)) }')
 	[ "$claims" = "$total" ] || return 1
-	# That number hides an empty member in front, so try each place where a second could start.
-	for end in $(tr 'ab\012' 'xyz' <"$1" | tr '\037\213\010' '\012ba' | tr -c 'ab\012' x |
-		awk '/^ba/ && at > 1 { print at - 1 } { at += length($0) + 1 }'); do
-		if head -c "$end" "$1" | gzip -dc >/dev/null 2>&1; then
-			return 1
-		fi
-	done
+	# Without flags, as package.sh writes it, the data starts at byte 11.
+	[ "$(head -c 4 "$1" | od -An -v -tx1 | tr -d ' \n')" = 1f8b0800 ] || return 1
+	# Put an x before the data and a trailer that counts it at the end of the file. A member that
+	# ends earlier keeps its old trailer, so gzip refuses it in one pass.
+	{
+		printf '\037\213\010\000\000\000\000\000\000\003\000\001\000\376\377x'
+		tail -c +11 "$1" | head -c $(($(size_of "$1") - 18))
+		{ printf x && head -c "$total" "$stage/archive.tar"; } | gzip -1 | tail -c 8
+	} | gzip -dc >/dev/null 2>&1
 }
 
-# member <name> <least> <most> wants a plain USTAR file at block $at. It sets $size and moves
-# $at behind the file.
+# member <name> <mode> <least> <most> wants a plain USTAR file of root from 1970 at block $at.
+# It sets $size and moves $at behind the file.
 member() {
-	size=$(dd if="$stage/archive.tar" bs=512 skip="$at" count=1 2>/dev/null | od -An -v -tu1 | awk -v name="$1" '
+	size=$(dd if="$stage/archive.tar" bs=512 skip="$at" count=1 2>/dev/null | od -An -v -tu1 | awk -v name="$1" -v mode="$2" '
 		function text(from, to,    s, ended) {
 			for (; from < to; from++) {
 				if (b[from] == 0) ended = 1
@@ -284,15 +286,18 @@ member() {
 			number(100, 108); number(108, 116); number(116, 124); number(136, 148); number(329, 337); number(337, 345)
 			if (number(148, 155) != sum || b[155] != 32 || text(257, 263) != "ustar" || b[263] != 48 || b[264] != 48) bad = 1
 			size = number(124, 136)
+			if (text(100, 108) != ("000" mode) || text(108, 116) != "0000000" || text(116, 124) != "0000000") size = "meta"
+			if (text(136, 148) != "00000000000") size = "meta"
 			print bad ? "format" : size
 		}')
 	case $size in
 	name) die "the archive holds unexpected files, nothing was installed" ;;
 	kind) die "the archive holds more than regular files, nothing was installed" ;;
 	format) die "the archive is not a plain USTAR file, nothing was installed" ;;
+	meta) die "$1 in the archive has a wrong mode, owner or time, nothing was installed" ;;
 	'' | *[!0-9]*) die "the archive is damaged, nothing was installed" ;;
 	esac
-	{ [ "$size" -ge "$2" ] && [ "$size" -le "$3" ]; } || die "$1 in the archive has a wrong size, nothing was installed"
+	{ [ "$size" -ge "$3" ] && [ "$size" -le "$4" ]; } || die "$1 in the archive has a wrong size, nothing was installed"
 	at=$((at + 1 + (size + 511) / 512))
 }
 
@@ -308,10 +313,10 @@ unpack() {
 	fi
 
 	at=0
-	member burst 1 67108864
+	member burst 0755 1 67108864
 	length=$size
-	member LICENSE 0 1048576
-	member README.md 0 1048576
+	member LICENSE 0644 0 1048576
+	member README.md 0644 0 1048576
 	# Two empty blocks end a tar, and only more of them may follow.
 	[ "$total" -ge $((at * 512 + 1024)) ] || die "the archive is damaged, nothing was installed"
 	more=$(tail -c +$((at * 512 + 1)) "$stage/archive.tar" | tr -d '\000' | wc -c | tr -d ' ')
