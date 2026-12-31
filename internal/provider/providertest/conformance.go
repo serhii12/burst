@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -30,6 +31,9 @@ type Harness struct {
 	TTL      time.Duration
 	Poll     time.Duration // pause between Inspect calls
 	Sizes    []int         // file sizes to move
+
+	Rejected provider.Provider // the same cloud with a key that it refuses, or nil
+	Secret   string            // that key, which no error may show
 }
 
 // TestKeyring returns a keyring with one fixed key.
@@ -292,6 +296,48 @@ func (c *claim) exact(ctx context.Context) error {
 	return nil
 }
 
+// rejects wants a wrong key to fail as just that in each kind of call, without a word of the key.
+// Above all it is no proof that the sandbox is gone.
+func (c *claim) rejects(ctx context.Context) error {
+	const telling = 12 // so many characters of a key are too many
+	if len(c.h.Secret) < telling {
+		return errors.New("the harness has no key to look for")
+	}
+	p, ref := c.h.Rejected, c.ref
+	var list error
+	_, preflight := p.Preflight(ctx)
+	obs, inspect := p.Inspect(ctx, ref)
+	for _, list = range p.List(ctx, c.h.Pool) {
+		break
+	}
+	c.calls++
+	_, exec := p.Exec(ctx, ref, provider.Command{CallID: fmt.Sprintf("%s-%d", c.owner.Lease, c.calls), Script: "true", Timeout: 5 * time.Second})
+	var bad []error
+	if obs.Phase == provider.PhaseGone {
+		bad = append(bad, errors.New("a wrong key makes the sandbox look gone"))
+	}
+	for _, call := range []struct {
+		op  string
+		err error
+	}{{"preflight", preflight}, {"inspect", inspect}, {"list", list}, {"exec", exec}} {
+		f, ok := errors.AsType[*provider.Fault](call.err)
+		if !ok || f.Kind != provider.FaultAuth {
+			bad = append(bad, fmt.Errorf("%s with a wrong key is no fault of the key", call.op))
+		}
+		text := ""
+		if ok {
+			text = f.Code
+		}
+		for e := call.err; e != nil; e = errors.Unwrap(e) {
+			text += "\n" + e.Error()
+		}
+		if strings.Contains(text, c.h.Secret[:telling]) {
+			bad = append(bad, fmt.Errorf("%s with a wrong key shows it", call.op))
+		}
+	}
+	return errors.Join(bad...)
+}
+
 // Conformance checks the contract of the provider Seam.
 func Conformance(t *testing.T, h Harness) {
 	p, ctx := h.Provider, t.Context()
@@ -423,15 +469,18 @@ nohup $s sh -c "sleep 1; echo alive > $1" </dev/null >/dev/null 2>&1 &' x '` + f
 			}
 		}
 	})
-	for _, claims := range []struct {
-		name string
-		hold func(context.Context) error
-	}{{"ExecOverflow", c.overflow}, {"ExecDeadline", c.deadline}, {"ExecBytes", c.exact}} {
-		t.Run(claims.name, func(t *testing.T) {
-			if err := claims.hold(ctx); err != nil {
+	holds := func(name string, claim func(context.Context) error) {
+		t.Run(name, func(t *testing.T) {
+			if err := claim(ctx); err != nil {
 				t.Error(err)
 			}
 		})
+	}
+	holds("ExecOverflow", c.overflow)
+	holds("ExecDeadline", c.deadline)
+	holds("ExecBytes", c.exact)
+	if h.Rejected != nil {
+		holds("Rejects", c.rejects)
 	}
 	t.Run("Cancel", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)
@@ -556,6 +605,49 @@ type FaultyTransport struct {
 	After func(n int, r *http.Request) error
 
 	n atomic.Int64
+}
+
+// Sent returns how many requests have come so far.
+func (f *FaultyTransport) Sent() int { return int(f.n.Load()) }
+
+// BadKey is a credential that every cloud refuses.
+const BadKey = Key + "_bad"
+
+// Refusing answers each request itself with a 401, and repeats BadKey wherever a cloud could.
+// header returns the name of the one header that must carry the key to that host.
+func Refusing(t *testing.T, header func(r *http.Request) string) *FaultyTransport {
+	return &FaultyTransport{Before: func(_ int, r *http.Request) (*http.Response, error) {
+		name, sent := header(r), []string{}
+		for _, h := range []string{"Authorization", "X-API-Key", "X-Agent37-Key"} {
+			if v := r.Header.Get(h); v != "" {
+				sent = append(sent, h+" "+v)
+			}
+		}
+		want := name + " " + BadKey
+		if name == "Authorization" {
+			want = name + " Bearer " + BadKey
+		}
+		if !slices.Equal(sent, []string{want}) {
+			t.Errorf("%s %s carries the credentials %q, want %q", r.Method, r.URL.Path, sent, want)
+		}
+		body := node{"ok": false, "code": BadKey, "message": BadKey, "error": node{"code": BadKey, "message": BadKey}}
+		if name == "X-Agent37-Key" { // this plane has a flat error
+			body = node{"error": BadKey, "message": BadKey}
+		}
+		w := httptest.NewRecorder()
+		w.Header().Set("WWW-Authenticate", `Bearer realm="`+BadKey+`"`)
+		WriteJSON(w, http.StatusUnauthorized, body)
+		return w.Result(), nil
+	}}
+}
+
+// RefusedOnce wants one request for each of the four calls with a wrong key: asking again only
+// brings an account closer to a ban.
+func RefusedOnce(t *testing.T, wire *FaultyTransport) {
+	t.Helper()
+	if n := wire.Sent(); n != 4 {
+		t.Errorf("%d requests for four calls with a wrong key", n)
+	}
 }
 
 // RoundTrip implements http.RoundTripper.

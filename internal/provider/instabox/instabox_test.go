@@ -45,7 +45,10 @@ func TestConformance(t *testing.T) {
 	a := adapter(t, c, func(c *Config) {
 		c.AllowDomains, c.AllowCIDRs = []string{"registry.npmjs.org", "github.com"}, []string{"10.0.0.0/8"}
 	})
-	providertest.Conformance(t, providertest.Harness{Provider: a, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID()})
+	wire := providertest.Refusing(t, func(*http.Request) string { return "X-API-Key" })
+	refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
+	providertest.Conformance(t, providertest.Harness{Provider: a, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Rejected: refused, Secret: providertest.BadKey})
+	providertest.RefusedOnce(t, wire)
 	for _, r := range c.Requests("", "") {
 		for _, verb := range []string{"/start", "/resume", "/suspend", "/wake", "/fork", "/restore"} {
 			if strings.HasSuffix(r.Path, verb) {

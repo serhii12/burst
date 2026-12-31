@@ -50,7 +50,15 @@ func TestConformance(t *testing.T) {
 			t.Parallel()
 			c := providertest.NewAgent37(t)
 			c.BootPolls, c.NoMountPath = 1, !mount
-			providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: []int{0, 1, 73729, 1<<20 + 1}})
+			wire := providertest.Refusing(t, func(r *http.Request) string {
+				if strings.HasSuffix(c.URL2, r.URL.Host) { // the sandbox plane has a header of its own
+					return "X-Agent37-Key"
+				}
+				return "Authorization"
+			})
+			refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
+			providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: []int{0, 1, 73729, 1<<20 + 1}, Rejected: refused, Secret: providertest.BadKey})
+			providertest.RefusedOnce(t, wire)
 			for _, r := range c.Requests("", "") {
 				if strings.HasSuffix(r.Path, "/stop") || strings.Contains(r.Path, "/v1/files") {
 					t.Errorf("called %s", r.Path)

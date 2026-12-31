@@ -154,6 +154,83 @@ func TestADishonestCloudFailsTheSuite(t *testing.T) {
 	}
 }
 
+// locked refuses the key in each call. word can change one of the refusals.
+type locked struct {
+	*Fake
+	phase provider.Phase
+	word  func(op string, f *provider.Fault) error
+}
+
+func (l *locked) refuse(op string) error {
+	f := &provider.Fault{Kind: provider.FaultAuth, Effect: provider.EffectRejected, Provider: "fake", Op: op, Status: 401, Code: "unauthenticated"}
+	if l.word == nil {
+		return f
+	}
+	return l.word(op, f)
+}
+
+func (l *locked) Preflight(context.Context) (provider.AccountInfo, error) {
+	return provider.AccountInfo{}, l.refuse("preflight")
+}
+
+func (l *locked) Inspect(_ context.Context, ref provider.Ref) (provider.Observation, error) {
+	return provider.Observation{Ref: ref, Phase: l.phase}, l.refuse("inspect")
+}
+
+func (l *locked) List(context.Context, string) iter.Seq2[provider.Sandbox, error] {
+	return func(yield func(provider.Sandbox, error) bool) {
+		if err := l.refuse("list"); err != nil {
+			yield(provider.Sandbox{}, err)
+		}
+	}
+}
+
+func (l *locked) Exec(context.Context, provider.Ref, provider.Command) (provider.ExecResult, error) {
+	return provider.ExecResult{}, l.refuse("exec")
+}
+
+// TestAWrongKeyFailsAsJustThat: the claim about a refused key finds each cloud that leaks it, takes
+// the refusal for something else, or takes no notice of it.
+func TestAWrongKeyFailsAsJustThat(t *testing.T) {
+	at := func(want string, change func(f *provider.Fault) error) func(string, *provider.Fault) error {
+		return func(op string, f *provider.Fault) error {
+			if op != want {
+				return f
+			}
+			return change(f)
+		}
+	}
+	type words = func(string, *provider.Fault) error
+	for name, tt := range map[string]struct {
+		phase provider.Phase
+		word  words
+		want  string
+	}{
+		"honest":                {0, nil, ""},
+		"forgetting":            {provider.PhaseGone, nil, "look gone"},
+		"forgetting in silence": {provider.PhaseGone, at("inspect", func(*provider.Fault) error { return nil }), "look gone"},
+		"leaking in the code":   {0, at("preflight", func(f *provider.Fault) error { f.Code = BadKey; return f }), "preflight with a wrong key shows it"},
+		"leaking a part":        {0, at("list", func(f *provider.Fault) error { f.Code = BadKey[:14]; return f }), "list with a wrong key shows it"},
+		"leaking in the cause":  {0, at("exec", func(f *provider.Fault) error { f.Err = errors.New("no " + BadKey); return f }), "exec with a wrong key shows it"},
+		"leaking around it":     {0, at("inspect", func(f *provider.Fault) error { return fmt.Errorf("%s: %w", BadKey, f) }), "inspect with a wrong key shows it"},
+		"an outage":             {0, at("list", func(f *provider.Fault) error { f.Kind = provider.FaultRetryable; return f }), "list with a wrong key is no fault"},
+		"gone":                  {0, at("inspect", func(f *provider.Fault) error { f.Kind = provider.FaultGone; return f }), "inspect with a wrong key is no fault"},
+		"an empty list":         {0, at("list", func(*provider.Fault) error { return nil }), "list with a wrong key is no fault"},
+		"no Fault":              {0, at("exec", func(*provider.Fault) error { return errors.New("no") }), "exec with a wrong key is no fault"},
+	} {
+		c := newClaim(t, NewFake("a"))
+		c.h.Rejected, c.h.Secret = &locked{NewFake("a"), tt.phase, tt.word}, BadKey
+		if err := c.rejects(t.Context()); (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: %v, want %q", name, err, tt.want)
+		}
+	}
+	c := newClaim(t, NewFake("a"))
+	c.h.Rejected = &locked{Fake: NewFake("a")}
+	if err := c.rejects(t.Context()); err == nil {
+		t.Error("nobody said which key to look for")
+	}
+}
+
 func newClaim(t *testing.T, f *Fake) *claim {
 	t.Helper()
 	keys, pool := TestKeyring(t), provider.NewPoolID()

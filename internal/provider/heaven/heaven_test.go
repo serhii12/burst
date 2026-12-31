@@ -48,7 +48,10 @@ func TestConformance(t *testing.T) {
 			t.Parallel()
 			c := providertest.NewHeaven(t)
 			c.BootPolls, c.DeletePolls, c.Growing = 2, 2, name == "growing"
-			providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes})
+			wire := providertest.Refusing(t, func(*http.Request) string { return "Authorization" })
+			refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
+			providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes, Rejected: refused, Secret: providertest.BadKey})
+			providertest.RefusedOnce(t, wire)
 			for _, r := range c.Requests("", "") {
 				if r.Query.Get("project") != providertest.ProjectID {
 					t.Errorf("%s %s has no project guard", r.Method, r.Path)
