@@ -1,6 +1,6 @@
-# The four clouds, and an experimental one
+# The four clouds, and two experimental ones
 
-What you need from each cloud, where to click, and what will surprise you. Specs pinned 2026-12-31. Start with the [README](../README.md).
+What you need from each cloud, where to click, and what will surprise you. Specs pinned 2026-12-31. Start with the [README](../README.md). For setup steps, follow the [guide of your provider](providers/README.md). For what was tested, see [status.md](status.md).
 
 ## Verification status
 
@@ -8,7 +8,7 @@ What you need from each cloud, where to click, and what will surprise you. Specs
 |---|---|---|---|---|
 | **InstaBox** | Simulated (OpenAPI pinned 2026-12-31) | Deletes at the deadline in any state | Cloud default unspecified; `restricted` + allow lists and `vault: false` read back on every `Inspect` | Free plan requires card & pauses quiet machines after 30 min; `universal` needs paid plan; `ci` is GitHub Actions-only; snapshot fixes size |
 | **Heaven** | Simulated (OpenAPI pinned 2026-12-31) | Stops at the deadline; never deletes (needs reaper) | Omitted or snapshot-inherited; `off` / `domains:...` sent at create; reply has no outbound field (no read-back) | Key requires `create`, `idle`, `pause`, `status`, `exec`, `result`, `files`, `delete` (`fork` for snapshots); `wallet` optional |
-| **Boat** | Simulated (OpenAPI pinned 2026-12-31) | Stops and erases disk; deletion record can take hours (needs reaper) | Unspecified unless requested; `egress`, `deny_egress`, `inbound` and `holdsCreatorLogins: false` read back on every `Inspect` | `from` and `--size l` require $100 plan; network rules require $500 plan (`networkControls` checked in `Preflight`) |
+| **Boat** | Verified live 2026-12-31 | Stops and erases disk; deletion record can take hours (needs reaper) | Unspecified unless requested; `egress`, `deny_egress`, `inbound` and `holdsCreatorLogins: false` read back on every `Inspect` | `from` and `--size l` require $100 plan; network rules require $500 plan (`networkControls` checked in `Preflight`) |
 | **Agent37** | Simulated (prose docs, no OpenAPI spec) | Sleeps after 5 idle min, deletes ~60 min later; no running cutoff (needs reaper) | Closed (`deny-all`) by default; optional `allow` or `allow-all`; no read-back | Keys have no scopes; auto top-up must be off (`allow_auto_top_up` opt-in); awake RAM limit & 60 GB small-disk cap |
 
 *A row moves to `Verified live YYYY-MM-DD` only after an uncached `make live` (`-count=1`) passes on that cloud on that date, one cloud at a time, recording the tested profile class and any skips without account IDs or keys.*
@@ -95,7 +95,7 @@ Two kinds of host need keys:
 
 ## boxd (experimental)
 
-**Verified live (2026-12-31):** passed `burst doctor`, full `TestLiveConformance/boxd`, and end-to-end `burst run → apply → reap` against `boxd.sh`. An ordinary `burst` doesn't contain it yet. Build it in with:
+**Verified live 2026-12-31** against `boxd.sh`. It passed `burst doctor`, the full `TestLiveConformance/boxd`, and a complete job with `burst run`, `burst apply` and `burst reap`. An ordinary `burst` doesn't contain it yet. Build it in with:
 
 ```bash
 go install -tags experimental_adapters ./cmd/burst
