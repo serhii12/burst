@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -30,6 +32,11 @@ type Harness struct {
 	TTL      time.Duration
 	Poll     time.Duration // pause between Inspect calls
 	Sizes    []int         // file sizes to move
+
+	Rejected provider.Provider // the same cloud with a key that it refuses, or nil
+	Sent     func() int        // the requests of Rejected so far
+	Secret   string            // that key, which no error may show
+	Sealed   []string          // "host:port" places that the guest must not reach, or nil
 }
 
 // TestKeyring returns a keyring with one fixed key.
@@ -53,6 +60,7 @@ type claim struct {
 	// everNameless is set once a list has shown one of them without its ID. No later list
 	// and no error takes that back.
 	everNameless bool
+	calls        int // commands so far, for a new call ID each time
 }
 
 func (c *claim) spec() provider.Spec {
@@ -224,6 +232,194 @@ func (c *claim) wipe(ctx context.Context, ref provider.Ref, key string) error {
 	return nil
 }
 
+// exec sends one command as a new call.
+func (c *claim) exec(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
+	c.calls++
+	return c.h.Provider.Exec(ctx, c.ref, provider.Command{CallID: fmt.Sprintf("%s-%d", c.owner.Lease, c.calls), Script: script, Timeout: limit})
+}
+
+// overflow wants the whole output of a command at the cap. One byte more must be an error,
+// because a part of the output would pass for all of it.
+func (c *claim) overflow(ctx context.Context) error {
+	say := func(n int) (provider.ExecResult, error) {
+		return c.exec(ctx, fmt.Sprintf("head -c %d /dev/zero | tr '\\0' x", n), time.Minute)
+	}
+	res, err := say(provider.MaxExecOutput)
+	if err != nil || !res.Completed || res.Exit != 0 || !bytes.Equal(res.Stdout, bytes.Repeat([]byte("x"), provider.MaxExecOutput)) {
+		return errors.Join(fmt.Errorf("at the cap: completed=%v, exit %d, %d bytes", res.Completed, res.Exit, len(res.Stdout)), err)
+	}
+	res, err = say(provider.MaxExecOutput + 1)
+	if f, ok := errors.AsType[*provider.Fault](err); !ok || f.Kind != provider.FaultTerminal || f.Code != "truncated" || res.Completed || len(res.Stdout) != 0 {
+		return errors.Join(fmt.Errorf("one byte over the cap: completed=%v, %d bytes", res.Completed, len(res.Stdout)), err)
+	}
+	return nil
+}
+
+// deadline wants a command that is over its time to end with all its children, and an honest word
+// about that. Only a command that had no child yet, in a busy guest, gets a second try.
+func (c *claim) deadline(ctx context.Context) error {
+	tested, err := c.overdue(ctx, 1)
+	if err == nil && !tested {
+		tested, err = c.overdue(ctx, 3)
+	}
+	if err == nil && !tested {
+		err = errors.New("an overdue command never started")
+	}
+	return err
+}
+
+const killGrace = 3 // seconds after the limit in which a busy cloud may still end a command
+
+// overdue runs a command whose child would write a file after the limit and the grace. tested
+// says that the child was there in time, so that the answer counts.
+func (c *claim) overdue(ctx context.Context, limit int) (tested bool, err error) {
+	started, late := fmt.Sprintf("%s/dl-started-%d", c.ref.WorkDir, limit), fmt.Sprintf("%s/dl-late-%d", c.ref.WorkDir, limit)
+	res, err := c.exec(ctx, fmt.Sprintf(`bash -c 'sleep %d && echo late > "$1"' _ '%s' >/dev/null 2>&1 & echo started > '%s'; wait "$!"`, limit+killGrace, late, started), time.Duration(limit)*time.Second)
+	if err != nil {
+		f, ok := errors.AsType[*provider.Fault](err)
+		if !ok || f.Effect == provider.EffectRejected || f.Kind != provider.FaultRetryable && (f.Kind != provider.FaultCanceled || ctx.Err() != nil) ||
+			!slices.Contains([]string{"timed_out", "job_cancelled", ""}, f.Code) {
+			return false, fmt.Errorf("an overdue command gives no timeout: %w", err)
+		}
+	} else if !res.Completed || res.Exit == 0 || res.Exit == 127 {
+		return false, fmt.Errorf("an overdue command ended as if nothing was wrong: completed=%v, exit %d", res.Completed, res.Exit)
+	}
+	res, err = c.exec(ctx, fmt.Sprintf("sleep %d; if [ -e '%s' ]; then echo late; elif [ -e '%s' ]; then echo stopped; else echo unborn; fi", limit+killGrace+1, late, started), 15*time.Second)
+	switch said := string(res.Stdout); {
+	case err != nil || !res.Completed || res.Exit != 0:
+		return false, errors.Join(fmt.Errorf("the look after an overdue command: exit %d, %q", res.Exit, res.Stdout), err)
+	case said == "late\n":
+		return true, errors.New("a child of an overdue command went on")
+	case said != "stopped\n" && said != "unborn\n":
+		return false, fmt.Errorf("the look after an overdue command says %q", said)
+	default:
+		return said == "stopped\n", nil
+	}
+}
+
+// exact wants the output of a command byte for byte. All of it is valid UTF-8 and valid in JSON,
+// so no way home has an excuse to change it.
+func (c *claim) exact(ctx context.Context) error {
+	const want = "a\x00b\r\nc\rd\te\x1b[0m\x7f\x01\x1f \u00e9 \u20ac \U0001f600.\n"
+	res, err := c.exec(ctx, `printf 'a\000b\r\nc\rd\te\033[0m\177\001\037 \303\251 \342\202\254 \360\237\230\200.\n'`, time.Minute)
+	if err != nil || !res.Completed || res.Exit != 0 || string(res.Stdout) != want {
+		return errors.Join(fmt.Errorf("the output is %q, want %q", res.Stdout, want), err)
+	}
+	return nil
+}
+
+// everyWord joins the texts and codes of err and of all its causes, also of those that a wrapper
+// doesn't show.
+func everyWord(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := "\n" + err.Error()
+	if f, ok := err.(*provider.Fault); ok {
+		text += "\n" + f.Code
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		text += everyWord(e.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, cause := range e.Unwrap() {
+			text += everyWord(cause)
+		}
+	}
+	return text
+}
+
+// rejects wants a wrong key to fail as just that in each kind of call, after one request and
+// without a word of the key. Above all it is no proof that the sandbox is gone.
+func (c *claim) rejects(ctx context.Context) error {
+	const telling = 12 // so many characters of a key are too many
+	if len(c.h.Secret) < telling || c.h.Sent == nil {
+		return errors.New("the harness has no key to look for, or doesn't count the requests")
+	}
+	p, ref := c.h.Rejected, c.ref
+	var obs provider.Observation
+	c.calls++
+	var bad []error
+	for _, call := range []struct {
+		op  string
+		run func() error
+	}{
+		{"preflight", func() error { _, err := p.Preflight(ctx); return err }},
+		{"inspect", func() (err error) { obs, err = p.Inspect(ctx, ref); return err }},
+		{"list", func() error {
+			for _, err := range p.List(ctx, c.h.Pool) {
+				return err
+			}
+			return nil
+		}},
+		{"exec", func() error {
+			_, err := p.Exec(ctx, ref, provider.Command{CallID: fmt.Sprintf("%s-%d", c.owner.Lease, c.calls), Script: "true", Timeout: 5 * time.Second})
+			return err
+		}},
+	} {
+		before := c.h.Sent()
+		err := call.run()
+		if n := c.h.Sent() - before; n != 1 { // asking again only brings an account closer to a ban
+			bad = append(bad, fmt.Errorf("%s with a wrong key made %d requests, want 1", call.op, n))
+		}
+		if f, ok := errors.AsType[*provider.Fault](err); !ok || f.Kind != provider.FaultAuth {
+			bad = append(bad, fmt.Errorf("%s with a wrong key is no fault of the key", call.op))
+		}
+		if strings.Contains(everyWord(err), c.h.Secret[:telling]) {
+			bad = append(bad, fmt.Errorf("%s with a wrong key shows it", call.op))
+		}
+	}
+	if obs.Phase == provider.PhaseGone {
+		bad = append(bad, errors.New("a wrong key makes the sandbox look gone"))
+	}
+	return errors.Join(bad...)
+}
+
+// probe tries to open a connection to each argument, and sends nothing through it. First comes a
+// port of the guest itself that nobody listens on: a bash that can't even see that is blind.
+const probe = `LC_ALL=C; export LC_ALL
+try() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 1 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>&1
+    return $?
+  fi
+  ( exec 3<>"/dev/tcp/$1/$2" ) 2>&1 & p=$!
+  ( sleep 5; kill "$p" ) >/dev/null 2>&1 & w=$!
+  wait "$p"; r=$?; kill "$w" 2>/dev/null; return "$r"
+}
+case $(try 127.0.0.1 1) in *[Rr]efused*) ;; *) echo blind; exit 0 ;; esac
+for t in "$@"; do
+  if try "${t%:*}" "${t##*:}" >/dev/null; then echo "open $t"; else echo "closed $t"; fi
+done`
+
+// sealed wants a guest that surely can open connections to reach none of the sealed places.
+func (c *claim) sealed(ctx context.Context) error {
+	place := regexp.MustCompile(`^[0-9a-z.-]+:[0-9]{1,5}$`)
+	for _, p := range c.h.Sealed {
+		if !place.MatchString(p) {
+			return fmt.Errorf("%q is no place to probe", p)
+		}
+	}
+	res, err := c.exec(ctx, "bash -c '"+strings.ReplaceAll(probe, "'", `'\''`)+"' _ "+strings.Join(c.h.Sealed, " "), time.Minute)
+	if err != nil || !res.Completed || res.Exit != 0 {
+		return errors.Join(fmt.Errorf("the probe ended with %d: %q", res.Exit, res.Stderr), err)
+	}
+	said := strings.Split(strings.TrimSpace(string(res.Stdout)), "\n")
+	if slices.Contains(said, "blind") {
+		return errors.New("the guest is blind: it can't tell an open port from a closed one")
+	}
+	var bad []error
+	for _, p := range c.h.Sealed {
+		switch {
+		case slices.Contains(said, "open "+p):
+			bad = append(bad, fmt.Errorf("%s is open, but the profile seals it", p))
+		case !slices.Contains(said, "closed "+p):
+			bad = append(bad, fmt.Errorf("no word about %s in %q", p, said))
+		}
+	}
+	return errors.Join(bad...)
+}
+
 // Conformance checks the contract of the provider Seam.
 func Conformance(t *testing.T, h Harness) {
 	p, ctx := h.Provider, t.Context()
@@ -268,19 +464,18 @@ func Conformance(t *testing.T, h Harness) {
 	if err := c.boot(ready); err != nil {
 		t.Fatalf("boot: %v", err)
 	}
-	owner, ref := c.owner, c.ref
-	var seq atomic.Int64
 	run := func(script string) provider.ExecResult {
 		t.Helper()
-		res, err := p.Exec(ctx, ref, provider.Command{CallID: fmt.Sprintf("%s-%d", owner.Lease, seq.Add(1)), Script: script, Timeout: 60 * time.Second})
+		res, err := c.exec(ctx, script, time.Minute)
 		if err != nil || !res.Completed {
 			t.Fatalf("exec %.60q: %+v %v", script, res, err)
 		}
 		return res
 	}
-	if ref.WorkDir == "" {
-		ref.WorkDir = strings.TrimSpace(string(run(`printf %s "$HOME/burst"`).Stdout))
+	if c.ref.WorkDir == "" {
+		c.ref.WorkDir = strings.TrimSpace(string(run(`printf %s "$HOME/burst"`).Stdout))
 	}
+	owner, ref := c.owner, c.ref
 	run("mkdir -p '" + ref.WorkDir + "'")
 
 	t.Run("List", func(t *testing.T) {
@@ -300,9 +495,6 @@ func Conformance(t *testing.T, h Harness) {
 		count := "echo x >> '" + ref.WorkDir + "/count'; wc -l < '" + ref.WorkDir + "/count' | tr -d ' '"
 		if a, b := run(count), run(count); string(a.Stdout) != "1\n" || string(b.Stdout) != "2\n" {
 			t.Errorf("counts %q %q", a.Stdout, b.Stdout)
-		}
-		if res := run(fmt.Sprintf("head -c %d /dev/zero | tr '\\0' x", provider.MaxExecOutput)); len(res.Stdout) != provider.MaxExecOutput {
-			t.Errorf("large output has %d bytes", len(res.Stdout))
 		}
 		if res := run(`printf '%s' 'it'\''s "q" $HOME \ ü'`); string(res.Stdout) != `it's "q" $HOME \ ü` {
 			t.Errorf("quoting: %q", res.Stdout)
@@ -359,6 +551,22 @@ nohup $s sh -c "sleep 1; echo alive > $1" </dev/null >/dev/null 2>&1 &' x '` + f
 			}
 		}
 	})
+	holds := func(name string, claim func(context.Context) error) {
+		t.Run(name, func(t *testing.T) {
+			if err := claim(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	holds("ExecOverflow", c.overflow)
+	holds("ExecDeadline", c.deadline)
+	holds("ExecBytes", c.exact)
+	if h.Rejected != nil {
+		holds("Rejects", c.rejects)
+	}
+	if len(h.Sealed) > 0 {
+		holds("Sealed", c.sealed)
+	}
 	t.Run("Cancel", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)
 		cancel()
@@ -435,6 +643,17 @@ func ProvesNothing(t *testing.T, p provider.Provider, ref provider.Ref, code, go
 	}
 }
 
+// RefusesLongOutput wants an error for one byte over the cap that the cloud itself doesn't
+// call cut. answer sends a reply with that output.
+func RefusesLongOutput(t *testing.T, p provider.Provider, ref provider.Ref, answer func(stdout string)) {
+	t.Helper()
+	answer(strings.Repeat("x", provider.MaxExecOutput+1))
+	res, err := p.Exec(t.Context(), ref, provider.Command{CallID: "l-1", Script: "x", Timeout: time.Second})
+	if f := provider.AsFault(err); f == nil || f.Kind != provider.FaultTerminal || f.Code != "truncated" || res.Completed || len(res.Stdout) != 0 {
+		t.Errorf("completed=%v, %d bytes, %v", res.Completed, len(res.Stdout), err)
+	}
+}
+
 // RefusesReply wants an error for a reply about a deletion that names another sandbox, or
 // none. named is the ID in the reply, and the Adapter must hand on just that.
 func RefusesReply(t *testing.T, about, named string, obs provider.Observation, err error) {
@@ -471,6 +690,40 @@ type FaultyTransport struct {
 	After func(n int, r *http.Request) error
 
 	n atomic.Int64
+}
+
+// Sent returns how many requests have come so far.
+func (f *FaultyTransport) Sent() int { return int(f.n.Load()) }
+
+// BadKey is a credential that every cloud refuses.
+const BadKey = Key + "_bad"
+
+// Refusing answers each request itself with a 401, and repeats BadKey wherever a cloud could.
+// header returns the name of the one header that must carry the key to that host.
+func Refusing(t *testing.T, header func(r *http.Request) string) *FaultyTransport {
+	return &FaultyTransport{Before: func(_ int, r *http.Request) (*http.Response, error) {
+		name, sent := header(r), []string{}
+		for _, h := range []string{"Authorization", "X-API-Key", "X-Agent37-Key"} {
+			if v := r.Header.Get(h); v != "" {
+				sent = append(sent, h+" "+v)
+			}
+		}
+		want := name + " " + BadKey
+		if name == "Authorization" {
+			want = name + " Bearer " + BadKey
+		}
+		if !slices.Equal(sent, []string{want}) {
+			t.Errorf("%s %s carries the credentials %q, want %q", r.Method, r.URL.Path, sent, want)
+		}
+		body := node{"ok": false, "code": BadKey, "message": BadKey, "error": node{"code": BadKey, "message": BadKey}}
+		if name == "X-Agent37-Key" { // this plane has a flat error
+			body = node{"error": BadKey, "message": BadKey}
+		}
+		w := httptest.NewRecorder()
+		w.Header().Set("WWW-Authenticate", `Bearer realm="`+BadKey+`"`)
+		WriteJSON(w, http.StatusUnauthorized, body)
+		return w.Result(), nil
+	}}
 }
 
 // RoundTrip implements http.RoundTripper.

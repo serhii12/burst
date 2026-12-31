@@ -1,11 +1,15 @@
 package providertest
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"iter"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +22,7 @@ func TestMain(m *testing.M) { Main(m) }
 func TestFakeConforms(t *testing.T) {
 	for name, polls := range map[string]int{"sync delete": 0, "async delete": 3} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := NewFake("acct")
 			f.BootPolls, f.DeletePolls = 2, polls
 			f.NewGuest = func(string) Guest { return NewShellGuest(t) }
@@ -27,6 +32,313 @@ func TestFakeConforms(t *testing.T) {
 				}
 			}
 			Conformance(t, Harness{Provider: f, Keys: TestKeyring(t), Pool: provider.NewPoolID()})
+		})
+	}
+}
+
+// dishonest is a cloud whose commands don't end as they should.
+type dishonest struct {
+	*Fake
+	exec func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error)
+}
+
+func (d *dishonest) Exec(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+	return d.exec(ctx, ref, cmd)
+}
+
+// guestClaim returns a claim on a ready sandbox with a real shell. twist gets the honest Fake
+// and returns how the cloud runs commands instead, or nil.
+func guestClaim(t *testing.T, twist func(f *Fake) func(context.Context, provider.Ref, provider.Command) (provider.ExecResult, error)) *claim {
+	t.Helper()
+	f := NewFake("a")
+	f.NewGuest = func(string) Guest { return NewShellGuest(t) }
+	c := newClaim(t, f)
+	if err := errors.Join(c.create(t.Context()), c.boot(t.Context())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.exec(t.Context(), "mkdir -p '"+c.ref.WorkDir+"'", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if twist != nil {
+		c.h.Provider = &dishonest{f, twist(f)}
+	}
+	return c
+}
+
+// TestADishonestCloudFailsTheSuite: each claim holds for the Fake, and breaks for a cloud that
+// tells the one lie it is there for.
+func TestADishonestCloudFailsTheSuite(t *testing.T) {
+	type runs = func(context.Context, provider.Ref, provider.Command) (provider.ExecResult, error)
+	overflow := func(c *claim) func(context.Context) error { return c.overflow }
+	deadline := func(c *claim) func(context.Context) error { return c.deadline }
+	exact := func(c *claim) func(context.Context) error { return c.exact }
+	mangling := func(from, to string) func(*Fake) runs {
+		return func(f *Fake) runs {
+			return func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+				res, err := f.Exec(ctx, ref, cmd)
+				res.Stdout = bytes.ReplaceAll(res.Stdout, []byte(from), []byte(to))
+				return res, err
+			}
+		}
+	}
+	// overdue answers itself for a command with a short limit, and never for the look after it.
+	overdue := func(answer func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error)) func(*Fake) runs {
+		return func(f *Fake) runs {
+			return func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+				if cmd.Timeout > 5*time.Second {
+					return f.Exec(ctx, ref, cmd)
+				}
+				return answer(ctx, f, ref, cmd)
+			}
+		}
+	}
+	for name, tt := range map[string]struct {
+		hold  func(*claim) func(context.Context) error
+		twist func(f *Fake) runs // nil for an honest cloud
+		want  string             // a part of the complaint
+	}{
+		"overflow": {overflow, nil, ""},
+		"overflow, clipping": {overflow, func(f *Fake) runs {
+			return func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+				res, err := f.Exec(ctx, ref, cmd)
+				if overCap(err) { // the cloud keeps quiet about the rest
+					return provider.ExecResult{Completed: true, Stdout: bytes.Repeat([]byte("x"), provider.MaxExecOutput)}, nil
+				}
+				return res, err
+			}
+		}, "one byte over the cap"},
+		"overflow, clipping early": {overflow, func(f *Fake) runs {
+			return func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+				res, err := f.Exec(ctx, ref, cmd)
+				res.Stdout = res.Stdout[:len(res.Stdout)/2]
+				return res, err
+			}
+		}, "at the cap"},
+		"bytes":                   {exact, nil, ""},
+		"bytes, no nul":           {exact, mangling("\x00", ""), "the output is"},
+		"bytes, other line ends":  {exact, mangling("\r\n", "\n"), "the output is"},
+		"bytes, no lone return":   {exact, mangling("c\rd", "c\nd"), "the output is"},
+		"bytes, no colors":        {exact, mangling("\x1b[0m", ""), "the output is"},
+		"bytes, no delete":        {exact, mangling("\x7f", ""), "the output is"},
+		"bytes, no control bytes": {exact, mangling("\x01\x1f", ""), "the output is"},
+		"bytes, short characters": {exact, mangling("\U0001f600", "\ufffd"), "the output is"},
+		"bytes, no last line end": {exact, mangling(".\n", "."), "the output is"},
+		"deadline":                {deadline, nil, ""},
+		"deadline, patient": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+			cmd.Timeout = 10 * time.Second // the command goes on behind the answer
+			f.Exec(ctx, ref, cmd)
+			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "timed_out"}
+		}), "went on"},
+		"deadline, deaf to one second": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+			if cmd.Timeout > time.Second {
+				return f.Exec(ctx, ref, cmd)
+			}
+			cmd.Timeout = 10 * time.Second
+			f.Exec(ctx, ref, cmd)
+			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "timed_out"}
+		}), "went on"},
+		"deadline, busy at first": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+			if cmd.Timeout > time.Second {
+				return f.Exec(ctx, ref, cmd)
+			}
+			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "timed_out"} // before the start
+		}), ""},
+		"deadline, patient and proud of it": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+			cmd.Timeout = 10 * time.Second
+			return f.Exec(ctx, ref, cmd)
+		}), "as if nothing was wrong"},
+		"deadline, never ran": {deadline, overdue(func(context.Context, *Fake, provider.Ref, provider.Command) (provider.ExecResult, error) {
+			return provider.ExecResult{Completed: true, Exit: 1}, nil
+		}), "never started"},
+		"deadline, no such shell": {deadline, overdue(func(context.Context, *Fake, provider.Ref, provider.Command) (provider.ExecResult, error) {
+			return provider.ExecResult{Completed: true, Exit: 127}, nil
+		}), "as if nothing was wrong"},
+		"deadline, refused": {deadline, overdue(func(context.Context, *Fake, provider.Ref, provider.Command) (provider.ExecResult, error) {
+			return provider.ExecResult{}, provider.Reject(provider.FaultRetryable, "fake", "exec", "too busy")
+		}), "gives no timeout"},
+		"deadline, another reason": {deadline, overdue(func(context.Context, *Fake, provider.Ref, provider.Command) (provider.ExecResult, error) {
+			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "sandbox_busy"}
+		}), "gives no timeout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.hold(guestClaim(t, tt.twist))(t.Context())
+			if (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("%v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// locked refuses the key in each call. word can change one of the refusals.
+type locked struct {
+	*Fake
+	phase provider.Phase
+	word  func(op string, f *provider.Fault) error
+	tries map[string]int // requests per call, when not 1
+	sent  int
+}
+
+func (l *locked) refuse(op string) error {
+	if n, odd := l.tries[op]; odd {
+		l.sent += n
+	} else {
+		l.sent++
+	}
+	f := &provider.Fault{Kind: provider.FaultAuth, Effect: provider.EffectRejected, Provider: "fake", Op: op, Status: 401, Code: "unauthenticated"}
+	if l.word == nil {
+		return f
+	}
+	return l.word(op, f)
+}
+
+func (l *locked) Preflight(context.Context) (provider.AccountInfo, error) {
+	return provider.AccountInfo{}, l.refuse("preflight")
+}
+
+func (l *locked) Inspect(_ context.Context, ref provider.Ref) (provider.Observation, error) {
+	return provider.Observation{Ref: ref, Phase: l.phase}, l.refuse("inspect")
+}
+
+func (l *locked) List(context.Context, string) iter.Seq2[provider.Sandbox, error] {
+	return func(yield func(provider.Sandbox, error) bool) {
+		if err := l.refuse("list"); err != nil {
+			yield(provider.Sandbox{}, err)
+		}
+	}
+}
+
+func (l *locked) Exec(context.Context, provider.Ref, provider.Command) (provider.ExecResult, error) {
+	return provider.ExecResult{}, l.refuse("exec")
+}
+
+// discreet has causes that its own text doesn't show.
+type discreet struct{ causes []error }
+
+func (discreet) Error() string     { return "refused" }
+func (d discreet) Unwrap() []error { return d.causes }
+
+// TestAWrongKeyFailsAsJustThat: the claim about a refused key finds each cloud that leaks it, takes
+// the refusal for something else, or takes no notice of it.
+func TestAWrongKeyFailsAsJustThat(t *testing.T) {
+	at := func(want string, change func(f *provider.Fault) error) func(string, *provider.Fault) error {
+		return func(op string, f *provider.Fault) error {
+			if op != want {
+				return f
+			}
+			return change(f)
+		}
+	}
+	type words = func(string, *provider.Fault) error
+	for name, tt := range map[string]struct {
+		phase provider.Phase
+		word  words
+		want  string
+		tries map[string]int
+	}{
+		"honest":                         {},
+		"forgetting":                     {phase: provider.PhaseGone, want: "look gone"},
+		"retrying, and silent elsewhere": {want: "preflight with a wrong key made 2 requests", tries: map[string]int{"preflight": 2, "inspect": 0}},
+		"answering by itself":            {want: "inspect with a wrong key made 0 requests", tries: map[string]int{"preflight": 2, "inspect": 0}},
+		"leaking in a hidden cause": {word: at("list", func(f *provider.Fault) error {
+			return errors.Join(f, discreet{[]error{errors.New("no"), fmt.Errorf("x: %w", errors.New(BadKey))}})
+		}), want: "list with a wrong key shows it"},
+		"leaking in a hidden code": {word: at("exec", func(f *provider.Fault) error {
+			return errors.Join(f, discreet{[]error{&provider.Fault{Kind: provider.FaultAuth, Code: BadKey}}})
+		}), want: "exec with a wrong key shows it"},
+		"forgetting in silence": {provider.PhaseGone, at("inspect", func(*provider.Fault) error { return nil }), "look gone", nil},
+		"leaking in the code":   {0, at("preflight", func(f *provider.Fault) error { f.Code = BadKey; return f }), "preflight with a wrong key shows it", nil},
+		"leaking a part":        {0, at("list", func(f *provider.Fault) error { f.Code = BadKey[:14]; return f }), "list with a wrong key shows it", nil},
+		"leaking in the cause":  {0, at("exec", func(f *provider.Fault) error { f.Err = errors.New("no " + BadKey); return f }), "exec with a wrong key shows it", nil},
+		"leaking around it":     {0, at("inspect", func(f *provider.Fault) error { return fmt.Errorf("%s: %w", BadKey, f) }), "inspect with a wrong key shows it", nil},
+		"an outage":             {0, at("list", func(f *provider.Fault) error { f.Kind = provider.FaultRetryable; return f }), "list with a wrong key is no fault", nil},
+		"gone":                  {0, at("inspect", func(f *provider.Fault) error { f.Kind = provider.FaultGone; return f }), "inspect with a wrong key is no fault", nil},
+		"an empty list":         {0, at("list", func(*provider.Fault) error { return nil }), "list with a wrong key is no fault", nil},
+		"no Fault":              {0, at("exec", func(*provider.Fault) error { return errors.New("no") }), "exec with a wrong key is no fault", nil},
+	} {
+		c := newClaim(t, NewFake("a"))
+		l := &locked{Fake: NewFake("a"), phase: tt.phase, word: tt.word, tries: tt.tries}
+		c.h.Rejected, c.h.Sent, c.h.Secret = l, func() int { return l.sent }, BadKey
+		if err := c.rejects(t.Context()); (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: %v, want %q", name, err, tt.want)
+		}
+	}
+	c := newClaim(t, NewFake("a"))
+	c.h.Rejected = &locked{Fake: NewFake("a")}
+	if err := c.rejects(t.Context()); err == nil {
+		t.Error("nobody said which key to look for")
+	}
+	if c.h.Secret = BadKey; c.rejects(t.Context()) == nil {
+		t.Error("nobody counts the requests")
+	}
+}
+
+// TestTheProbeTellsOpenFromClosed uses real ports of this machine. No packet leaves it.
+func TestTheProbeTellsOpenFromClosed(t *testing.T) {
+	listen := func() (string, net.Listener) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l.Addr().String(), l
+	}
+	open, server := listen()
+	t.Cleanup(func() { server.Close() })
+	closed, gone := listen()
+	gone.Close()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each script stands in for the bash that the probe calls.
+	const silent = "#!/bin/sh\nexit 1\n"
+	deaf := "#!/bin/sh\ncase $2 in *'try()'*) exec " + bash + " \"$@\" ;; esac\nexit 1\n"
+	for name, tt := range map[string]struct {
+		sealed []string
+		stub   string // instead of bash
+		plain  bool   // no timeout command
+		want   string
+	}{
+		"closed":                     {[]string{closed}, "", false, ""},
+		"closed, no timeout command": {[]string{closed}, "", true, ""},
+		"open":                       {[]string{open}, "", false, open + " is open"},
+		"open, no timeout command":   {[]string{open}, "", true, open + " is open"},
+		"open after a closed one":    {[]string{closed, open}, "", false, open + " is open"},
+		"no way to open a port":      {[]string{closed}, deaf, false, "the guest is blind"},
+		"a silent bash":              {[]string{closed}, silent, false, "the probe ended with 1"},
+		"a bash that says yes":       {[]string{closed}, "#!/bin/sh\nexit 0\n", false, "no word about " + closed},
+		"a script as a place":        {[]string{"a:1; echo closed"}, "", false, "no place to probe"},
+		"no port":                    {[]string{closed, "a.com"}, "", false, "no place to probe"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bin := ""
+			if tt.stub != "" {
+				bin = t.TempDir()
+				if err := os.WriteFile(filepath.Join(bin, "bash"), []byte(tt.stub), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f := NewFake("a")
+			f.NewGuest = func(string) Guest {
+				g := NewShellGuest(t)
+				g.Bin = bin
+				return g
+			}
+			c := newClaim(t, f)
+			if err := errors.Join(c.create(t.Context()), c.boot(t.Context())); err != nil {
+				t.Fatal(err)
+			}
+			if tt.plain {
+				c.h.Provider = &dishonest{f, func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+					cmd.Script = strings.ReplaceAll(cmd.Script, "command -v timeout", "command -v no-such-tool")
+					return f.Exec(ctx, ref, cmd)
+				}}
+			}
+			c.h.Sealed = tt.sealed
+			if err := c.sealed(t.Context()); (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("%v, want %q", err, tt.want)
+			}
 		})
 	}
 }

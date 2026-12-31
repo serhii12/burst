@@ -717,7 +717,7 @@ func (r *run) clean(ctx context.Context) error {
 			return errors.Join(err, r.held.Apply(lease.OutcomeKnown{Work: r.state.work}))
 		}
 		if err == nil {
-			r.claim = seen
+			r.claim = seen.claim
 		}
 	}
 	return r.e.remove(ctx, r.held, r.p.Provider, r.claim, r.state.work)
@@ -790,9 +790,27 @@ func (r *run) weigh(obs provider.Observation, err error) {
 
 const vetTries = 3
 
+// vetResult is one answer about the sandbox of a lease. The claim alone allows its deletion.
+type vetResult struct {
+	claim claim
+	phase provider.Phase
+	cause error // why the cloud or the Adapter objects to a sandbox that is ours
+}
+
+// usable reports whether a command may run in the sandbox: it is ours, ready, and nobody
+// doubts its isolation.
+func (v vetResult) usable() bool {
+	return v.claim == ours && v.cause == nil && v.phase == provider.PhaseReady
+}
+
+// lost reports whether the sandbox can't run a command any more.
+func (v vetResult) lost() bool {
+	return v.claim == absent || v.cause == nil && v.phase == provider.PhaseInactive
+}
+
 // vet asks the cloud whose the sandbox of a lease is, in whatever phase it may be.
 // An error with errForeign means that nobody here may touch it.
-func (e *Engine) vet(ctx context.Context, p provider.Provider, l lease.Lease, tries int) (claim, error) {
+func (e *Engine) vet(ctx context.Context, p provider.Provider, l lease.Lease, tries int) (vetResult, error) {
 	for try := 1; ; try++ {
 		short, cancel := context.WithTimeout(ctx, callLimit)
 		obs, err := look(short, p, provider.Ref{ID: l.RemoteID})
@@ -800,19 +818,19 @@ func (e *Engine) vet(ctx context.Context, p provider.Provider, l lease.Lease, tr
 		cancel()
 		switch {
 		case err == nil && obs.Phase == provider.PhaseGone:
-			return absent, nil
+			return vetResult{claim: absent, phase: obs.Phase}, nil
 		case err == nil || obs.Owner != (provider.Owner{}):
 			if err := e.owns(l, obs.Owner); err != nil {
-				return unproven, fmt.Errorf("sandbox %s stays untouched, %w: %w", provider.SafeCode(l.RemoteID), errForeign, err)
+				return vetResult{}, fmt.Errorf("sandbox %s stays untouched, %w: %w", provider.SafeCode(l.RemoteID), errForeign, err)
 			}
-			return ours, nil
+			return vetResult{claim: ours, phase: obs.Phase, cause: err}, nil
 		case errors.Is(err, errForeign):
-			return unproven, fmt.Errorf("sandbox %s stays untouched: %w", provider.SafeCode(l.RemoteID), err)
+			return vetResult{}, fmt.Errorf("sandbox %s stays untouched: %w", provider.SafeCode(l.RemoteID), err)
 		case (transient(err) || late) && try < tries && rest(ctx, max(provider.AsFault(err).Wait(time.Now()), time.Duration(try)*time.Second)):
 		case !outage(obs, err):
-			return unproven, fmt.Errorf("sandbox %s stays untouched, %w: %w", provider.SafeCode(l.RemoteID), errForeign, err)
+			return vetResult{}, fmt.Errorf("sandbox %s stays untouched, %w: %w", provider.SafeCode(l.RemoteID), errForeign, err)
 		default:
-			return unproven, fmt.Errorf("whose is sandbox %s: %w", provider.SafeCode(l.RemoteID), err)
+			return vetResult{}, fmt.Errorf("whose is sandbox %s: %w", provider.SafeCode(l.RemoteID), err)
 		}
 	}
 }

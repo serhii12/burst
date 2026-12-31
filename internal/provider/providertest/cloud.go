@@ -46,6 +46,7 @@ type Cloud struct {
 	InboundClosed bool           // Boat: no signed links
 	HoldsLogins   bool           // Boat: the isolation flag failed
 	LoginsUnknown bool           // Boat: the reply leaves the isolation flag out
+	NetPolls      int            // Boat: so many looks at a ready sandbox find its network rules pending
 	DeleteStatus  string         // Boat: every deletion stays in this state
 	FailCreates   int            // InstaBox: so many create operations fail for lack of capacity
 	Limits        map[string]any // Boat: overrides of GET /limits
@@ -56,6 +57,8 @@ type Cloud struct {
 	Tier          string
 	AutoTopUp     any
 	NoMountPath   bool
+	// Drift changes the view of a Boat sandbox or an InstaBox machine before each reply.
+	Drift func(view map[string]any)
 
 	api  *Spec
 	name string
@@ -77,6 +80,7 @@ type simVM struct {
 	body   node
 	guest  *ShellGuest
 	polls  int
+	looks  int    // at the ready sandbox
 	state  string // vendor state, "" while it follows the polls
 	born   time.Time
 }
@@ -241,6 +245,15 @@ func (c *Cloud) drop(id string) {
 	}
 }
 
+// settling counts one more look at a ready sandbox and reports whether its network rules
+// are still pending.
+func (c *Cloud) settling(vm *simVM) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	vm.looks++
+	return vm.looks <= c.NetPolls
+}
+
 // booted advances the boot of vm and reports whether it is up.
 func (c *Cloud) booted(vm *simVM) bool {
 	c.mu.Lock()
@@ -303,6 +316,9 @@ func (c *Cloud) inPool(pool, cursor string, size int) (page []*simVM, next strin
 	}
 	return all[min(start, end):end], next
 }
+
+// overCap tells a command that said too much from one that ran out of time.
+func overCap(err error) bool { return err != nil && provider.AsFault(err).Code == "truncated" }
 
 func null(s string) any {
 	if s == "" {
@@ -437,7 +453,9 @@ func NewHeaven(t testing.TB) *Cloud {
 		if !known {
 			res, err := vm.guest.Exec(r.Context(), provider.Command{Script: q.Command, Timeout: time.Duration(q.Timeout) * time.Second})
 			out := finish(res)
-			if err != nil {
+			if overCap(err) {
+				out["stdout_bytes"], out["truncated"] = provider.MaxExecOutput+1, true
+			} else if err != nil {
 				out = node{"state": "cancelled", "exit_code": 0, "reason": node{"code": "execution_timeout", "message": "x"}}
 			}
 			c.mu.Lock()
@@ -564,7 +582,14 @@ func NewInstabox(t testing.TB) *Cloud {
 			}
 		}
 		secs, _ := vm.body["deleteAfterSeconds"].(float64)
-		return node{"id": vm.id, "state": state, "metadata": vm.labels, "createdAt": stamp(vm.born), "deleteAt": stamp(vm.born.Add(time.Duration(secs) * time.Second)), "runtime": node{"ready": up}, "name": vm.body["name"]}
+		out := node{"id": vm.id, "state": state, "metadata": vm.labels, "createdAt": stamp(vm.born), "deleteAt": stamp(vm.born.Add(time.Duration(secs) * time.Second)), "runtime": node{"ready": up}, "name": vm.body["name"], "vault": false}
+		if asked := obj(vm.body["networkPolicy"]); asked != nil {
+			out["networkPolicy"] = maps.Clone(asked)
+		}
+		if c.Drift != nil {
+			c.Drift(out)
+		}
+		return out
 	}
 	mux.HandleFunc("GET /v1/orgs", func(w http.ResponseWriter, r *http.Request) {
 		specs := []node{{"vcpus": 4, "memMiB": 8192, "persistentDiskGiB": 20}}
@@ -660,7 +685,7 @@ func NewInstabox(t testing.TB) *Cloud {
 			return
 		}
 		res, err := vm.guest.Exec(r.Context(), provider.Command{Script: q.Argv[4], Timeout: time.Duration(q.TimeoutSeconds) * time.Second})
-		c.reply(w, r, 200, node{"stdout": string(res.Stdout), "stderr": string(res.Stderr), "exitCode": res.Exit, "timedOut": err != nil, "truncated": false})
+		c.reply(w, r, 200, node{"stdout": string(res.Stdout), "stderr": string(res.Stderr), "exitCode": res.Exit, "timedOut": err != nil && !overCap(err), "truncated": overCap(err), "invalidUtf8": !utf8.Valid(res.Stdout) || !utf8.Valid(res.Stderr)})
 	})
 	mux.HandleFunc("PUT /v1/machines/{id}/files", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)

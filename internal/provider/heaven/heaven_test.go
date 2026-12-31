@@ -48,7 +48,9 @@ func TestConformance(t *testing.T) {
 			t.Parallel()
 			c := providertest.NewHeaven(t)
 			c.BootPolls, c.DeletePolls, c.Growing = 2, 2, name == "growing"
-			providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes})
+			wire := providertest.Refusing(t, func(*http.Request) string { return "Authorization" })
+			refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
+			providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes, Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
 			for _, r := range c.Requests("", "") {
 				if r.Query.Get("project") != providertest.ProjectID {
 					t.Errorf("%s %s has no project guard", r.Method, r.Path)
@@ -154,6 +156,18 @@ func TestExecReplies(t *testing.T) {
 			}
 			if f := provider.AsFault(err); f == nil || f.Kind != tt.kind || f.Effect != provider.EffectUncertain || res.Completed {
 				t.Errorf("%+v %v", res, err)
+			}
+		})
+	}
+	for _, encoding := range []string{"utf-8", "base64"} {
+		providertest.RefusesLongOutput(t, a, provider.Ref{ID: "sb-1"}, func(stdout string) {
+			size := len(stdout)
+			if encoding == "base64" {
+				stdout = enc([]byte(stdout))
+			}
+			c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+				providertest.WriteJSON(w, 200, map[string]any{"state": "finished", "exit_code": 0, "encoding": encoding, "stdout": stdout, "stdout_bytes": size, "truncated": false})
+				return true
 			}
 		})
 	}

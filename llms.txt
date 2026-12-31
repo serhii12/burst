@@ -9,8 +9,18 @@ If you are a coding agent, read these in order:
 - [AGENTS.md](AGENTS.md): architecture rules, Deep Modules glossary, state-machine rules, and required checks
 - [README.md](README.md): installation, configuration, commands, exit codes, and security model
 - [docs/providers.md](docs/providers.md): cloud adapter specs, quotas, pricing limits, and quirks
+- [skills/burst/SKILL.md](skills/burst/SKILL.md): how to use the CLI for a user, with the rules for money, patches and cleanup
 - [CONTRIBUTING.md](CONTRIBUTING.md): local setup, test commands, and pull request checklist
 - [SECURITY.md](SECURITY.md): threat model, guarantees, and private vulnerability reporting
+
+## Use
+
+`--json` prints one object per line. The last one is `done` or `error`, and `next` can name a command that helps. It is a hint, never a permission to spend money or to apply a patch.
+
+```sh
+burst doctor                       # free: checks the machine and every account
+burst run --json -- go test ./...  # paid: ask the user first
+```
 
 ## Package Map
 

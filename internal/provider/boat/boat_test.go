@@ -2,6 +2,7 @@ package boat
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -44,12 +45,19 @@ func TestConformance(t *testing.T) {
 			t.Parallel()
 			c := providertest.NewBoat(t)
 			c.BootPolls, c.DeletePolls, c.InboundClosed = 1, 2, mode == "inbound closed"
-			a := adapter(t, c, func(c *Config) { c.DisablePresigned = mode == "links disabled" })
+			c.Tier, c.NetPolls = "500", 2
+			a := adapter(t, c, func(c *Config) {
+				if c.DisablePresigned = mode == "links disabled"; c.DisablePresigned { // and the whole way with network rules
+					c.Egress, c.InboundClosed = []string{"registry.npmjs.org", "github.com"}, true
+				}
+			})
 			sizes := []int{0, 1, directMax, directMax + 1, 9 << 20}
 			if mode == "signed links" {
 				sizes[4] = 20 << 20 // the other two share the way in pieces
 			}
-			providertest.Conformance(t, providertest.Harness{Provider: a, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes})
+			wire := providertest.Refusing(t, func(*http.Request) string { return "Authorization" })
+			refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
+			providertest.Conformance(t, providertest.Harness{Provider: a, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes, Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
 			links, signed := len(c.Requests("POST", "-url")), len(c.Requests("", "/signed/"))
 			switch mode {
 			case "signed links":
@@ -178,6 +186,14 @@ func TestExecReplies(t *testing.T) {
 			t.Errorf("%s: %+v %v", tt.name, res, err)
 		}
 	}
+	providertest.RefusesLongOutput(t, a, provider.Ref{ID: "bx_aaaaaaaa"}, func(stdout string) {
+		m := base()
+		m["stdout"], m["stdoutTruncated"], m["stderrTruncated"], m["timedOut"] = stdout, false, false, false
+		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			providertest.WriteJSON(w, 200, m)
+			return true
+		}
+	})
 }
 
 func TestErrorMapping(t *testing.T) {
@@ -334,7 +350,8 @@ func TestSignedUploadFailureIsNotHidden(t *testing.T) {
 
 func TestConfigRules(t *testing.T) {
 	good := Config{Account: provider.AccountKey{Provider: "boat", AccountID: "w"}, Key: func() string { return "k" }}
-	for i, change := range []func(*Config){func(c *Config) { c.From = "bsh_x" }, func(c *Config) { c.DenyEgress, c.Egress = true, []string{"a"} }, func(c *Config) { c.Key = nil }} {
+	for i, change := range []func(*Config){func(c *Config) { c.From = "bsh_x" }, func(c *Config) { c.DenyEgress, c.Egress = true, []string{"a"} }, func(c *Config) { c.Key = nil },
+		func(c *Config) { c.Egress = []string{"a", ""} }, func(c *Config) { c.Egress = []string{"a", "b", "a"} }} {
 		c := good
 		change(&c)
 		if _, err := New(c); err == nil {
@@ -606,6 +623,183 @@ func TestOnlyItsOwnDeletionIsAProof(t *testing.T) {
 			providertest.ProvesDeletion(t, name+", inspect "+status, tt.inspect, phase, obs, err)
 			obs, err = a.Delete(t.Context(), provider.Ref{ID: id}, "k")
 			providertest.ProvesDeletion(t, name+", delete "+status, tt.remove, phase, obs, err)
+		}
+	}
+}
+
+// boxed is a sandbox of the cloud with the labels of owner. more are its other fields.
+func boxed(t *testing.T, owner provider.Owner, state, more string) string {
+	t.Helper()
+	labels, err := json.Marshal(owner.Labels())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf(`{"id":"bx_aaaaaaaa","state":%q,"labels":%s,"createdAt":"2026-12-31T00:00:00Z"%s}`, state, labels, more)
+}
+
+// TestOnlyProvenNetworkRulesRunAJob: a profile with rules takes a sandbox only when the cloud
+// says, in one look, that exactly these rules hold.
+func TestOnlyProvenNetworkRulesRunAJob(t *testing.T) {
+	deny := func(c *Config) { c.DenyEgress = true }
+	allow := func(c *Config) { c.Egress = []string{"b.com", "https://a.com/x"} }
+	inbound := func(c *Config) { c.InboundClosed = true }
+	both := func(c *Config) { c.DenyEgress, c.InboundClosed = true, true }
+	const (
+		unproven, mismatch, loose = "network_unproven", "network_mismatch", "network_not_enforced"
+		denied                    = `"mode":"deny","allow":[],"status":"enforced","updatedAt":null`
+		listed                    = `"mode":"allow","status":"enforced","updatedAt":"2026-12-31T00:00:00Z"`
+	)
+	with := func(rules string) string { return `,"holdsCreatorLogins":false,"network":{` + rules + `}` }
+	for name, tt := range map[string]struct {
+		change func(*Config)
+		more   string // after the labels
+		phase  provider.Phase
+		code   string
+	}{
+		"denied":                       {deny, with(denied), provider.PhaseReady, ""},
+		"denied, news in the reply":    {deny, with(denied + `,"apiBound":null,"source":"sandbox","later":{"a":1}`), provider.PhaseReady, ""},
+		"denied, empty extra lists":    {deny, with(denied + `,"httpsAllow":[],"inboundAllow":[],"inbound":"open"`), provider.PhaseReady, ""},
+		"allowed in another order":     {allow, with(listed + `,"allow":["https://a.com/x","b.com"]`), provider.PhaseReady, ""},
+		"inbound closed, open way out": {inbound, with(`"mode":"open","allow":[],"status":"enforced","updatedAt":null,"inbound":"boat-only"`), provider.PhaseReady, ""},
+		"inbound closed, no way out":   {inbound, with(denied + `,"inbound":"boat-only"`), provider.PhaseReady, ""},
+		"both":                         {both, with(denied + `,"inbound":"boat-only"`), provider.PhaseReady, ""},
+		"no rules wanted":              {nil, with(`"mode":7`), provider.PhaseReady, ""},
+		"no rules wanted or sent":      {nil, `,"holdsCreatorLogins":false`, provider.PhaseReady, ""},
+
+		"pending":                 {deny, with(`"status":"pending"`), provider.PhasePending, ""},
+		"pending with other ones": {deny, with(`"mode":"open","allow":["x"],"status":"pending","updatedAt":null`), provider.PhasePending, ""},
+
+		"no network":            {deny, `,"holdsCreatorLogins":false`, provider.PhaseUnknown, unproven},
+		"network in other case": {deny, `,"holdsCreatorLogins":false,"Network":{` + denied + `}`, provider.PhaseUnknown, unproven},
+		"network is null":       {deny, `,"holdsCreatorLogins":false,"network":null`, provider.PhaseUnknown, unproven},
+		"network is a list":     {deny, `,"holdsCreatorLogins":false,"network":[]`, provider.PhaseUnknown, unproven},
+		"network is a text":     {deny, `,"holdsCreatorLogins":false,"network":"deny"`, provider.PhaseUnknown, unproven},
+		"no status":             {deny, with(`"mode":"deny","allow":[],"updatedAt":null`), provider.PhaseUnknown, unproven},
+		"status in other case":  {deny, with(`"mode":"deny","allow":[],"Status":"enforced","updatedAt":null`), provider.PhaseUnknown, unproven},
+		"status is null":        {deny, with(`"mode":"deny","allow":[],"status":null,"updatedAt":null`), provider.PhaseUnknown, unproven},
+		"status is a flag":      {deny, with(`"mode":"deny","allow":[],"status":true,"updatedAt":null`), provider.PhaseUnknown, unproven},
+		"status none":           {deny, with(`"mode":"deny","allow":[],"status":"none","updatedAt":null`), provider.PhaseUnknown, loose},
+		"status empty":          {deny, with(`"mode":"deny","allow":[],"status":"","updatedAt":null`), provider.PhaseUnknown, loose},
+		"status unknown":        {deny, with(`"mode":"deny","allow":[],"status":"Enforced","updatedAt":null`), provider.PhaseUnknown, loose},
+		"no updatedAt":          {deny, with(`"mode":"deny","allow":[],"status":"enforced"`), provider.PhaseUnknown, unproven},
+		"updatedAt is a number": {deny, with(`"mode":"deny","allow":[],"status":"enforced","updatedAt":7`), provider.PhaseUnknown, unproven},
+		"no mode":               {deny, with(`"allow":[],"status":"enforced","updatedAt":null`), provider.PhaseUnknown, unproven},
+		"mode is null":          {deny, with(`"mode":null,"allow":[],"status":"enforced","updatedAt":null`), provider.PhaseUnknown, unproven},
+		"mode open":             {deny, with(`"mode":"open","allow":[],"status":"enforced","updatedAt":null`), provider.PhaseUnknown, mismatch},
+		"no allow":              {deny, with(`"mode":"deny","status":"enforced","updatedAt":null`), provider.PhaseUnknown, unproven},
+		"allow is null":         {deny, with(`"mode":"deny","allow":null,"status":"enforced","updatedAt":null`), provider.PhaseUnknown, unproven},
+		"allow is a text":       {deny, with(`"mode":"deny","allow":"","status":"enforced","updatedAt":null`), provider.PhaseUnknown, unproven},
+		"denied but one entry":  {deny, with(`"mode":"deny","allow":["a.com"],"status":"enforced","updatedAt":null`), provider.PhaseUnknown, mismatch},
+
+		"httpsAllow with an entry":   {deny, with(denied + `,"httpsAllow":["a.com"]`), provider.PhaseUnknown, mismatch},
+		"httpsAllow with a null":     {deny, with(denied + `,"httpsAllow":[null]`), provider.PhaseUnknown, mismatch},
+		"httpsAllow is null":         {deny, with(denied + `,"httpsAllow":null`), provider.PhaseUnknown, unproven},
+		"inboundAllow with an entry": {both, with(denied + `,"inbound":"boat-only","inboundAllow":["1.2.3.4"]`), provider.PhaseUnknown, mismatch},
+		"inboundAllow is an object":  {deny, with(denied + `,"inboundAllow":{}`), provider.PhaseUnknown, unproven},
+		"httpsAllow of an asked one": {allow, with(listed + `,"allow":["b.com","https://a.com/x"],"httpsAllow":["b.com"]`), provider.PhaseUnknown, mismatch},
+
+		"inboundAllow in other case":  {deny, with(denied + `,"InboundAllow":["1.2.3.4"]`), provider.PhaseUnknown, unproven},
+		"httpsAllow in other case":    {deny, with(denied + `,"HTTPSALLOW":["a.com"]`), provider.PhaseUnknown, unproven},
+		"inbound in other case":       {deny, with(denied + `,"Inbound":"open"`), provider.PhaseUnknown, unproven},
+		"an empty rule in other case": {deny, with(denied + `,"InboundAllow":[]`), provider.PhaseUnknown, unproven},
+
+		"one entry less":         {allow, with(listed + `,"allow":["b.com"]`), provider.PhaseUnknown, mismatch},
+		"one entry more":         {allow, with(listed + `,"allow":["b.com","https://a.com/x","c.com"]`), provider.PhaseUnknown, mismatch},
+		"another entry":          {allow, with(listed + `,"allow":["b.com","https://a.com/X"]`), provider.PhaseUnknown, mismatch},
+		"an entry twice":         {allow, with(listed + `,"allow":["b.com","b.com"]`), provider.PhaseUnknown, unproven},
+		"an entry is null":       {allow, with(listed + `,"allow":["b.com",null]`), provider.PhaseUnknown, unproven},
+		"an entry is empty":      {allow, with(listed + `,"allow":["b.com",""]`), provider.PhaseUnknown, unproven},
+		"an entry is a number":   {allow, with(listed + `,"allow":["b.com",7]`), provider.PhaseUnknown, unproven},
+		"allowed but denied":     {allow, with(denied), provider.PhaseUnknown, mismatch},
+		"inbound missing":        {inbound, with(denied), provider.PhaseUnknown, mismatch},
+		"inbound open":           {inbound, with(denied + `,"inbound":"open"`), provider.PhaseUnknown, mismatch},
+		"inbound is null":        {inbound, with(denied + `,"inbound":null`), provider.PhaseUnknown, unproven},
+		"inbound unknown":        {deny, with(denied + `,"inbound":"some"`), provider.PhaseUnknown, unproven},
+		"inbound with a list":    {inbound, with(`"mode":"allow","allow":["a.com"],"status":"enforced","updatedAt":null,"inbound":"boat-only"`), provider.PhaseUnknown, mismatch},
+		"inbound, open and more": {inbound, with(`"mode":"open","allow":["a.com"],"status":"enforced","updatedAt":null,"inbound":"boat-only"`), provider.PhaseUnknown, mismatch},
+
+		"logins win over the network": {deny, `,"holdsCreatorLogins":true,"network":{` + denied + `}`, provider.PhaseUnknown, "holds_creator_logins"},
+		"logins in other case":        {nil, `,"HOLDSCREATORLOGINS":false`, provider.PhaseUnknown, "isolation_unproven"},
+		"logins are null":             {nil, `,"holdsCreatorLogins":null`, provider.PhaseUnknown, "isolation_unproven"},
+		"logins are a text":           {nil, `,"holdsCreatorLogins":"false"`, provider.PhaseUnknown, "isolation_unproven"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := providertest.NewBoat(t)
+			owner := spec(t, time.Hour).Owner
+			c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+				w.Write([]byte(`{"ok":true,"type":"sandbox.info","sandbox":` + boxed(t, owner, "ready", tt.more) + `}`))
+				return true
+			}
+			obs, err := adapter(t, c, tt.change).Inspect(t.Context(), provider.Ref{ID: "bx_aaaaaaaa"})
+			f := provider.AsFault(err)
+			if (f == nil) != (tt.code == "") || f != nil && (f.Kind != provider.FaultIsolation || f.Effect != provider.EffectAccepted || f.Code != tt.code) {
+				t.Errorf("%v, want the code %q", err, tt.code)
+			}
+			if obs.Phase != tt.phase || obs.Owner != owner || obs.Ref.ID != "bx_aaaaaaaa" || obs.Created.IsZero() || (obs.Reason == "network_pending") != (tt.phase == provider.PhasePending) {
+				t.Errorf("%+v", obs) // without the owner nobody could delete it
+			}
+			if n := len(c.Requests("", "")); n != 1 {
+				t.Errorf("%d requests for one look", n)
+			}
+		})
+	}
+}
+
+// TestACreateReplyProvesNoNetworkRules: it may say "ready" and leave the rules out. With rules to
+// prove, the sandbox isn't usable before a look at it.
+func TestACreateReplyProvesNoNetworkRules(t *testing.T) {
+	for name, tt := range map[string]struct {
+		change func(*Config)
+		more   string
+		phase  provider.Phase
+		code   string
+	}{
+		"logins twice":             {nil, `,"holdsCreatorLogins":true,"holdsCreatorLogins":false`, provider.PhaseUnknown, "ambiguous_reply"},
+		"logins in two spellings":  {nil, `,"holdsCreatorLogins":false,"HoldsCreatorLogins":true`, provider.PhaseUnknown, "ambiguous_reply"},
+		"rules wanted":             {func(c *Config) { c.DenyEgress = true }, `,"holdsCreatorLogins":false`, provider.PhasePending, ""},
+		"rules wanted, bad ones":   {func(c *Config) { c.InboundClosed = true }, `,"holdsCreatorLogins":false,"network":7`, provider.PhasePending, ""},
+		"no rules wanted":          {nil, `,"holdsCreatorLogins":false`, provider.PhaseReady, ""},
+		"rules wanted, but logins": {func(c *Config) { c.DenyEgress = true }, `,"holdsCreatorLogins":true`, provider.PhaseUnknown, "holds_creator_logins"},
+		"rules wanted, no word":    {func(c *Config) { c.DenyEgress = true }, ``, provider.PhaseUnknown, "isolation_unproven"},
+	} {
+		c := providertest.NewBoat(t)
+		s := spec(t, time.Hour)
+		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			w.WriteHeader(http.StatusAccepted)
+			w.Write([]byte(`{"ok":true,"type":"sandbox.created","sandbox":` + boxed(t, s.Owner, "ready", tt.more) + `}`))
+			return true
+		}
+		obs, err := adapter(t, c, tt.change).Create(t.Context(), s)
+		code := ""
+		if f := provider.AsFault(err); f != nil {
+			code = f.Code
+		}
+		id, owner := "bx_aaaaaaaa", s.Owner
+		if tt.code == "ambiguous_reply" { // nothing in it counts, so the caller must look for the sandbox
+			id, owner = "", provider.Owner{}
+			if f := provider.AsFault(err); f != nil && f.Effect != provider.EffectUncertain {
+				t.Errorf("%s: %+v", name, f)
+			}
+		}
+		if obs.Phase != tt.phase || code != tt.code || obs.Ref.ID != id || obs.Owner != owner || len(c.Requests("", "")) != 1 {
+			t.Errorf("%s: %+v %v", name, obs, err)
+		}
+	}
+}
+
+// TestNoRuleHidesASandboxFromTheList: a reaper must see each sandbox, whatever the cloud says
+// about its isolation.
+func TestNoRuleHidesASandboxFromTheList(t *testing.T) {
+	c := providertest.NewBoat(t)
+	owner := spec(t, time.Hour).Owner
+	for _, more := range []string{``, `,"network":7`, `,"network":{"allow":null,"status":[]}`, `,"holdsCreatorLogins":"maybe","network":null`} {
+		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			w.Write([]byte(`{"ok":true,"type":"sandbox.list","sandboxes":[` + boxed(t, owner, "ready", more) + `],"pageInfo":{"hasMore":false,"nextCursor":null}}`))
+			return true
+		}
+		sb, found, err := provider.Find(t.Context(), adapter(t, c, func(c *Config) { c.DenyEgress = true }), owner.Pool, owner.Lease)
+		if err != nil || !found || sb.Owner != owner || sb.Phase != provider.PhaseReady {
+			t.Errorf("%s: %+v %v %v", more, sb, found, err)
 		}
 	}
 }

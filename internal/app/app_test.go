@@ -12,11 +12,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/serhii12/burst/internal/fsx"
 	"github.com/serhii12/burst/internal/lease"
@@ -325,6 +327,46 @@ func TestBoatWithPersonalLoginsNeverRunsAJob(t *testing.T) {
 	}
 }
 
+// TestAnUnprovenIsolationNeverRunsAJob: the cloud takes the create request, but the machine that
+// it shows isn't the one that the profile asked for.
+func TestAnUnprovenIsolationNeverRunsAJob(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		cloud, options, code string
+		drift                func(view map[string]any)
+	}{
+		"boat enforces nothing": {"boat", `{"org":"acct-boat","deny_egress":true}`, "network_not_enforced", func(view map[string]any) { object(t, view, "network")["status"] = "none" }},
+		"boat is open":          {"boat", `{"org":"acct-boat","egress":["a.com"]}`, "network_mismatch", func(view map[string]any) { object(t, view, "network")["mode"] = "open" }},
+		"boat lets others in":   {"boat", `{"org":"acct-boat","inbound":"boat-only"}`, "network_mismatch", func(view map[string]any) { object(t, view, "network")["inboundAllow"] = []string{"x"} }},
+		"instabox has a vault":  {"instabox", `{"template_id":"agent-browser","restricted":true}`, "vault_attached", func(view map[string]any) { view["vault"] = true }},
+		"a vault, open network": {"instabox", `{"template_id":"agent-browser"}`, "vault_attached", func(view map[string]any) { view["vault"] = true }},
+		"instabox is open":      {"instabox", `{"template_id":"agent-browser","restricted":true}`, "network_mismatch", func(view map[string]any) { view["networkPolicy"] = map[string]any{"outbound": "open"} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, tt.cloud)
+			h.edit(func(c map[string]any) {
+				object(t, c, "profiles", tt.cloud)["options"] = json.RawMessage(tt.options)
+			})
+			sim := h.clouds[tt.cloud]
+			sim.Drift = tt.drift
+			if tt.cloud == "boat" {
+				sim.Tier = "500" // the plan that has network rules
+			}
+			code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "echo", "ran")
+			commands, creates := len(sim.Requests("POST", "/commands"))+len(sim.Requests("POST", "/exec")), 0
+			for _, r := range sim.Requests("POST", "") {
+				if strings.HasSuffix(r.Path, "/sandboxes") || strings.HasSuffix(r.Path, "/machines") {
+					creates++
+				}
+			}
+			if code != 2 || strings.Contains(out, "ran") || !strings.Contains(errs, tt.code) || commands != 0 || creates != 1 || len(sim.Requests("DELETE", "")) != 1 || len(sim.Alive()) != 0 {
+				t.Errorf("exit %d out %q, %d creates, %d commands, alive %v\n%s", code, out, creates, commands, sim.Alive(), errs)
+			}
+		})
+	}
+}
+
 func TestShardsAndPrefixes(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")
@@ -377,6 +419,326 @@ func TestUsageErrorsMakeNoSandbox(t *testing.T) {
 	for _, args := range [][]string{{"help"}, {"version"}, {"run", "-h"}, {"print", "cron"}} {
 		if code, _, _ := h.run(args...); code != 0 {
 			t.Errorf("%v: exit %d", args, code)
+		}
+	}
+}
+
+// records decodes NDJSON and wants each line to be one object.
+func records(t *testing.T, out string) []map[string]any {
+	t.Helper()
+	var all []map[string]any
+	for l := range strings.Lines(out) {
+		var r map[string]any
+		if err := json.Unmarshal([]byte(l), &r); err != nil {
+			t.Fatalf("not JSON: %q", l)
+		}
+		all = append(all, r)
+	}
+	return all
+}
+
+// safeNext wants a hint that is one line for burst, spends no money and changes no tree. The binary
+// must know the command, too.
+func safeNext(t *testing.T, g cliGrammar, next string) {
+	t.Helper()
+	free := regexp.MustCompile(`^burst (help|status|doctor|reap|reap --stateless|print cron|print cron-reaper|[a-z]+ -h|(apply l[0-9a-f]{20} --check|collect l[0-9a-f]{20} --wait))$`)
+	if next == "" {
+		return
+	}
+	if checked, findings := checkDocs("`"+next+"`", g); !free.MatchString(next) || checked != 1 || len(findings) != 0 {
+		t.Errorf("a program could run %q without asking, %v", next, findings)
+	}
+}
+
+// openLease runs a job whose sandbox can't be deleted, and returns its lease.
+func (h *host) openLease() lease.Lease {
+	h.t.Helper()
+	h.fake.Fail = func(op string, _ int) error {
+		if op == "delete" {
+			return provider.Reject(provider.FaultTerminal, "fake", op, "not now")
+		}
+		return nil
+	}
+	if code, _, errs := h.run("run", "--repo", h.repo, "--no-patch", "--", "true"); code != 3 {
+		h.t.Fatalf("exit %d\n%s", code, errs)
+	}
+	h.fake.Fail = nil
+	l := h.leases()
+	return l[len(l)-1]
+}
+
+// TestAFailureEndsWithOneErrorRecord: a program that asked for JSON hears of each early failure on
+// stdout, with the exit code. Without that wish stdout stays empty. A person reads the same text.
+func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	grammar := binaryGrammar(t)
+	open, id, none := h.openLease(), provider.NewLeaseID(), filepath.Join(h.home, "none", "config.json")
+	run := func(args ...string) []string { return append([]string{"run", "--repo", h.repo}, args...) }
+	busy := func() func() {
+		held, ok, err := h.store().TryAcquire(open.ID)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		return func() { held.Release(t.Context()) }
+	}
+	denied := func() func() {
+		h.policy = filepath.Join(h.home, "policy.json")
+		os.WriteFile(h.policy, []byte("{"), 0o600)
+		return func() { h.policy += ".none" }
+	}
+	small := func() func() {
+		h.fake.T.MaxSourceBytes = 10
+		return func() { h.fake.T.MaxSourceBytes = 1 << 20 }
+	}
+	secret := func() func() {
+		os.WriteFile(filepath.Join(h.repo, "a.txt"), []byte("x "+providertest.Key), 0o644)
+		return func() { os.WriteFile(filepath.Join(h.repo, "a.txt"), []byte("one\n"), 0o644) }
+	}
+	foreign := func() func() {
+		old := open.RemoteID
+		h.fake.Edit(old, func(sb *provider.Sandbox) { sb.Owner = provider.Owner{} })
+		return func() {}
+	}
+	for _, tt := range []struct {
+		name string
+		args []string
+		with func() func() // sets the trap, and returns how to remove it
+		exit int
+		code string // "" when nobody asked for JSON
+		next string
+	}{
+		{"unknown command", []string{"fly", "--json"}, nil, 4, "unknown_command", "burst help"},
+		{"flag before the command", []string{"--json", "run", "--", "x"}, nil, 4, "unknown_command", "burst help"},
+		{"unknown command for a person", []string{"fly"}, nil, 4, "", ""},
+		{"bad flag after the wish", run("--json", "--nope", "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"bad flag before the wish", run("--nope", "--json", "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"bad value", []string{"prune", "--older", "soon", "--json"}, nil, 4, "usage", "burst prune -h"},
+		{"json=true", run("-json=true", "--nope", "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"the last wish counts", run("--json", "--nope", "--json=false", "--", "x"), nil, 4, "", ""},
+		{"a name is no wish", run("--name", "--json"), nil, 4, "", ""},
+		{"a name is no wish, bad flag", run("--name", "--json", "--nope", "--", "x"), nil, 4, "", ""},
+		{"a name and a wish", run("--name", "--json", "--json"), nil, 4, "usage", "burst run -h"},
+		{"a word of the job is no wish", run("--nope", "--", "echo", "--json"), nil, 4, "", ""},
+		{"a switch has no value", run("--no-patch", "--json"), nil, 4, "usage", "burst run -h"},
+		{"no lease named", []string{"collect", "--json"}, nil, 4, "usage", "burst collect -h"},
+		{"bad job", run("--json", "--ttl", "10m", "--timeout", "9m", "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"print has no flags", []string{"print", "nope", "--json"}, nil, 4, "usage", "burst help"},
+		{"unknown lease, status", []string{"status", id, "--json"}, nil, 4, "not_found", "burst status"},
+		{"unknown lease, collect", []string{"collect", id, "--json"}, nil, 4, "not_found", "burst status"},
+		{"unknown lease, apply", []string{"apply", id, "--json"}, nil, 4, "not_found", "burst status"},
+		{"unknown wave, cancel", []string{"cancel", "--wave", "w0", "--json"}, nil, 4, "not_found", "burst status"},
+		{"no patch", []string{"apply", open.ID, "--json"}, nil, 4, "not_found", "burst status"},
+		{"no config", []string{"status", "--json", "--config", none}, nil, 4, "config", "burst doctor"},
+		{"unknown profile", run("--json", "--profile", "zz", "--", "x"), nil, 4, "config", "burst doctor"},
+		{"a key as the ttl", run("--json", "--ttl", providertest.Key, "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"a key as the ttl for a person", run("--ttl="+providertest.Key, "--", "x"), nil, 4, "", ""},
+		{"a key as a number", run("--json", "--attempts", providertest.Key, "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"a key as a flag", run("--json", "--"+providertest.Key, "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"a key as a command", []string{providertest.Key, "--json"}, nil, 4, "unknown_command", "burst help"},
+		{"a key as a topic", []string{"print", providertest.Key, "--json"}, nil, 4, "usage", "burst help"},
+		{"a key as the profile", run("--json", "--profile", providertest.Key, "--", "x"), nil, 4, "config", "burst doctor"},
+		{"a key as the profile for a person", run("--profile", providertest.Key, "--", "x"), nil, 4, "", ""},
+		{"a key as the name", run("--json", "--name", providertest.Key, "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"a key as the name and in the job", run("--json", "--name", providertest.Key, "--", "echo", providertest.Key), nil, 4, "usage", "burst run -h"},
+		{"a key in the name of a bad job", run("--json", "--name", "x"+providertest.Key, "--ttl", "10m", "--timeout", "9m", "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"a key as the lease", []string{"status", providertest.Key, "--json"}, nil, 4, "not_found", "burst status"},
+		{"a key as the wave", []string{"cancel", "--wave", providertest.Key, "--json"}, nil, 4, "not_found", "burst status"},
+		{"a key as the config", []string{"status", "--json", "--config", filepath.Join(h.home, providertest.Key)}, nil, 4, "config", "burst doctor"},
+		{"a key as the repo", []string{"run", "--json", "--repo", filepath.Join(h.home, providertest.Key), "--", "x"}, nil, 4, "export", ""},
+		{"no repo", []string{"run", "--json", "--repo", h.home, "--", "x"}, nil, 4, "export", ""},
+		{"a secret in the tree", run("--json", "--", "true"), secret, 4, "export", ""},
+		{"too large after the export", run("--json", "--", "true"), small, 4, "export", ""},
+		{"denied", []string{"status", "--json"}, denied, 4, "policy_denied", ""},
+		{"denied before the help", []string{"run", "-h", "--json"}, denied, 4, "policy_denied", ""},
+		{"busy", []string{"collect", open.ID, "--json"}, busy, 4, "busy", "burst collect " + open.ID + " --wait"},
+		{"not ours any more", []string{"collect", open.ID, "--json"}, foreign, 3, "debt", "burst reap"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.with != nil {
+				defer tt.with()()
+			}
+			code, out, errs := h.run(tt.args...)
+			if code != tt.exit || !strings.HasPrefix(errs, "burst: ") && !strings.Contains(errs, "\nburst: ") {
+				t.Errorf("exit %d\n%s", code, errs)
+			}
+			if strings.Contains(out+errs, providertest.Key) {
+				t.Errorf("the key is in %q or %q", out, errs)
+			}
+			all := records(t, out)
+			if tt.code == "" {
+				if len(all) != 0 {
+					t.Errorf("nobody asked for %s", out)
+				}
+				return
+			}
+			n := 0
+			for _, r := range all {
+				if r["event"] == "error" {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("%d error records\n%s", n, out)
+			}
+			end := all[len(all)-1]
+			next, _ := end["next"].(string)
+			message, _ := end["message"].(string)
+			if end["event"] != "error" || end["exit"] != float64(code) || end["code"] != tt.code || next != tt.next {
+				t.Errorf("%v, want the code %q and the hint %q", end, tt.code, tt.next)
+			}
+			if _, there := end["next"]; there != (tt.next != "") {
+				t.Error("an empty hint is no hint")
+			}
+			if message == "" || len(message) > maxSummary || strings.ContainsAny(message, "\n\t\x1b") || strings.Contains(message, providertest.Key) {
+				t.Errorf("message %q", message)
+			}
+			safeNext(t, grammar, next)
+		})
+	}
+	if code, out, errs := h.run("doctor", "--config", filepath.Join(h.home, providertest.Key)); code != 4 || strings.Contains(out+errs, providertest.Key) {
+		t.Errorf("doctor: %d %q %q", code, out, errs)
+	}
+	if code, out, errs := h.run("run", "--json", "-h"); code != 0 || out != "" || !strings.Contains(errs, "-parallel") && !strings.Contains(errs, "-attempts") {
+		t.Errorf("help is no failure: %d %q", code, out)
+	}
+}
+
+// TestAKeyIsHiddenInEachSpelling: one key can start with another one, and an error can quote it.
+func TestAKeyIsHiddenInEachSpelling(t *testing.T) {
+	short, long := `sk"0123456789\abcdef`, `sk"0123456789\abcdef-long`
+	a := &app{}
+	a.remember([]fsx.Secret{fsx.NewSecret(short), fsx.NewSecret(long)})
+	if got := a.hide(fmt.Sprintf("%s %q %s %q", short, short, long, long)); got != `[redacted] "[redacted]" [redacted] "[redacted]"` {
+		t.Errorf("%q", got)
+	}
+}
+
+func TestExplainAndSummarize(t *testing.T) {
+	plain := errors.New("x")
+	for _, tt := range []struct {
+		code       int
+		err        error
+		word, next string
+	}{
+		{1, plain, "error", ""}, {2, plain, "infra", "burst doctor"}, {3, plain, "debt", "burst reap"}, {130, plain, "interrupted", "burst status"},
+		{4, &usageError{plain}, "config", "burst doctor"}, {4, badUsage("x"), "usage", "burst run -h"}, {1, fmt.Errorf("x: %w", lease.ErrBusy), "busy", "burst status"},
+		{4, &usageError{errors.Join(plain, coded("a", "", plain))}, "a", ""},
+		{4, &usageError{coded("outer", "", fmt.Errorf("y: %w", coded("inner", "burst help", plain)))}, "inner", "burst help"},
+	} {
+		if word, next := explain("run", tt.code, tt.err); word != tt.word || next != tt.next {
+			t.Errorf("%d %v: %q %q", tt.code, tt.err, word, next)
+		}
+	}
+	if coded("a", "", nil) != nil {
+		t.Error("no error got a code")
+	}
+	for in, want := range map[string]string{"a\nb": "a; b", "a\x1b[31m\tb\n\n c ": "a[31m b; c", strings.Repeat("\u20ac", 200): strings.Repeat("\u20ac", 166)} {
+		if got := summarize(errors.New(in)); got != want {
+			t.Errorf("%q: %q", in, got)
+		}
+	}
+}
+
+// TestHintsAreSafeCommands: a record names what to run next, only when that helps.
+func TestHintsAreSafeCommands(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	grammar := binaryGrammar(t)
+	hints := func(args ...string) (int, map[string]string) {
+		t.Helper()
+		code, out, errs := h.run(args...)
+		got := map[string]string{}
+		for _, r := range records(t, out) {
+			next, there := r["next"].(string)
+			if there == (next == "") {
+				t.Errorf("an empty hint in %v", r)
+			}
+			safeNext(t, grammar, next)
+			key := r["event"]
+			if key == nil {
+				key = r["check"]
+			}
+			got[fmt.Sprint(key)] = next
+			if r["event"] == "done" && r["exit"] != float64(code) {
+				t.Errorf("exit %d, but %v\n%s", code, r, errs)
+			}
+		}
+		return code, got
+	}
+	job := func(script string) []string {
+		return []string{"run", "--json", "--repo", h.repo, "--", "bash", "-c", script}
+	}
+	if code, got := hints("doctor", "--json"); code != 0 || got["reaper"] != "burst print cron" || got["leases"] != "" {
+		t.Errorf("%d %v", code, got)
+	}
+	if code, got := hints(job("echo two >> a.txt")...); code != 0 || got["result"] != "burst apply "+h.leases()[0].ID+" --check" || got["done"] != "" {
+		t.Errorf("a patch: %d %v", code, got)
+	}
+	if code, got := hints(job("true")...); code != 0 || got["result"]+got["done"] != "" {
+		t.Errorf("no patch: %d %v", code, got)
+	}
+	if code, got := hints(job("mkdir -p .github/workflows; echo x > .github/workflows/w.yml")...); code != 1 || got["result"]+got["done"] != "" {
+		t.Errorf("a rejected patch: %d %v", code, got)
+	}
+	h.fake.Fail = func(op string, _ int) error {
+		if op == "delete" {
+			return provider.Reject(provider.FaultTerminal, "fake", op, "not now")
+		}
+		return nil
+	}
+	if code, got := hints(job("echo two >> a.txt")...); code != 3 || got["result"] != "burst reap" || got["done"] != "burst reap" {
+		t.Errorf("a debt: %d %v", code, got)
+	}
+	open := h.leases()[len(h.leases())-1]
+	open.Expires = time.Now().Add(-time.Hour) // on the disk, between two processes
+	raw, err := json.Marshal(open)
+	if err := errors.Join(err, os.WriteFile(h.store().Path(open.ID, "lease.json"), raw, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.Edit(open.RemoteID, func(sb *provider.Sandbox) { sb.Phase = provider.PhaseFailed })
+	h.run("reap")
+	if code, got := hints("doctor", "--json"); code != 1 || got["reaper"] != "burst reap" || got["leases"] != "burst reap" {
+		t.Errorf("an overdue debt: %d %v", code, got)
+	}
+	if code, got := hints("doctor", "--json", "--reaper"); code != 1 || got["reaper"] != "burst reap --stateless" {
+		t.Errorf("a reaper with trouble: %d %v", code, got)
+	}
+	h = newHost(t, "fake")
+	if code, got := hints("doctor", "--json", "--reaper"); code != 0 || got["reaper"] != "burst print cron-reaper" {
+		t.Errorf("a new reaper: %d %v", code, got)
+	}
+}
+
+// TestAFailedCopyKeepsTheLastWord: --out fails after the job itself went well. The last record must
+// tell the exit code of the process, also when a sandbox may still exist.
+func TestAFailedCopyKeepsTheLastWord(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	if code, _, errs := h.run("run", "--repo", h.repo, "--", "true"); code != 0 {
+		t.Fatalf("%d %s", code, errs)
+	}
+	fine, open := h.leases()[0], h.openLease()
+	taken := filepath.Join(h.home, "taken")
+	os.WriteFile(taken, []byte("a file, no directory"), 0o600)
+	for _, tt := range []struct {
+		id, out string
+		stuck   bool
+		exit    int
+	}{{fine.ID, filepath.Join(h.home, "bundle"), false, 0}, {fine.ID, taken, false, 2}, {open.ID, taken, true, 3}} {
+		if tt.stuck {
+			h.fake.Fail = func(op string, _ int) error {
+				if op == "delete" {
+					return provider.Reject(provider.FaultTerminal, "fake", op, "not now")
+				}
+				return nil
+			}
+		}
+		code, out, errs := h.run("collect", tt.id, "--json", "--out", tt.out)
+		all := records(t, out)
+		end := all[len(all)-1]
+		if code != tt.exit || end["event"] != "done" || end["exit"] != float64(code) || strings.Count(out, `"event":"done"`) != 1 || strings.Contains(out, `"event":"error"`) || strings.Contains(errs, "taken") != (tt.out == taken) {
+			t.Errorf("exit %d, want %d, last record %v\n%s", code, tt.exit, end, errs)
 		}
 	}
 }
@@ -1015,5 +1377,398 @@ func TestPolicyWithoutAViewOfTheRoot(t *testing.T) {
 	os.Chmod(agent, 0o700)
 	if got := p.blindSpots(t.Context()); len(got) != 0 {
 		t.Errorf("blind spots %v", got)
+	}
+}
+
+// cliGrammar is what the binary says about itself: the commands, and for each flag whether it
+// takes a value.
+type cliGrammar struct {
+	commands map[string]map[string]bool
+	topics   []string // of "burst print"
+}
+
+// binaryGrammar asks Main in a home of its own. It reads no file of the person who runs the test.
+func binaryGrammar(t *testing.T) cliGrammar {
+	t.Helper()
+	home := t.TempDir()
+	ask := func(want int, args ...string) (string, string) {
+		t.Helper()
+		var out, errs bytes.Buffer
+		code := Main(t.Context(), Env{
+			Args: args, Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errs, policyPath: filepath.Join(home, "no-policy.json"),
+			getenv: func(k string) string {
+				if k == "HOME" || strings.HasPrefix(k, "XDG_") {
+					return home
+				}
+				return ""
+			},
+			build: func(part) (provider.Provider, guestOptions, error) {
+				return nil, guestOptions{}, errors.New("no cloud here")
+			},
+			date: func(context.Context, string) (time.Time, error) { return time.Time{}, errors.New("no clock here") },
+		})
+		if code != want {
+			t.Errorf("burst %v: exit %d, want %d\n%s", args, code, want, errs.String())
+		}
+		return out.String(), errs.String()
+	}
+	g := cliGrammar{commands: map[string]map[string]bool{}}
+	help, _ := ask(0, "help")
+	for _, m := range regexp.MustCompile(`(?m)^  burst (\w+)`).FindAllStringSubmatch(help, -1) {
+		g.commands[m[1]] = map[string]bool{}
+	}
+	if len(g.commands) != 12 {
+		t.Fatalf("%d commands in the help", len(g.commands))
+	}
+	for name, flags := range g.commands {
+		if name == "print" || name == "version" { // they take no flags
+			continue
+		}
+		_, text := ask(0, name, "-h")
+		for _, m := range regexp.MustCompile(`(?m)^  -([A-Za-z0-9][A-Za-z0-9-]*)(?: (\S+))?`).FindAllStringSubmatch(text, -1) {
+			flags[m[1]] = m[2] != ""
+		}
+		if _, ok := flags["json"]; !ok || !flags["config"] {
+			t.Errorf("burst %s -h shows %v", name, flags)
+		}
+		flags["h"], flags["help"] = false, false
+	}
+	for _, alias := range []string{"-h", "--help"} {
+		ask(0, alias)
+	}
+	ask(4, "print", "-h")
+	ask(0, "version", "-h")
+	ask(4, "frobnicate")
+	line := regexp.MustCompile(`(?m)^  burst print +(.+)$`).FindStringSubmatch(help)
+	g.topics = strings.Split(line[1], " | ")
+	if len(g.topics) != 6 {
+		t.Errorf("the topics of print: %q", g.topics)
+	}
+	for _, topic := range g.topics {
+		ask(0, "print", topic)
+	}
+	ask(4, "print", "bogus")
+	return g
+}
+
+// shellCommands splits a script into its commands, and those into words. It knows quotes, escapes,
+// joined lines and comments, and nothing else.
+func shellCommands(script string) [][]string {
+	var out [][]string
+	var words []string
+	word, open := "", false
+	endWord := func() {
+		if open {
+			words = append(words, word)
+		}
+		word, open = "", false
+	}
+	endCommand := func() {
+		endWord()
+		if len(words) > 0 {
+			out = append(out, words)
+		}
+		words = nil
+	}
+	text := []rune(strings.ReplaceAll(script, "\\\n", " "))
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case c == '\'' || c == '"':
+			open = true
+			for i++; i < len(text) && text[i] != c; i++ {
+				if c == '"' && text[i] == '\\' && i+1 < len(text) {
+					i++
+				}
+				word += string(text[i])
+			}
+		case c == '\\' && i+1 < len(text):
+			i++
+			word, open = word+string(text[i]), true
+		case c == '#' && !open:
+			for i+1 < len(text) && text[i+1] != '\n' {
+				i++
+			}
+		case strings.ContainsRune("\n;|&", c):
+			endCommand()
+		case c == ' ' || c == '\t' || c == '\r':
+			endWord()
+		default:
+			word, open = word+string(c), true
+		}
+	}
+	endCommand()
+	return out
+}
+
+// checkCommand returns what the binary would refuse in one command line of burst.
+func (g cliGrammar) checkCommand(words []string) (findings []string) {
+	line := strings.Join(words, " ")
+	bad := func(format string, args ...any) {
+		findings = append(findings, fmt.Sprintf("%q: ", line)+fmt.Sprintf(format, args...))
+	}
+	name, args := words[1], words[2:]
+	flags, known := g.commands[name]
+	switch {
+	case name == "help" || name == "-h" || name == "--help":
+		return nil
+	case line == "burst COMMAND -h": // stands for each command
+		return nil
+	case strings.HasPrefix(name, "-"):
+		bad("a flag before the command")
+		return findings
+	case !known:
+		bad("no such command")
+		return findings
+	}
+	for i := 0; i < len(args) && args[i] != "--"; i++ {
+		flag, dashed := strings.CutPrefix(args[i], "-")
+		if !dashed || flag == "" {
+			if name == "print" && i == 0 && !slices.Contains(g.topics, args[i]) {
+				bad("no such topic")
+			}
+			continue
+		}
+		flag, _, given := strings.Cut(strings.TrimPrefix(flag, "-"), "=")
+		value, ok := flags[flag]
+		if !ok {
+			bad("no flag %s", args[i])
+		}
+		if value && !given {
+			i++
+		}
+	}
+	return findings
+}
+
+func (g cliGrammar) checkScript(script string) (checked int, findings []string) {
+	for _, words := range shellCommands(script) {
+		if words[0] == "$" { // the prompt of a console
+			words = words[1:]
+		}
+		if len(words) > 1 && words[0] == "burst" {
+			checked++
+			findings = append(findings, g.checkCommand(words)...)
+		}
+	}
+	return checked, findings
+}
+
+// checkDocs reads each command of burst in the shell blocks and code spans of a Markdown text.
+func checkDocs(doc string, g cliGrammar) (checked int, findings []string) {
+	add := func(n int, found []string) { checked, findings = checked+n, append(findings, found...) }
+	fence, tag, block := "", "", ""
+	for l := range strings.Lines(doc) {
+		text := strings.TrimSpace(l)
+		mark := regexp.MustCompile("^(```+|~~~+) *([A-Za-z0-9_+-]*)").FindStringSubmatch(text)
+		switch {
+		case fence == "" && mark != nil:
+			fence, tag, block = mark[1], mark[2], ""
+		case fence != "" && mark != nil && mark[2] == "" && strings.HasPrefix(mark[1], fence):
+			if slices.Contains([]string{"sh", "bash", "shell", "console"}, tag) {
+				add(g.checkScript(block))
+			}
+			fence = ""
+		case fence != "" && tag == "" && strings.HasPrefix(text, "burst "):
+			add(0, []string{fmt.Sprintf("%q: tag this fence", text)})
+		case fence != "":
+			block += l
+		default:
+			for _, span := range regexp.MustCompile("`([^`]+)`").FindAllStringSubmatch(l, -1) {
+				if strings.HasPrefix(span[1], "burst ") {
+					add(g.checkScript(span[1]))
+				}
+			}
+		}
+	}
+	if fence != "" {
+		add(0, []string{"a fence has no end"})
+	}
+	return checked, findings
+}
+
+// checkUsage compares the flags in the overview of the help with the ones of each command.
+func checkUsage(text string, g cliGrammar) (checked int, findings []string) {
+	for _, m := range regexp.MustCompile(`(?m)^  burst (\w+)(.*)$`).FindAllStringSubmatch(text, -1) {
+		checked++
+		form, _, _ := strings.Cut(m[2], " -- ")
+		for _, flag := range regexp.MustCompile(`--([a-z0-9][a-z0-9-]*)`).FindAllStringSubmatch(form, -1) {
+			if _, ok := g.commands[m[1]][flag[1]]; !ok {
+				findings = append(findings, fmt.Sprintf("burst %s has no flag --%s", m[1], flag[1]))
+			}
+		}
+	}
+	for _, m := range regexp.MustCompile(`"(burst [^"]+)"`).FindAllStringSubmatch(text, -1) {
+		n, found := g.checkScript(m[1])
+		checked, findings = checked+n, append(findings, found...)
+	}
+	return checked, findings
+}
+
+const maxSkillLines = 500
+
+// checkSkill returns what keeps an agent from loading a skill of that directory. The front matter
+// has two keys on two plain lines, so each reader understands it in the same way.
+func checkSkill(raw []byte, dir string) (findings []string) {
+	bad := func(format string, args ...any) { findings = append(findings, fmt.Sprintf(format, args...)) }
+	if !utf8.Valid(raw) {
+		bad("it is no UTF-8")
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimSuffix(l, "\r")
+	}
+	if len(lines) >= maxSkillLines {
+		bad("%d lines, want less than %d", len(lines), maxSkillLines)
+	}
+	end := slices.Index(lines[1:], "---") + 1
+	if lines[0] != "---" || end == 0 {
+		bad("no front matter")
+		return findings
+	}
+	if strings.TrimSpace(strings.Join(lines[end+1:], "")) == "" {
+		bad("nothing after the front matter")
+	}
+	values := map[string]string{}
+	for _, l := range lines[1:end] {
+		m := regexp.MustCompile(`^([a-z][a-z0-9_-]*): (\S.*)$`).FindStringSubmatch(l)
+		if m == nil {
+			bad("the front matter has the line %q", l)
+			continue
+		}
+		if _, twice := values[m[1]]; twice || m[1] != "name" && m[1] != "description" {
+			bad("the key %s is unknown or there twice", m[1])
+		}
+		values[m[1]] = m[2]
+	}
+	if n := values["name"]; n != dir || len(n) > 64 || !regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`).MatchString(n) {
+		bad("the name %q isn't the one of its directory %q", n, dir)
+	}
+	about := ""
+	if !strings.HasPrefix(values["description"], `"`) || json.Unmarshal([]byte(values["description"]), &about) != nil {
+		bad("the description is no quoted text")
+	} else if about == "" || utf8.RuneCountInString(about) > 1024 || strings.ContainsAny(about, "<>") {
+		bad("the description is empty, too long or has a tag")
+	}
+	return findings
+}
+
+// TestDocsMatchTheBinary runs no command of the docs. It asks the binary for its commands and flags,
+// and compares each line that a person or an agent could copy.
+func TestDocsMatchTheBinary(t *testing.T) {
+	g := binaryGrammar(t)
+	read := func(name string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(name)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	for _, name := range []string{"README.md", "llms.txt", "docs/providers.md", "skills/burst/SKILL.md"} {
+		checked, findings := checkDocs(read(name), g)
+		if checked == 0 {
+			t.Errorf("%s has no command of burst, so nothing was checked", name)
+		}
+		for _, f := range findings {
+			t.Errorf("%s: %s", name, f)
+		}
+	}
+	if checked, findings := checkUsage(usage, g); checked < 14 || len(findings) != 0 {
+		t.Errorf("the help: %d commands checked, %v", checked, findings)
+	}
+	for _, f := range checkSkill([]byte(read("skills/burst/SKILL.md")), "burst") {
+		t.Errorf("skills/burst/SKILL.md: %s", f)
+	}
+	// Each cloud has one row, and its state is one of two.
+	_, table, _ := strings.Cut(read("docs/providers.md"), "## Verification status\n")
+	table, _, _ = strings.Cut(table, "\n## ")
+	var rows []string
+	for _, m := range regexp.MustCompile(`(?m)^\| \*\*(\w+)\*\* \| (?:Simulated \([^|]+\)|Verified live \d{4}-\d{2}-\d{2}[^|]*) \|`).FindAllStringSubmatch(table, -1) {
+		rows = append(rows, strings.ToLower(m[1]))
+	}
+	slices.Sort(rows)
+	if want := []string{"agent37", "boat", "heaven", "instabox"}; !slices.Equal(rows, want) || strings.Count(table, "\n| **") != len(want) {
+		t.Errorf("the verification table has the rows %v, want %v", rows, want)
+	}
+	for _, cloud := range rows {
+		if _, _, err := buildProvider(part{account: provider.AccountKey{Provider: cloud}}); err == nil || strings.Contains(err.Error(), "is unknown") {
+			t.Errorf("%s: %v", cloud, err)
+		}
+	}
+}
+
+// TestTheDocsCheckHasTeeth plants one mistake after the other.
+func TestTheDocsCheckHasTeeth(t *testing.T) {
+	g := binaryGrammar(t)
+	fenced := func(tag, text string) string { return "x\n\n```" + tag + "\n" + text + "\n```\n" }
+	for text, want := range map[string]string{
+		"burst frobnicate": "no such command", "burst reap --dryrun": "no flag --dryrun", "burst run --jobs x": "no flag --jobs", "burst --json run -- x": "a flag before the command",
+		"burst doctor && burst reap --nope": "no flag --nope", "burst doctor; burst fly": "no such command", "burst status | burst fly": "no such command",
+		"burst apply LEASE --nope": "no flag --nope", "burst run --name \\\n  --nope --nope": "no flag --nope", "burst print bogus": "no such topic", "burst print -h": "no flag -h",
+		"burst version --json": "no flag --json", "burst LEASE -h": "no such command", "burst COMMAND --json": "no such command", "$ burst fly": "no such command", "burst wave --shards=2 --nope=1 -- x": "no flag --nope=1",
+	} {
+		for _, doc := range []string{fenced("sh", text), fenced("bash", "true\n"+text), "a | `" + strings.TrimPrefix(text, "$ ") + "` | b\n"} {
+			if strings.Contains(text, "\n") && !strings.Contains(doc, "```") {
+				continue // no code span has two lines
+			}
+			if checked, findings := checkDocs(doc, g); checked == 0 || len(findings) != 1 || !strings.Contains(findings[0], want) {
+				t.Errorf("%q: %d checked, %v, want %q", doc, checked, findings, want)
+			}
+		}
+	}
+	for doc, want := range map[string]string{fenced("", "burst run -- x"): "tag this fence", "```sh\nburst run -- x\n": "a fence has no end"} {
+		if _, findings := checkDocs(doc, g); len(findings) != 1 || !strings.Contains(findings[0], want) {
+			t.Errorf("%q: %v", doc, findings)
+		}
+	}
+	for text, want := range map[string]int{
+		"burst run --name a -- go test -race ./...": 1, "burst apply LEASE --3way": 1, "burst apply LEASE --check": 1, "burst wave --jobs - --parallel 2": 1,
+		`burst run --setup "pnpm i --x; burst fly" -- pnpm lint`: 1, "burst COMMAND -h": 1, "burst run -h": 1, "burst help": 1, "burst run -json=true --ttl=5m -- x": 1,
+		"go install example.com/cmd/burst@latest": 0, "/tmp/burst fly": 0, "burst-ctl fly": 0, "cd burst": 0, "echo burst fly": 0, "true # burst fly": 0, "burst run -- a && burst reap": 2, `burst run --name "a \" b" --json -- x`: 1,
+		"burst run --name 'a # b' -- x # burst fly": 1, "burst init --pool <POOL_ID>": 1,
+	} {
+		if checked, findings := checkDocs(fenced("console", text), g); checked != want || len(findings) != 0 {
+			t.Errorf("%q: %d checked, want %d, %v", text, checked, want, findings)
+		}
+	}
+	for _, doc := range []string{"burst fly, he said\n", fenced("text", "burst fly"), fenced("json", "burst fly"), "`burst` and `burst-ctl fly`\n", fenced("", "x burst fly")} {
+		if checked, findings := checkDocs(doc, g); checked != 0 || len(findings) != 0 {
+			t.Errorf("%q: %d checked, %v", doc, checked, findings)
+		}
+	}
+	if _, findings := checkUsage("  burst reap    [--dryrun]  x\nRun \"burst fly\".\n", g); len(findings) != 2 {
+		t.Errorf("a wrong help: %v", findings)
+	}
+}
+
+func TestTheSkillCheckHasTeeth(t *testing.T) {
+	const top = "---\nname: burst\ndescription: \"Runs jobs.\"\n---\n"
+	long := func(lines int, end string) string {
+		return top + strings.Repeat("x\n", lines-5) + "x" + end
+	}
+	for name, tt := range map[string]struct {
+		text string
+		want string // "" for a good one
+	}{
+		"good": {top + "x\n", ""}, "499 lines": {long(499, "\n"), ""}, "499 lines, no last line end": {long(499, ""), ""}, "windows": {strings.ReplaceAll(long(499, "\n"), "\n", "\r\n"), ""},
+		"500 lines": {long(500, "\n"), "500 lines"}, "500 lines, no last line end": {long(500, ""), "500 lines"}, "500 windows lines": {strings.ReplaceAll(long(500, "\n"), "\n", "\r\n"), "500 lines"},
+		"a third key":        {strings.Replace(top, "---\n", "---\nlicense: MIT\n", 1) + "x", "license is unknown"},
+		"a key twice":        {strings.Replace(top, "---\n", "---\nname: burst\n", 1) + "x", "name is unknown or there twice"},
+		"no quotes":          {"---\nname: burst\ndescription: Runs jobs.\n---\nx", "no quoted text"},
+		"broken quotes":      {"---\nname: burst\ndescription: \"Runs \"jobs\".\"\n---\nx", "no quoted text"},
+		"two lines":          {"---\nname: burst\ndescription: \"Runs\n  jobs.\"\n---\nx", "the line"},
+		"an empty text":      {"---\nname: burst\ndescription: \"\"\n---\nx", "is empty"},
+		"a long text":        {"---\nname: burst\ndescription: \"" + strings.Repeat("x", 1025) + "\"\n---\nx", "too long"},
+		"a tag":              {"---\nname: burst\ndescription: \"<b>\"\n---\nx", "a tag"},
+		"another name":       {strings.Replace(top, "name: burst", "name: bursts", 1) + "x", "isn't the one"},
+		"no name":            {"---\ndescription: \"x\"\n---\nx", "isn't the one"},
+		"no front matter":    {"x\n", "no front matter"},
+		"front matter alone": {top, "nothing after"},
+		"no end":             {"---\nname: burst\n", "no front matter"},
+		"no UTF-8":           {top + "\xff", "no UTF-8"},
+	} {
+		if found := checkSkill([]byte(tt.text), "burst"); (len(found) == 0) != (tt.want == "") || !strings.Contains(strings.Join(found, "\n"), tt.want) {
+			t.Errorf("%s: %v, want %q", name, found, tt.want)
+		}
 	}
 }

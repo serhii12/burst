@@ -1,6 +1,8 @@
 package instabox
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -40,7 +42,12 @@ func spec(t *testing.T, ttl time.Duration, attempt int) provider.Spec {
 func TestConformance(t *testing.T) {
 	c := providertest.NewInstabox(t)
 	c.BootPolls, c.DeletePolls = 1, 2
-	providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID()})
+	a := adapter(t, c, func(c *Config) {
+		c.AllowDomains, c.AllowCIDRs = []string{"registry.npmjs.org", "github.com"}, []string{"10.0.0.0/8"}
+	})
+	wire := providertest.Refusing(t, func(*http.Request) string { return "X-API-Key" })
+	refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
+	providertest.Conformance(t, providertest.Harness{Provider: a, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
 	for _, r := range c.Requests("", "") {
 		for _, verb := range []string{"/start", "/resume", "/suspend", "/wake", "/fork", "/restore"} {
 			if strings.HasSuffix(r.Path, verb) {
@@ -170,10 +177,10 @@ func TestMachineWithoutADeleteTimeIsRefused(t *testing.T) {
 	c := providertest.NewInstabox(t)
 	a := adapter(t, c, nil)
 	c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
-		providertest.WriteJSON(w, 200, map[string]any{"id": "m_x", "state": "running", "runtime": map[string]any{"ready": true}, "deleteAt": nil})
+		providertest.WriteJSON(w, 200, map[string]any{"id": "m_x", "state": "running", "runtime": map[string]any{"ready": true}, "deleteAt": nil, "vault": false})
 		return true
 	}
-	if _, err := a.Inspect(t.Context(), provider.Ref{ID: "m_" + strings.Repeat("a", 26)}); provider.AsFault(err) == nil || provider.AsFault(err).Kind != provider.FaultConfig {
+	if _, err := a.Inspect(t.Context(), provider.Ref{ID: "m_" + strings.Repeat("a", 26)}); provider.AsFault(err) == nil || provider.AsFault(err).Kind != provider.FaultConfig || provider.AsFault(err).Code != "no_delete_at" {
 		t.Errorf("%v", err)
 	}
 }
@@ -189,6 +196,29 @@ func TestExecReplies(t *testing.T) {
 		res, err := a.Exec(t.Context(), provider.Ref{ID: "m"}, provider.Command{CallID: "l-1", Script: "x", Timeout: time.Second})
 		if f := provider.AsFault(err); f == nil || f.Kind != kind || res.Completed {
 			t.Errorf("%s: %+v %v", field, res, err)
+		}
+	}
+	providertest.RefusesLongOutput(t, a, provider.Ref{ID: "m"}, func(stdout string) {
+		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			providertest.WriteJSON(w, 200, map[string]any{"exitCode": 0, "stdout": stdout, "stderr": "", "truncated": false, "timedOut": false})
+			return true
+		}
+	})
+}
+
+// TestBrokenTextIsNoOutput: JSON can't carry a byte that is no UTF-8, and the cloud says so. The
+// output with a stand-in for that byte must not pass for the real one.
+func TestBrokenTextIsNoOutput(t *testing.T) {
+	c := providertest.NewInstabox(t)
+	a := adapter(t, c, nil)
+	made, err := a.Create(t.Context(), spec(t, time.Hour, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for script, code := range map[string]string{`printf 'a\377b'`: "invalid_utf8", `printf 'a\377b' >&2`: "invalid_utf8", `printf 'a\303\251b'`: ""} {
+		res, err := a.Exec(t.Context(), made.Ref, provider.Command{CallID: "l-1", Script: script, Timeout: time.Minute})
+		if f := provider.AsFault(err); (f == nil) != (code == "") || f != nil && (f.Kind != provider.FaultTerminal || f.Code != code) || res.Completed != (code == "") {
+			t.Errorf("%s: %+v %v", script, res, err)
 		}
 	}
 }
@@ -238,7 +268,8 @@ func TestErrorMapping(t *testing.T) {
 
 func TestConfigRules(t *testing.T) {
 	good := Config{Account: provider.AccountKey{Provider: "instabox", AccountID: "w"}, Key: func() string { return "k" }, TemplateID: "agent-browser"}
-	for i, change := range []func(*Config){func(c *Config) { c.SnapshotID = "s" }, func(c *Config) { c.TemplateID = "" }, func(c *Config) { c.Account.AccountID = "" }, func(c *Config) { c.AllowCIDRs = make([]string, 51) }} {
+	for i, change := range []func(*Config){func(c *Config) { c.SnapshotID = "s" }, func(c *Config) { c.TemplateID = "" }, func(c *Config) { c.Account.AccountID = "" }, func(c *Config) { c.AllowCIDRs = make([]string, 51) },
+		func(c *Config) { c.AllowDomains = []string{"a.com", ""} }, func(c *Config) { c.AllowDomains = []string{"a.com", "a.com"} }, func(c *Config) { c.AllowCIDRs = []string{"10.0.0.0/8", "10.0.0.0/8"} }, func(c *Config) { c.AllowCIDRs = []string{""} }} {
 		c := good
 		change(&c)
 		if _, err := New(c); err == nil {
@@ -495,4 +526,127 @@ func TestACreateIsNoDeletion(t *testing.T) {
 	}
 	obs, err := a.Inspect(t.Context(), provider.Ref{ID: made.Ref.ID, DeleteOp: made.Ref.CreateOp})
 	providertest.ProvesDeletion(t, "a create", false, provider.PhaseGone, obs, err)
+}
+
+// boxed is a running machine of the cloud with the labels of owner. more are its other fields.
+func boxed(t *testing.T, owner provider.Owner, more string) string {
+	t.Helper()
+	labels, err := json.Marshal(owner.Labels())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf(`{"id":"m_x","state":"running","runtime":{"ready":true},"metadata":%s,"createdAt":"2026-12-31T00:00:00Z","deleteAt":%q%s}`, labels, owner.Expires.Add(5*time.Minute).Format(time.RFC3339), more)
+}
+
+// TestOnlyAProvenIsolationRunsAJob: each ready machine needs a clear "no vault", and a profile
+// with a restricted network also exactly its own policy.
+func TestOnlyAProvenIsolationRunsAJob(t *testing.T) {
+	closed := func(c *Config) { c.Restricted = true }
+	domains := func(c *Config) { c.AllowDomains = []string{"b.com", "a.com"} }
+	both := func(c *Config) { c.AllowDomains, c.AllowCIDRs = []string{"a.com"}, []string{"10.0.0.0/8"} }
+	const (
+		attached, isolation, unproven, mismatch = "vault_attached", "isolation_unproven", "network_unproven", "network_mismatch"
+		none                                    = `,"vault":false`
+	)
+	with := func(policy string) string { return none + `,"networkPolicy":{` + policy + `}` }
+	for name, tt := range map[string]struct {
+		change func(*Config)
+		more   string // after the labels
+		code   string
+	}{
+		"open":                      {nil, none, ""},
+		"open, whatever the policy": {nil, none + `,"networkPolicy":7`, ""},
+		"closed":                    {closed, with(`"outbound":"restricted"`), ""},
+		"closed, empty lists":       {closed, with(`"outbound":"restricted","allowDomains":[],"allowCidrs":[]`), ""},
+		"domains in another order":  {domains, with(`"outbound":"restricted","allowDomains":["a.com","b.com"]`), ""},
+		"domains and ranges":        {both, with(`"outbound":"restricted","allowDomains":["a.com"],"allowCidrs":["10.0.0.0/8"]`), ""},
+
+		"a vault":              {nil, `,"vault":true`, attached},
+		"no word about one":    {nil, ``, isolation},
+		"vault is null":        {nil, `,"vault":null`, isolation},
+		"vault is a text":      {nil, `,"vault":"false"`, isolation},
+		"vault is a number":    {nil, `,"vault":0`, isolation},
+		"vault in other case":  {nil, `,"VAULT":false`, isolation},
+		"vault wins":           {closed, `,"vault":true,"networkPolicy":{"outbound":"open"}`, attached},
+		"no policy":            {closed, none, unproven},
+		"policy in other case": {closed, none + `,"networkpolicy":{"outbound":"restricted"}`, unproven},
+		"policy is null":       {closed, none + `,"networkPolicy":null`, unproven},
+		"policy is a list":     {closed, none + `,"networkPolicy":[]`, unproven},
+		"policy is a text":     {closed, none + `,"networkPolicy":"restricted"`, unproven},
+		"an unknown field":     {closed, with(`"outbound":"restricted","allowPorts":[22]`), unproven},
+		"a field in caps":      {closed, with(`"outbound":"restricted","AllowDomains":["x.com"]`), unproven},
+		"no outbound":          {closed, with(``), unproven},
+		"outbound is null":     {closed, with(`"outbound":null`), unproven},
+		"outbound is a flag":   {closed, with(`"outbound":false`), unproven},
+		"outbound open":        {closed, with(`"outbound":"open"`), mismatch},
+		"outbound unknown":     {closed, with(`"outbound":"Restricted"`), mismatch},
+		"domains are null":     {closed, with(`"outbound":"restricted","allowDomains":null`), unproven},
+		"ranges are null":      {closed, with(`"outbound":"restricted","allowCidrs":null`), unproven},
+		"domains are a text":   {domains, with(`"outbound":"restricted","allowDomains":"a.com"`), unproven},
+		"a domain is null":     {domains, with(`"outbound":"restricted","allowDomains":["a.com",null]`), unproven},
+		"a domain is empty":    {domains, with(`"outbound":"restricted","allowDomains":["a.com",""]`), unproven},
+		"a domain twice":       {domains, with(`"outbound":"restricted","allowDomains":["a.com","a.com"]`), unproven},
+		"a range is a number":  {both, with(`"outbound":"restricted","allowDomains":["a.com"],"allowCidrs":[10]`), unproven},
+		"more than asked for":  {closed, with(`"outbound":"restricted","allowDomains":["a.com"]`), mismatch},
+		"a range too many":     {domains, with(`"outbound":"restricted","allowDomains":["a.com","b.com"],"allowCidrs":["0.0.0.0/0"]`), mismatch},
+		"one domain less":      {domains, with(`"outbound":"restricted","allowDomains":["a.com"]`), mismatch},
+		"no domains at all":    {domains, with(`"outbound":"restricted"`), mismatch},
+		"another range":        {both, with(`"outbound":"restricted","allowDomains":["a.com"],"allowCidrs":["10.0.0.0/7"]`), mismatch},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := providertest.NewInstabox(t)
+			owner := spec(t, time.Hour, 1).Owner
+			c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+				w.Write([]byte(boxed(t, owner, tt.more)))
+				return true
+			}
+			obs, err := adapter(t, c, tt.change).Inspect(t.Context(), provider.Ref{ID: "m_" + strings.Repeat("a", 26)})
+			f, phase := provider.AsFault(err), provider.PhaseReady
+			if tt.code != "" {
+				phase = provider.PhaseUnknown
+			}
+			if (f == nil) != (tt.code == "") || f != nil && (f.Kind != provider.FaultIsolation || f.Effect != provider.EffectAccepted || f.Code != tt.code) {
+				t.Errorf("%v, want the code %q", err, tt.code)
+			}
+			if obs.Phase != phase || obs.Owner != owner || obs.Ref.ID != "m_x" || obs.Created.IsZero() || obs.Cutoff.IsZero() {
+				t.Errorf("%+v", obs) // without the owner nobody could delete it
+			}
+			if n := len(c.Requests("", "")); n != 1 {
+				t.Errorf("%d requests for one look", n)
+			}
+		})
+	}
+}
+
+// TestIsolationIsNoQuestionOfADeletion: the operation is forgotten, and the machine itself
+// answers. Its vault changes nothing about what is left to delete.
+func TestIsolationIsNoQuestionOfADeletion(t *testing.T) {
+	c := providertest.NewInstabox(t)
+	a := adapter(t, c, func(c *Config) { c.Restricted = true })
+	made, err := a.Create(t.Context(), spec(t, time.Hour, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Drift = func(view map[string]any) { view["vault"] = true }
+	obs, err := a.Inspect(t.Context(), provider.Ref{ID: made.Ref.ID, DeleteOp: "op_forgotten"})
+	if f := provider.AsFault(err); f == nil || f.Code != "operation_forgotten" || obs.Phase != provider.PhaseFailed {
+		t.Errorf("%+v %v", obs, err)
+	}
+}
+
+// TestNoPolicyHidesAMachineFromTheList: a reaper must see each machine, whatever the cloud says
+// about its isolation.
+func TestNoPolicyHidesAMachineFromTheList(t *testing.T) {
+	c := providertest.NewInstabox(t)
+	owner := spec(t, time.Hour, 1).Owner
+	for _, more := range []string{``, `,"vault":"maybe","networkPolicy":7`, `,"vault":true,"networkPolicy":{"outbound":null,"allowDomains":"x"}`} {
+		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			w.Write([]byte(`{"machines":[` + boxed(t, owner, more) + `],"nextCursor":null}`))
+			return true
+		}
+		sb, found, err := provider.Find(t.Context(), adapter(t, c, func(c *Config) { c.Restricted = true }), owner.Pool, owner.Lease)
+		if err != nil || !found || sb.Owner != owner || sb.Phase != provider.PhaseReady {
+			t.Errorf("%s: %+v %v %v", more, sb, found, err)
+		}
+	}
 }

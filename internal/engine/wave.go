@@ -125,6 +125,7 @@ func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, 
 	l := held.Lease()
 	r := newRun(e, held, Profile{}, src)
 	r.abort, r.state, r.seq = abort, resumed(l), time.Now().UnixMilli()
+	var seen vetResult
 	if !l.Phase.Terminal() && l.Phase != lease.Reserved {
 		found := false
 		for _, p := range e.profiles {
@@ -138,7 +139,8 @@ func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, 
 		if l.RemoteID != "" {
 			var err error
 			short, cancel := detached(ctx, abort, cleanupLimit)
-			r.claim, err = e.vet(short, r.p.Provider, l, vetTries)
+			seen, err = e.vet(short, r.p.Provider, l, vetTries)
+			r.claim = seen.claim
 			cancel()
 			if errors.Is(err, errForeign) {
 				e.emit("alert", l, "%v", err)
@@ -160,8 +162,15 @@ func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, 
 		if r.held.Lease().Debt() && r.held.Lease().RemoteID == "" {
 			return Result{Lease: r.held.Lease(), Err: err}, nil
 		}
-	case r.state.started:
+	case !r.state.started:
+	case seen.usable():
 		r.resume(ctx, l)
+	case seen.lost():
+		r.end(lease.OutcomeLost, "sandbox is %s", seen.phase)
+	case seen.cause != nil: // no command may run without the isolation, but the sandbox still goes
+		r.end(lease.OutcomeInfraFailed, "%v", seen.cause)
+	default:
+		r.end(lease.OutcomeInfraFailed, "sandbox is %s", seen.phase)
 	}
 	r.finish(ctx)
 	return Result{Lease: r.held.Lease(), Err: err}, nil

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -129,8 +130,8 @@ type Meta struct {
 // Adapter reads Body to find the provider code.
 type StatusError struct {
 	Status int
-	Header http.Header
-	Body   []byte // nil when it was over the limit or broke off
+	Header http.Header // after a request with a credential only Retry-After and Date
+	Body   []byte      // without the credential, nil when it was over the limit or broke off
 	// PriorUncertain is set when an earlier try of the same call may have
 	// reached the provider, so a clean refusal now proves nothing.
 	PriorUncertain bool
@@ -272,10 +273,115 @@ func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Respons
 		if err != nil || int64(len(raw)) > c.maxErr {
 			raw = nil // the first part alone can look like a clear reply
 		}
-		return nil, &StatusError{Status: resp.StatusCode, Header: resp.Header, Body: raw}
+		header := resp.Header
+		if c.auth != nil && !r.NoAuth {
+			raw, header = c.scrub(raw, header)
+		}
+		return nil, &StatusError{Status: resp.StatusCode, Header: header, Body: raw}
 	}
 	resp.Body = &pacedBody{ReadCloser: resp.Body, release: sync.OnceFunc(release)}
 	return resp, nil
+}
+
+const (
+	minCredential = 8 // shorter texts, such as "Bearer", are no secret
+	redacted      = "[redacted]"
+)
+
+// scrub takes the credential of c out of an error reply, because a cloud may echo it. A body
+// that isn't JSON goes as a whole, since nobody reads it.
+func (c *Client) scrub(raw []byte, from http.Header) ([]byte, http.Header) {
+	kept := timing(from)
+	if !json.Valid(raw) {
+		return nil, kept
+	}
+	var secrets []string
+	probe := http.Header{}
+	c.auth(probe)
+	delete(probe, "X-Boat-Org") // a public name, and a part of honest messages
+	for _, values := range probe {
+		for _, v := range values {
+			for _, secret := range append([]string{v}, strings.Fields(v)...) {
+				if len(secret) < minCredential {
+					continue
+				}
+				if strings.ContainsFunc(secret, func(r rune) bool { return r < 0x20 || strings.ContainsRune(`"\<>&`, r) }) {
+					return nil, kept // JSON can spell it in several ways
+				}
+				secrets = append(secrets, secret)
+			}
+		}
+	}
+	raw = eachText(raw, func(text string) string {
+		for _, secret := range secrets {
+			text = strings.ReplaceAll(text, secret, redacted)
+			// SafeCode drops odd characters later, which would join the parts of a split key.
+			if whole := plain(secret); len(whole) >= minCredential && strings.Contains(plain(text), whole) {
+				return redacted
+			}
+		}
+		return text
+	})
+	for _, secret := range secrets { // a key of digits can also be a number
+		raw = bytes.ReplaceAll(raw, []byte(secret), []byte(redacted))
+	}
+	return raw, kept
+}
+
+// timing keeps the two headers that a caller reads. Each is written anew from its meaning, so
+// that no text of the cloud gets through.
+func timing(from http.Header) http.Header {
+	kept := http.Header{}
+	if t, err := http.ParseTime(from.Get("Date")); err == nil {
+		kept.Set("Date", t.UTC().Format(http.TimeFormat))
+	}
+	after := strings.TrimSpace(from.Get("Retry-After"))
+	if s, err := strconv.ParseFloat(after, 64); err == nil && !math.IsInf(s, 0) || errors.Is(err, strconv.ErrRange) {
+		if s > 0 { // false for NaN
+			// Whole milliseconds, because a long fraction could spell a key of digits.
+			s = max(1, math.Round(min(s, maxWait.Seconds())*1000)) / 1000
+			kept.Set("Retry-After", strconv.FormatFloat(s, 'f', -1, 64))
+		}
+	} else if t, err := http.ParseTime(after); err == nil {
+		kept.Set("Retry-After", t.UTC().Format(http.TimeFormat))
+	}
+	return kept
+}
+
+// plain drops each character that provider.SafeCode drops.
+func plain(text string) string {
+	return strings.Map(func(r rune) rune {
+		if provider.SafeCode(string(r)) == "" {
+			return -1
+		}
+		return r
+	}, text)
+}
+
+// eachText passes each string and name of a valid JSON value through change, without its escapes.
+// A text that change leaves alone keeps its spelling.
+func eachText(raw []byte, change func(string) string) []byte {
+	var out []byte
+	for len(raw) > 0 {
+		size := 1
+		if raw[0] == '"' {
+			for raw[size] != '"' {
+				if raw[size] == '\\' {
+					size++
+				}
+				size++
+			}
+			size++
+		}
+		part, text := raw[:size], ""
+		if size > 1 && json.Unmarshal(part, &text) == nil {
+			if changed := change(text); changed != text {
+				part, _ = json.Marshal(changed) // a string always has a spelling
+			}
+		}
+		out, raw = append(out, part...), raw[size:]
+	}
+	return out
 }
 
 // turn waits for the Pacer. The check of ctx has the last word, because it may
@@ -352,14 +458,15 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
+const maxWait = 24 * time.Hour // that a cloud can ask for
+
 // ParseRetryAfter reads Retry-After as seconds or as a date. A longer wait in the
 // body wins over the header.
 func ParseRetryAfter(h http.Header, now time.Time, bodySeconds ...float64) time.Duration {
-	const ceiling = 24 * time.Hour
 	wait := time.Duration(0)
 	longest := func(s float64) {
 		if s > 0 { // false for NaN
-			wait = max(wait, time.Duration(min(s, ceiling.Seconds())*float64(time.Second)))
+			wait = max(wait, time.Duration(min(s, maxWait.Seconds())*float64(time.Second)))
 		}
 	}
 	v := strings.TrimSpace(h.Get("Retry-After"))

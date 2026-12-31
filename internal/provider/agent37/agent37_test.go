@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
@@ -49,7 +50,14 @@ func TestConformance(t *testing.T) {
 			t.Parallel()
 			c := providertest.NewAgent37(t)
 			c.BootPolls, c.NoMountPath = 1, !mount
-			providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: []int{0, 1, 73729, 1<<20 + 1}})
+			wire := providertest.Refusing(t, func(r *http.Request) string {
+				if strings.HasSuffix(c.URL2, r.URL.Host) { // the sandbox plane has a header of its own
+					return "X-Agent37-Key"
+				}
+				return "Authorization"
+			})
+			refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
+			providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: []int{0, 1, 73729, 1<<20 + 1}, Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
 			for _, r := range c.Requests("", "") {
 				if strings.HasSuffix(r.Path, "/stop") || strings.Contains(r.Path, "/v1/files") {
 					t.Errorf("called %s", r.Path)
@@ -179,6 +187,12 @@ func TestErrorEnvelopes(t *testing.T) {
 	if f := provider.AsFault(exec()); f == nil || f.Kind != provider.FaultTerminal {
 		t.Errorf("truncated: %+v", f)
 	}
+	providertest.RefusesLongOutput(t, a, provider.Ref{ID: "i"}, func(stdout string) {
+		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			providertest.WriteJSON(w, 200, map[string]any{"exit_code": 0, "stdout": stdout, "stderr": "", "truncated": false})
+			return true
+		}
+	})
 }
 
 func TestListIsStreamedAndMustBeComplete(t *testing.T) {
@@ -274,17 +288,52 @@ func TestListIsStreamedAndMustBeComplete(t *testing.T) {
 	}
 }
 
+// TestWatchdogWithoutTimeout runs the wrapper in each plain shell of this machine. dash has no job
+// control without a terminal, so it can't make the process group itself.
 func TestWatchdogWithoutTimeout(t *testing.T) {
-	g := providertest.NewShellGuest(t)
-	g.Shell = []string{"sh", "-c"}
+	shells := []string{"sh"}
+	if _, err := exec.LookPath("dash"); err == nil {
+		shells = append(shells, "dash")
+	}
 	for name, hide := range map[string]string{"timeout": "", "bash only": "timeout() { return 127; }\n"} {
-		began := time.Now()
-		res, err := g.Exec(t.Context(), provider.Command{Script: hide + wrap("echo \"it's up\"; sleep 20", 1), Timeout: 15 * time.Second})
-		if err != nil || res.Exit == 0 || string(res.Stdout) != "it's up\n" || time.Since(began) > 9*time.Second {
-			t.Errorf("%s: %+v %v after %s", name, res, err, time.Since(began))
-		}
-		if res, err := g.Exec(t.Context(), provider.Command{Script: hide + wrap("exit 5", 30), Timeout: 15 * time.Second}); err != nil || res.Exit != 5 {
-			t.Errorf("%s: %+v %v", name, res, err)
+		for _, shell := range shells {
+			t.Run(name+"/"+shell, func(t *testing.T) {
+				t.Parallel()
+				g := providertest.NewShellGuest(t)
+				g.Shell = []string{shell, "-c"}
+				run := func(script string, limit int64) (provider.ExecResult, time.Duration) {
+					t.Helper()
+					began := time.Now()
+					res, err := g.Exec(t.Context(), provider.Command{Script: hide + wrap(script, limit), Timeout: 15 * time.Second})
+					if err != nil {
+						t.Error(err)
+					}
+					return res, time.Since(began)
+				}
+				if res, took := run("echo \"it's up\"; sleep 20", 1); res.Exit == 0 || string(res.Stdout) != "it's up\n" || took > 9*time.Second {
+					t.Errorf("%+v after %s", res, took)
+				}
+				if res, took := run("exit 5", 30); res.Exit != 5 || took > 9*time.Second {
+					t.Errorf("%+v after %s", res, took)
+				}
+				// A child of the script dies with it, although the script itself only waits.
+				if res, took := run(`echo x > started; bash -c "sleep 6 && echo x > late" >/dev/null 2>&1; true`, 3); res.Exit == 0 || took > 11*time.Second {
+					t.Errorf("%+v after %s", res, took)
+				}
+				if res, _ := run("sleep 5; [ -f started ] && [ ! -e late ] && echo stopped", 12); string(res.Stdout) != "stopped\n" {
+					t.Errorf("the child outlived the time limit: %+v", res)
+				}
+				if hide == "" {
+					return // GNU timeout has its own rule for what outlives the script
+				}
+				// The script ends at the first signal, but its child takes no notice of it.
+				if res, took := run(`echo x > armed; bash -c "trap \"\" TERM; sleep 9; echo x > stubborn" >/dev/null 2>&1; true`, 1); res.Exit != 124 || len(res.Stderr) != 0 || took > 11*time.Second {
+					t.Errorf("%+v after %s", res, took)
+				}
+				if res, _ := run("sleep 10; [ -f armed ] && [ ! -e stubborn ] && echo stopped", 14); string(res.Stdout) != "stopped\n" {
+					t.Errorf("the stubborn child outlived the time limit: %+v", res)
+				}
+			})
 		}
 	}
 }

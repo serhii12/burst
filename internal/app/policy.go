@@ -14,7 +14,10 @@ import (
 	"syscall"
 )
 
-const systemPolicyPath = "/etc/burst/policy.json"
+const (
+	systemPolicyPath = "/etc/burst/policy.json"
+	codePolicy       = "policy_denied"
+)
 
 // hostPolicy is the root-owned guard of a shared machine. It names the users
 // that may not run burst and the directories that burst may not touch.
@@ -94,6 +97,10 @@ func (p hostPolicy) checkUser(uid int) error {
 // checkPath refuses a path that is in a forbidden directory, before and after
 // its symlinks are resolved. The path itself may not exist yet.
 func (p hostPolicy) checkPath(ctx context.Context, what, path string) error {
+	return coded(codePolicy, "", p.refusal(ctx, what, path))
+}
+
+func (p hostPolicy) refusal(ctx context.Context, what, path string) error {
 	if len(p.ForbidRoots) == 0 || path == "" {
 		return nil
 	}

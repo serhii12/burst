@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -76,6 +77,7 @@ func TestRetryRules(t *testing.T) {
 		{"503 replay", true, 503, "", 3},
 		{"503 no replay", false, 503, "", 1},
 		{"503 long wait", true, 503, "60", 1},
+		{"503 long wait with a fraction", true, 503, "60.5", 1},
 		{"429 short", true, 429, "0.01", 3},
 		{"429 long", true, 429, "30", 1},
 		{"429 no header", true, 429, "", 1},
@@ -491,3 +493,155 @@ func TestAnOutageHidesNoEarlierAnswer(t *testing.T) {
 		})
 	})
 }
+
+// TestAnErrorReplyEchoesNoKey: a cloud repeats the key of a request in its refusal. Nothing that
+// the caller gets may hold it, and what explains the refusal must stay.
+func TestAnErrorReplyEchoesNoKey(t *testing.T) {
+	const key = providertest.Key
+	spelled := func(text string) string { // each letter as an escape
+		out := ""
+		for _, r := range text {
+			out += fmt.Sprintf(`\u%04x`, r)
+		}
+		return out
+	}
+	read := func(se *StatusError, f *provider.Fault) {
+		var body struct{ Code string }
+		if json.Unmarshal(se.Body, &body) == nil {
+			f.Code = body.Code
+		}
+		if f.Code == "plan_required" {
+			f.Kind = provider.FaultConfig
+		}
+	}
+	for name, tt := range map[string]struct {
+		key    string // "" for the usual one
+		status int
+		body   string
+		kind   provider.FaultKind
+		code   string
+	}{
+		"401 with the key as its code":       {"", 401, `{"code":"` + key + `"}`, provider.FaultAuth, ""},
+		"401 with the header as its code":    {"", 401, `{"code":"Bearer ` + key + `"}`, provider.FaultAuth, ""},
+		"401 with a part of the key":         {"", 401, `{"code":"` + key[:16] + `"}`, provider.FaultAuth, ""},
+		"403 with a part of the key":         {"", 403, `{"code":"bad_` + key[:16] + `"}`, provider.FaultAuth, ""},
+		"401 with the key in its message":    {"", 401, `{"code":"invalid_token","message":"` + key + ` is wrong"}`, provider.FaultAuth, "invalid_token"},
+		"400 with the key in its code":       {"", 400, `{"code":"bad_` + key + `"}`, provider.FaultTerminal, "bad_redacted"},
+		"400 with the header in its code":    {"", 400, `{"code":"Bearer ` + key + `"}`, provider.FaultTerminal, "redacted"},
+		"500 with the key in its code":       {"", 500, `{"code":"` + key + `"}`, provider.FaultRetryable, "redacted"},
+		"400 with an escaped slash":          {"base64/key/0123", 400, `{"code":"base64\/key\/0123"}`, provider.FaultTerminal, "redacted"},
+		"400 with a plain slash":             {"base64/key/0123", 400, `{"code":"base64/key/0123"}`, provider.FaultTerminal, "redacted"},
+		"400 with an escaped letter":         {"", 400, `{"code":"\u0073` + key[1:] + `"}`, provider.FaultTerminal, "redacted"},
+		"400 with only escaped letters":      {"", 400, `{"code":"bad_` + spelled(key) + `","message":"` + spelled(key) + `"}`, provider.FaultTerminal, "bad_redacted"},
+		"500 with an escaped letter":         {"", 500, `{"code":"` + key[:6] + `\u0074` + key[7:] + `"}`, provider.FaultRetryable, "redacted"},
+		"400 with an escaped name":           {"", 400, `{"code":"no","\u0073` + key[1:] + `":1}`, provider.FaultTerminal, "no"},
+		"400 with a key in two parts":        {"", 400, `{"code":"` + key[:9] + ` \u0000` + key[9:] + `"}`, provider.FaultTerminal, "redacted"},
+		"400 with an escape and no JSON":     {"", 400, `{"code":"\u0073` + key[1:] + `"`, provider.FaultRetryable, ""},
+		"a key of digits":                    {"1234567890123456", 400, `{"code":"no","n":1234567890123456}`, provider.FaultRetryable, ""},
+		"a key with many spellings":          {"odd&key<0123", 400, `{"code":"odd\u0026key\u003c0123"}`, provider.FaultRetryable, ""},
+		"a short text is no key":             {"k", 400, `{"code":"kicked"}`, provider.FaultTerminal, "kicked"},
+		"the organization is public":         {"", 400, `{"code":"team_0123456789"}`, provider.FaultTerminal, "team_0123456789"},
+		"an expired key":                     {"", 401, `{"code":"api_key_expired"}`, provider.FaultAuth, "api_key_expired"},
+		"a wrong address":                    {"", 403, `{"code":"ip_not_allowed"}`, provider.FaultAuth, "ip_not_allowed"},
+		"no key":                             {"", 401, `{"code":"unauthenticated"}`, provider.FaultAuth, "unauthenticated"},
+		"a 403 that is no matter of the key": {"", 403, `{"code":"plan_required"}`, provider.FaultConfig, "plan_required"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tt.key == "" {
+				tt.key = key
+			}
+			sent := 0
+			c := New(Options{BaseURL: "https://x.invalid", Fault: func(se *StatusError) *provider.Fault { return ToFault("x", "", se, read) },
+				Auth: func(h http.Header) {
+					h.Set("Authorization", "Bearer "+tt.key)
+					h.Set("X-Boat-Org", "team_0123456789")
+				},
+				Transport: replyFunc(func(r *http.Request) (*http.Response, error) {
+					sent++
+					h := http.Header{"Www-Authenticate": {r.Header.Get("Authorization")}, "X-Echo": {tt.key}, "Retry-After": {"60"}, "Date": {"Thu, 31 Dec 2026 00:00:00 GMT"}, "Location": {"/?key=" + tt.key}}
+					return &http.Response{StatusCode: tt.status, Header: h, Body: io.NopCloser(strings.NewReader(tt.body))}, nil
+				})})
+			_, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/", Replay: true}, nil, 500)
+			se, ok := errors.AsType[*StatusError](err)
+			if !ok {
+				t.Fatal(err)
+			}
+			if len(se.Header) != 2 || se.Header.Get("Retry-After") != "60" || se.Header.Get("Date") == "" {
+				t.Errorf("headers %v", se.Header)
+			}
+			f := ToFault("x", "inspect", err, read)
+			if f.Kind != tt.kind || f.Code != tt.code || f.RetryAfter != time.Minute || sent != 1 {
+				t.Errorf("%d requests, %+v", sent, f)
+			}
+			var decoded map[string]json.RawMessage
+			json.Unmarshal(se.Body, &decoded)
+			all := string(se.Body) + f.Error() + f.Code
+			for name, raw := range decoded {
+				var text string
+				json.Unmarshal(raw, &text)
+				all += name + text
+			}
+			if len(tt.key) >= minCredential && strings.Contains(all, tt.key) || strings.Contains(f.Error()+f.Code, key[:12]) {
+				t.Errorf("the key is in %q", all)
+			}
+		})
+	}
+	const digits = "1234567890123456"
+	for name, tt := range map[string]struct {
+		key, date, after         string
+		wantDate, wantRetryAfter string
+	}{
+		"the key":              {key, key, key, "", ""},
+		"the header":           {key, "Bearer " + key, "Bearer " + key, "", ""},
+		"the key after a word": {key, "Thu, 31 Dec 2026 00:00:00 GMT " + key, "60 " + key, "", ""},
+		"a key of digits":      {digits, digits, digits, "", "86400"},
+		"a longer number":      {digits, "", digits + digits, "", "86400"},
+		"digits in a fraction": {digits, "", "0." + digits, "", "0.123"},
+		"a key after a number": {key, "", "60.5; " + key, "", ""},
+		"negative":             {key, "", "-5", "", ""},
+		"a short fraction":     {key, "", "0.01", "", "0.01"},
+		"a long fraction":      {key, "", "60.5", "", "60.5"},
+		"almost nothing":       {key, "", "1e-9", "", "0.001"},
+		"an exponent":          {key, "", "1e300", "", "86400"},
+		"out of range":         {key, "", "1e999", "", "86400"},
+		"below the range":      {key, "", "-1e999", "", ""},
+		"infinite":             {key, "", "Inf", "", ""},
+		"no number":            {key, "", "NaN", "", ""},
+		"zero":                 {key, "", "0", "", ""},
+		"honest":               {key, "Thu, 31 Dec 2026 00:00:00 GMT", " 60 ", "Thu, 31 Dec 2026 00:00:00 GMT", "60"},
+		"a date to wait for":   {key, "", "Thu, 31 Dec 2026 00:00:00 GMT", "", "Thu, 31 Dec 2026 00:00:00 GMT"},
+	} {
+		t.Run("timing, "+name, func(t *testing.T) {
+			c := New(Options{BaseURL: "https://x.invalid", Auth: func(h http.Header) { h.Set("Authorization", "Bearer "+tt.key) },
+				Transport: replyFunc(func(*http.Request) (*http.Response, error) {
+					h := http.Header{"Date": {tt.date, tt.key}, "Retry-After": {tt.after, tt.key}}
+					return &http.Response{StatusCode: 400, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				})})
+			_, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/"}, nil, 100)
+			se, ok := errors.AsType[*StatusError](err)
+			if !ok {
+				t.Fatal(err)
+			}
+			if se.Header.Get("Date") != tt.wantDate || se.Header.Get("Retry-After") != tt.wantRetryAfter || strings.Contains(fmt.Sprint(se.Header), tt.key) {
+				t.Errorf("headers %q", se.Header)
+			}
+		})
+	}
+}
+
+// TestAReplyWithoutACredentialKeepsItsHeaders: nothing can leak there, and a caller may need the
+// clock or the place of a redirect.
+func TestAReplyWithoutACredentialKeepsItsHeaders(t *testing.T) {
+	c := New(Options{BaseURL: "https://x.invalid", Auth: func(h http.Header) { h.Set("Authorization", "Bearer "+providertest.Key) },
+		Transport: replyFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"/there"}, "Date": {"x"}, "X-Other": {"y"}}, Body: io.NopCloser(strings.NewReader("a"))}, nil
+		})})
+	_, err := c.Stream(t.Context(), Req{Method: "HEAD", Path: "/", NoAuth: true})
+	if se, ok := errors.AsType[*StatusError](err); !ok || se.Header.Get("Location") != "/there" || len(se.Header) != 3 || string(se.Body) != "a" {
+		t.Errorf("%+v %v", se, err)
+	}
+}
+
+type replyFunc func(*http.Request) (*http.Response, error)
+
+func (f replyFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

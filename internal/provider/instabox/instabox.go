@@ -69,6 +69,9 @@ func New(c Config) (*Adapter, error) {
 	if len(c.AllowDomains) > 100 || len(c.AllowCIDRs) > 50 {
 		return nil, errors.New("instabox: at most 100 domains and 50 address ranges")
 	}
+	if !distinct(c.AllowDomains) || !distinct(c.AllowCIDRs) {
+		return nil, errors.New("instabox: allow_domains or allow_cidrs contains an empty or duplicate entry")
+	}
 	if c.Endpoint == "" {
 		c.Endpoint = endpoint
 	}
@@ -235,6 +238,103 @@ type networkPolicy struct {
 	AllowCIDRs   []string `json:"allowCidrs,omitempty"`
 }
 
+// desiredNetwork is the policy of this profile, or nil when it restricts nothing.
+func (a *Adapter) desiredNetwork() *networkPolicy {
+	if !a.c.Restricted && len(a.c.AllowDomains)+len(a.c.AllowCIDRs) == 0 {
+		return nil
+	}
+	return &networkPolicy{Outbound: "restricted", AllowDomains: a.c.AllowDomains, AllowCIDRs: a.c.AllowCIDRs}
+}
+
+// distinct reports whether each entry of an allow list counts and is there only once.
+func distinct(entries []string) bool {
+	seen := map[string]bool{"": true}
+	for _, e := range entries {
+		if seen[e] {
+			return false
+		}
+		seen[e] = true
+	}
+	return true
+}
+
+// sameEntries compares two allow lists in any order. The cloud publishes no rule about
+// equal spellings, so none is guessed.
+func sameEntries(a, b []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
+}
+
+// text reads a JSON string. encoding/json would take a null for an empty one.
+func text(raw json.RawMessage) (string, bool) {
+	var s *string
+	if json.Unmarshal(raw, &s) != nil || s == nil {
+		return "", false
+	}
+	return *s, true
+}
+
+// entries reads an allow list that the cloud may leave out. A null, as the list or in it,
+// says nothing clear.
+func entries(policy map[string]json.RawMessage, field string) ([]string, bool) {
+	raw, sent := policy[field]
+	if !sent {
+		return nil, true
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil || items == nil {
+		return nil, false
+	}
+	out := make([]string, len(items))
+	for i, item := range items {
+		s, ok := text(item)
+		if !ok {
+			return nil, false
+		}
+		out[i] = s
+	}
+	return out, distinct(out)
+}
+
+// checkIsolation returns why a ready machine may not run a job, or "". It reads the exact names,
+// because encoding/json ignores their case and a proof must not.
+func (a *Adapter) checkIsolation(raw json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return "isolation_unproven"
+	}
+	switch string(fields["vault"]) {
+	case "false":
+	case "true":
+		return "vault_attached"
+	default:
+		return "isolation_unproven"
+	}
+	want := a.desiredNetwork()
+	if want == nil {
+		return ""
+	}
+	const unproven, mismatch = "network_unproven", "network_mismatch"
+	var policy map[string]json.RawMessage
+	if json.Unmarshal(fields["networkPolicy"], &policy) != nil || policy == nil {
+		return unproven
+	}
+	for field := range policy { // the document closes this object, so another field can change its meaning
+		if field != "outbound" && field != "allowDomains" && field != "allowCidrs" {
+			return unproven
+		}
+	}
+	outbound, ok := text(policy["outbound"])
+	domains, okDomains := entries(policy, "allowDomains")
+	ranges, okRanges := entries(policy, "allowCidrs")
+	switch {
+	case !ok || !okDomains || !okRanges:
+		return unproven
+	case outbound != want.Outbound || !sameEntries(domains, want.AllowDomains) || !sameEntries(ranges, want.AllowCIDRs):
+		return mismatch
+	}
+	return ""
+}
+
 // createRequest is the closed list of fields that burst may send. The isolation
 // fields have no omitempty, so they are always on the wire.
 type createRequest struct {
@@ -288,7 +388,7 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	req := createRequest{
 		Name: s.Owner.Name(), OrgID: a.c.Account.AccountID, TemplateID: a.c.TemplateID, SnapshotID: a.c.SnapshotID,
 		Metadata: s.Owner.Labels(), DeleteAfterSeconds: provider.CeilSeconds(s.TTL+5*time.Minute, 60, 86400),
-		FailFast: true, Secrets: []string{}, EnvSecrets: []string{}, Vault: false,
+		FailFast: true, Secrets: []string{}, EnvSecrets: []string{}, Vault: false, NetworkPolicy: a.desiredNetwork(),
 	}
 	if a.c.SnapshotID == "" {
 		req.VCPUs, req.MemMiB = cpu, mem
@@ -296,9 +396,6 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	if a.alwaysOn.Load() && s.TTL > 25*time.Minute {
 		off := 0 // the default would pause a quiet job after 30 minutes
 		req.AutoSuspendAfterSeconds = &off
-	}
-	if a.c.Restricted || len(a.c.AllowDomains)+len(a.c.AllowCIDRs) > 0 {
-		req.NetworkPolicy = &networkPolicy{Outbound: "restricted", AllowDomains: a.c.AllowDomains, AllowCIDRs: a.c.AllowCIDRs}
 	}
 	var op operation
 	_, err := a.http.JSON(ctx, httpx.Req{
@@ -417,13 +514,17 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 		}
 	}
 	var m machine
+	var raw json.RawMessage
 	obs.Ref.ID = ref.ID
-	if _, err := a.http.JSON(ctx, httpx.Req{Method: "GET", Path: "/v1/machines/" + url.PathEscape(ref.ID), Replay: true, Strict: true}, &m, replyMax); err != nil {
+	if _, err := a.http.JSON(ctx, httpx.Req{Method: "GET", Path: "/v1/machines/" + url.PathEscape(ref.ID), Replay: true, Strict: true}, &raw, replyMax); err != nil {
 		if f := fault("inspect", err); f.Kind != provider.FaultGone {
 			return obs, f
 		}
 		obs.Phase = provider.PhaseGone
 		return obs, nil
+	}
+	if json.Unmarshal(raw, &m) != nil {
+		return obs, &provider.Fault{Provider: name, Op: "inspect", Code: "bad_reply", Err: errors.New("the reply is not the expected JSON")}
 	}
 	obs.Phase, obs.Owner = m.phase(), provider.OwnerFromLabels(a.c.Account, m.Metadata)
 	obs.Created, obs.Cutoff, obs.Ref.ID, obs.Ref.WorkDir, obs.Reason = m.Created, m.DeleteAt, m.ID, workDir, provider.SafeCode(m.State)
@@ -438,6 +539,10 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 		return obs, &provider.Fault{Effect: provider.EffectAccepted, Provider: name, Op: "delete", Code: "operation_forgotten", Err: errors.New("the delete operation is gone, but the machine isn't")}
 	}
 	if obs.Phase == provider.PhaseReady {
+		if code := a.checkIsolation(raw); code != "" {
+			obs.Phase = provider.PhaseUnknown // the owner stays, so that the caller can delete it
+			return obs, &provider.Fault{Kind: provider.FaultIsolation, Effect: provider.EffectAccepted, Provider: name, Op: "inspect", Code: code, Err: errors.New("the cloud doesn't confirm that the machine has no vault and only the network of this profile")}
+		}
 		// An older server ignores deleteAfterSeconds. Without that date the hard
 		// delete doesn't exist, so the machine must not run a job.
 		if late := obs.Owner.Expires.Add(20 * time.Minute); m.DeleteAt.IsZero() || obs.Owner.Lease != "" && m.DeleteAt.After(late) {

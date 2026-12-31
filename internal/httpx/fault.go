@@ -23,6 +23,9 @@ func ToFault(name, op string, err error, classify func(*StatusError, *provider.F
 		case classify != nil:
 			classify(se, &f)
 		}
+		if f.Kind == provider.FaultAuth && !knownRefusal(f.Code) {
+			f.Code = ""
+		}
 		if f.Kind == provider.FaultGone && (op == "create" || op == "preflight" || op == "list") {
 			f.Kind = provider.FaultConfig // no sandbox was asked about, so the config names nothing
 		}
@@ -36,6 +39,17 @@ func ToFault(name, op string, err error, classify func(*StatusError, *provider.F
 	}
 	f.Provider, f.Op = name, op
 	return &f
+}
+
+// knownRefusal lists the codes that may explain a refused key. A cloud can put the key itself
+// there, or a part of it that no search for the whole key finds.
+func knownRefusal(code string) bool {
+	switch code {
+	case "api_key_expired", "ip_not_allowed", "unauthenticated", "unauthorized", "forbidden", "permission_denied",
+		"invalid_api_key", "invalid_token", "token_expired", "insufficient_scope":
+		return true
+	}
+	return false
 }
 
 // unclear is the fault of an error reply that isn't one JSON value with one value
