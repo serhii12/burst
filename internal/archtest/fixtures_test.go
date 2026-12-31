@@ -2,22 +2,25 @@ package archtest
 
 import (
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// fixture is one source text for the rules. want is a part of the only problem
-// that it has, or "" for a text without any.
+// fixture is one source text for the rules. want is a part of a problem that it has, or
+// "" for a text without any. all has a part of each problem, and there may be no other.
 type fixture struct {
 	name string
 	src  string
 	want string
+	all  []string
 	file string // "lease_impl.go" unless set
 	pkg  string // "internal/lease" unless set
 }
@@ -42,6 +45,7 @@ func judge(t *testing.T, l *loader, f fixture) []string {
 func TestRulesOnFixtures(t *testing.T) {
 	const doc = "// Package lease is a small example.\npackage lease\n"
 	const code = "package lease\n"
+	const copied = "acc is copied on every pass of the loop, append to it instead"
 	groups := map[string][]fixture{
 		"no-shape-in-symbol-names": {
 			{name: "function", src: code + "func shapeOf() {}", want: "not as a shape"},
@@ -258,14 +262,47 @@ func TestRulesOnFixtures(t *testing.T) {
 			{name: "through a helper", file: "a_test.go", src: code + "import (\"testing\"; \"testing/synctest\")\nfunc help(t *testing.T) { t.TempDir() }\nfunc f(t *testing.T) { synctest.Test(t, func(t *testing.T) { help(t) }) }", want: "through help"},
 			{name: "outside", file: "a_test.go", src: code + "import (\"os\"; \"testing\"; \"testing/synctest\")\nfunc f(t *testing.T) { os.ReadFile(\"a\"); synctest.Test(t, func(t *testing.T) {}) }"},
 		},
+		"no copy per pass": {
+			{name: "clone, then append", src: code + "import \"slices\"\nfunc f(in []int) (acc []int) { for _, x := range in { acc = append(slices.Clone(acc), x) }; return acc }", all: []string{copied}},
+			{name: "append to an empty literal", src: code + "func f(in []int) { acc := in; for range in { acc = append([]int{}, acc...) } }", all: []string{copied}},
+			{name: "append to a typed nil", src: code + "func f(in []int) { acc := in; for range in { acc = append([]int(nil), acc...) } }", all: []string{copied}},
+			{name: "append to nil", src: code + "func f(in []int) { acc := in; for range in { acc = append(nil, acc...) } }", all: []string{copied}},
+			{name: "clone of a map", src: code + "import \"maps\"\nfunc f(acc map[string]int) { for range 3 { acc = maps.Clone(acc) } }", all: []string{copied}},
+			{name: "clone of bytes", src: code + "import \"bytes\"\nfunc f(acc []byte) { for { acc = bytes.Clone(acc) } }", all: []string{copied}},
+			{name: "concat", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in { acc = slices.Concat(in, acc) } }", all: []string{copied}},
+			{name: "explicit type arguments", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in { acc = slices.Clone[[]int](acc) } }", all: []string{copied}},
+			{name: "all type arguments", src: code + "import \"maps\"\nfunc f(acc map[string]int) { for range 3 { acc = maps.Clone[map[string]int, string, int](acc) } }", all: []string{copied}},
+			{name: "renamed import", src: code + "import sl \"slices\"\nfunc f(in, acc []int) { for range in { (acc) = (sl.Clone((acc))) } }", all: []string{copied}},
+			{name: "variable of the outer loop", src: code + "import \"slices\"\nfunc f(in []int) { for range in { acc := in; for range in { acc = slices.Clone(acc) } } }", all: []string{copied}},
+			{name: "after each pass", src: code + "import \"slices\"\nfunc f(in, acc []int) { for i := 0; i < 3; acc = slices.Clone(acc) { i++ } }", all: []string{copied}},
+			{name: "over a number", src: code + "import \"slices\"\nfunc f(n int, acc []int) { for range n { acc = append(slices.Clone(acc), n) } }", all: []string{copied}},
+			{name: "one of two", src: code + "import \"slices\"\nfunc f(n int, acc []int) { a := 0; for range n { a, acc = 1, slices.Clone(acc) }; _ = a }", all: []string{copied}},
+			{name: "in a test", file: "a_test.go", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in { if true { acc = slices.Clone(acc) } } }", all: []string{copied}},
+			{name: "append in place", src: code + "func f(in []int) (acc []int) { for _, x := range in { acc = append(acc, x) }; return acc }"},
+			{name: "a snapshot in another variable", src: code + "import \"slices\"\nfunc f(in, acc []int) { var snap []int; for range in { snap = slices.Clone(acc) }; _ = snap }"},
+			{name: "a variable of the body", src: code + "import \"slices\"\nfunc f(in []int) { for range in { acc := in; acc = slices.Clone(acc) } }"},
+			{name: "a shadow of the same name", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in { acc := acc; acc = slices.Clone(acc) } }"},
+			{name: "outside of the loop", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in {}; acc = slices.Clone(acc) }"},
+			{name: "in a closure", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in { _ = func() { acc = slices.Clone(acc) } } }"},
+			{name: "before the first pass", src: code + "import \"slices\"\nfunc f(acc []int) { for acc = slices.Clone(acc); len(acc) > 3; { acc = acc[1:] } }"},
+			{name: "a field", src: code + "import \"slices\"\ntype a struct{ x []int }\nfunc f(r a) { for range 3 { r.x = slices.Clone(r.x) } }"},
+			{name: "an append of its own", src: code + "func f(acc []int) { append := func(a []int, b ...int) []int { return b }; for range 3 { acc = append(nil, acc...) } }"},
+			{name: "a method Clone", src: code + "type a struct{}\n// Clone gives in back.\nfunc (a) Clone(in []int) []int { return in }\nfunc f(slices a, acc []int) { for range 3 { acc = slices.Clone(acc) } }"},
+			{name: "elements in front", src: code + "func f(acc []int) { for range 3 { acc = append([]int{1}, acc...) } }"},
+		},
 	}
 	l := newTree("../..").loader(t, targets()[0])
 	for rule, list := range groups {
 		hit, clean := false, false
 		for _, f := range list {
 			got := judge(t, l, f)
-			hit, clean = hit || f.want != "", clean || f.want == ""
+			breaks := f.want != "" || len(f.all) > 0
+			hit, clean = hit || breaks, clean || !breaks
 			switch {
+			case len(f.all) > 0:
+				for _, problem := range missing(got, f.all) {
+					t.Errorf("%s, %s: %s in %q", rule, f.name, problem, got)
+				}
 			case f.want == "" && len(got) != 0:
 				t.Errorf("%s, %s: want no problem, got %q", rule, f.name, got)
 			case f.want != "" && !strings.Contains(strings.Join(got, "\n"), f.want):
@@ -276,6 +313,25 @@ func TestRulesOnFixtures(t *testing.T) {
 			t.Errorf("%s needs a text that breaks it and one that keeps it", rule)
 		}
 	}
+}
+
+// missing pairs each problem with one wanted part of a text. It returns what is left on
+// either side, so an older rule can't pass for the one that a fixture is about.
+func missing(got, want []string) []string {
+	var out []string
+	left := slices.Clone(got)
+	for _, part := range want {
+		i := slices.IndexFunc(left, func(problem string) bool { return strings.Contains(problem, part) })
+		if i < 0 {
+			out = append(out, fmt.Sprintf("want %q", part))
+			continue
+		}
+		left = slices.Delete(left, i, i+1)
+	}
+	for _, problem := range left {
+		out = append(out, fmt.Sprintf("didn't want %q", problem))
+	}
+	return out
 }
 
 const testImport = module + testSupport

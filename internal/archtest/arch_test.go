@@ -143,7 +143,7 @@ func (u *unit) check() []string {
 	if !u.typed() {
 		u.failf(u.file.Name, "nothing has checked the types of this file")
 	}
-	for _, rule := range []func(){u.imports, u.names, u.opening, u.comments, u.docs, u.weakTypes, u.assertions, u.globals, u.writes, u.contexts, u.waits, u.calls} {
+	for _, rule := range []func(){u.imports, u.names, u.opening, u.comments, u.docs, u.weakTypes, u.assertions, u.globals, u.writes, u.contexts, u.waits, u.calls, u.copies} {
 		rule()
 	}
 	return u.bad

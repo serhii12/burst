@@ -14,6 +14,8 @@
 // Interface. So are tests and the exact forms that package io demands, such as
 // Read([]byte) (int, error).
 //
+// One rule looks for work that only seems cheap: a loop that clones what it builds.
+//
 // Each file is type-checked for a platform that builds it, so a rule means the same
 // in the files of Linux, of macOS and of the paid tests.
 package archtest
