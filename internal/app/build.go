@@ -23,13 +23,14 @@ import (
 
 // part is what every Adapter needs from its account and profile.
 type part struct {
-	account   provider.AccountKey
-	key       fsx.Secret
-	pacer     *httpx.Pacer
-	agent     string
-	size      provider.Size
-	maxSource int64
-	options   json.RawMessage
+	account    provider.AccountKey
+	key        fsx.Secret
+	pacer      *httpx.Pacer
+	agent      string
+	size       provider.Size
+	maxSource  int64
+	options    json.RawMessage
+	reaperOnly bool // the account has no profile, so nothing is ever created there
 
 	// Tests point an Adapter at a simulated cloud. Production leaves these empty.
 	endpoint, endpoint2 string
@@ -130,7 +131,7 @@ func buildProvider(p part) (provider.Provider, guestOptions, error) {
 			AllowAutoTopUp: o.AllowAutoTopUp, Parallel: o.UploadParallel})
 		return a, o.guestOptions, err
 	}
-	return nil, guestOptions{}, fmt.Errorf("provider %q is unknown, want heaven, boat, instabox or agent37", p.account.Provider)
+	return buildExperimentalProvider(p, raw)
 }
 
 // secrets are the loaded keys: one per account, and the reap keyring.
@@ -254,7 +255,7 @@ func (c config) reapers(s secrets, agent string, build builder) ([]engine.Profil
 		if ac.Provider == "boat" && strings.HasPrefix(ac.AccountID, "team_") {
 			options = fmt.Sprintf(`{"org":%q}`, ac.AccountID)
 		}
-		p, _, err := build(part{account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: ac.pacer(), agent: agent, options: json.RawMessage(options)})
+		p, _, err := build(part{account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: ac.pacer(), agent: agent, options: json.RawMessage(options), reaperOnly: true})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("account %s: %w", name, err))
 			continue

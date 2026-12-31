@@ -1,0 +1,380 @@
+//go:build experimental_adapters
+
+package app
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/serhii12/burst/internal/engine"
+	"github.com/serhii12/burst/internal/lease"
+	"github.com/serhii12/burst/internal/provider"
+	"github.com/serhii12/burst/internal/provider/e2b"
+	"github.com/serhii12/burst/internal/provider/providertest"
+)
+
+func e2bPart(options string) part {
+	return part{account: provider.AccountKey{Provider: "e2b", AccountID: "a"}, options: []byte(options)}
+}
+
+func TestE2BProfiles(t *testing.T) {
+	for options, want := range map[string]string{
+		`{"template":"t"}`: "", `{"template":"t","deny_egress":true,"guest_user":"user","wait_docker":true}`: "", `{"template":"t","egress":["a.com"],"dns":["1.1.1.1"]}`: "",
+		`{}`: "template is missing", ``: "template is missing", `{"template":"t","env":{}}`: "unknown field", `{"template":"t","domain":"x"}`: "unknown field", `{"template":"t","url":"x"}`: "unknown field",
+		`{"template":"t","egress":["a.com"]}`: "dns", `{"template":"t"} {}`: "text after",
+	} {
+		p, guest, err := buildProvider(e2bPart(options))
+		if want == "" {
+			if err != nil || p.Traits().Provider != "e2b" || strings.Contains(options, "guest_user") != (guest.GuestUser == "user") {
+				t.Errorf("%s: %+v %v", options, guest, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", options, err, want)
+		}
+	}
+	reaper := e2bPart("")
+	reaper.reaperOnly = true
+	p, _, err := buildProvider(reaper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Create(t.Context(), provider.Spec{}); provider.AsFault(err).Kind != provider.FaultConfig {
+		t.Errorf("a reaper creates: %v", err)
+	}
+	if _, _, err := buildProvider(part{account: provider.AccountKey{Provider: "aws", AccountID: "a"}}); err == nil || !strings.Contains(err.Error(), "agent37 or e2b") {
+		t.Errorf("%v", err)
+	}
+	for kind, want := range map[provider.FaultKind]string{provider.FaultAuth: "Make a new key: https://e2b.dev/", provider.FaultFunds: "Look at the bill: https://e2b.dev/", provider.FaultConfig: ""} {
+		if got := fix("e2b", &provider.Fault{Kind: kind}); !strings.HasPrefix(got, want) || (got == "") != (want == "") {
+			t.Errorf("%s: %q", kind, got)
+		}
+	}
+	if got := experimentalClockHost("e2b"); got != "https://api.e2b.app" || experimentalClockHost("aws") != "" {
+		t.Errorf("clock of %q", got)
+	}
+	out, err := exec.Command("go", "list", "-tags", "experimental_adapters", "-deps", "../../cmd/burst").Output()
+	if err != nil || !strings.Contains(string(out), "internal/provider/e2b\n") {
+		t.Errorf("the tagged build has no E2B: %v", err)
+	}
+}
+
+func e2bHost(t *testing.T) (*host, *providertest.E2B) {
+	t.Helper()
+	h, sim := newHost(t, "e2b"), providertest.NewE2B(t)
+	h.clouds["e2b"] = sim.Cloud
+	h.edit(func(c map[string]any) {
+		object(t, c, "profiles", "e2b")["options"] = map[string]any{"template": providertest.E2BTemplate}
+	})
+	return h, sim
+}
+
+func TestE2BEndToEnd(t *testing.T) {
+	t.Parallel()
+	h, sim := e2bHost(t)
+	code, out, errs := h.run("run", "--repo", h.repo, "--report", "r.xml", "--size", "s", "--", "bash", "-c", `echo "it's $1"; echo two >> a.txt; echo r > r.xml`, "x", "a b")
+	if code != 0 || out != "it's a b\n" || len(sim.Alive()) != 0 {
+		t.Fatalf("exit %d out %q alive %v\n%s", code, out, sim.Alive(), errs)
+	}
+	l := h.leases()[0]
+	if l.Verdict != "clean" || !l.Report || l.Cleanup != lease.CleanupConfirmed || l.Evidence != lease.EvidenceOperation {
+		t.Errorf("%+v", l)
+	}
+	if code, _, errs = h.run("apply", l.ID); code != 0 {
+		t.Errorf("apply: %d %s", code, errs)
+	}
+	if b, _ := os.ReadFile(filepath.Join(h.repo, "a.txt")); string(b) != "one\ntwo\n" {
+		t.Errorf("tree has %q", b)
+	}
+	if code, _, errs = h.run("reap"); code != 0 || !strings.Contains(errs, "0 seen") {
+		t.Errorf("reap: %d %s", code, errs)
+	}
+	code, out, errs = h.run("run", "--repo", h.repo, "--size", "s", "--", "bash", "-c", "exit 7")
+	if code != engine.ExitJobFailed || len(sim.Alive()) != 0 {
+		t.Errorf("a job with exit code 7: %d %s\n%s", code, out, errs)
+	}
+	for _, r := range sim.Requests("", "") {
+		if strings.Contains(string(r.Body), h.repo) || strings.Contains(r.Path, h.repo) {
+			t.Errorf("%s %s shows a local path", r.Method, r.Path)
+		}
+	}
+}
+
+func TestE2BDoctor(t *testing.T) {
+	t.Parallel()
+	h, sim := e2bHost(t)
+	code, out, _ := h.run("doctor")
+	if code != 0 || !strings.Contains(out, "ok    profile e2b") || !strings.Contains(out, "the cloud deletes the sandbox by itself") {
+		t.Errorf("%d\n%s", code, out)
+	}
+	sim.DefaultBuild["envdVersion"] = "0.5.0"
+	if code, out, _ = h.run("doctor"); code != 1 || !strings.Contains(out, "build it again") {
+		t.Errorf("an old template: %d\n%s", code, out)
+	}
+	sim.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+		providertest.WriteJSON(w, 401, providertest.E2BError(401, ""))
+		return true
+	}
+	if code, out, _ = h.run("doctor"); code != 1 || !strings.Contains(out, "Make a new key: https://e2b.dev/") {
+		t.Errorf("a bad key: %d\n%s", code, out)
+	}
+	sim.Hook = nil
+	h.edit(func(c map[string]any) { object(t, c, "profiles", "e2b")["options"] = map[string]any{} })
+	if code, out, _ = h.run("doctor"); code != 1 || !strings.Contains(out, "template is missing") {
+		t.Errorf("no template: %d\n%s", code, out)
+	}
+}
+
+// signed returns the owner of a new lease of this host.
+func (h *host) signed(expires time.Duration) provider.Owner {
+	h.t.Helper()
+	c, err := loadConfig(h.path("config.json"), reaperOnly)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	_, ring, partial, err := c.loadSecrets()
+	if err != nil || partial != nil {
+		h.t.Fatal(err, partial)
+	}
+	o, err := ring.Sign(provider.Owner{Provider: "e2b", AccountID: accountID("e2b"), Pool: c.Pool, Lease: provider.NewLeaseID(), Expires: time.Now().Add(expires)})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return o
+}
+
+// TestE2BReap leaves an old, a sleeping and a fresh sandbox behind, for each kind of host.
+func TestE2BReap(t *testing.T) {
+	t.Parallel()
+	for _, mode := range [][]string{{"reap"}, {"reap", "--stateless"}} {
+		t.Run(strings.Join(mode, " "), func(t *testing.T) {
+			t.Parallel()
+			h, sim := e2bHost(t)
+			if len(mode) == 2 {
+				h.edit(func(c map[string]any) { c["profiles"], c["order"] = map[string]any{}, []string{} })
+			}
+			sim.Sandbox("old1", h.signed(-time.Hour), "running")
+			sim.Sandbox("old2", h.signed(-time.Hour), "paused")
+			sim.Sandbox("new1", h.signed(time.Hour), "running")
+			if len(mode) == 2 {
+				if code, out, errs := h.run("doctor", "--reaper"); code != 0 || !strings.Contains(out, "the key can list, 3 sandboxes") {
+					t.Errorf("doctor --reaper: %d\n%s%s", code, out, errs)
+				}
+			}
+			if code, _, errs := h.run(mode...); code != 0 || !slices.Equal(sim.Alive(), []string{"new1"}) {
+				t.Errorf("exit %d, alive %v\n%s", code, sim.Alive(), errs)
+			}
+			for _, r := range sim.Requests("", "") {
+				if list := r.Method == "GET" && r.Path == "/v2/sandboxes"; !list && r.Path != "/sandboxes/old1" && r.Path != "/sandboxes/old2" {
+					t.Errorf("a reaper asked for %s %s", r.Method, r.Path)
+				}
+			}
+		})
+	}
+}
+
+// crashed stores the lease of a job whose process died while it ran in a real sandbox.
+func (h *host) crashed() lease.Lease {
+	h.t.Helper()
+	t := h.t
+	c, err := loadConfig(h.path("config.json"), runsJobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, _, _, err := c.loadSecrets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := c.profiles(keys, provider.SizeSmall, "burst/test", h.build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, o := profiles[0].Provider, h.signed(time.Hour)
+	held, denied, err := h.store().Reserve(t.Context(), lease.Lease{ID: o.Lease, Pool: o.Pool, Account: p.Traits().Account, Profile: "e2b", Expires: o.Expires}, lease.Limits{})
+	if err != nil || denied != nil {
+		t.Fatal(denied, err)
+	}
+	if err := held.Apply(lease.CreateBegins{Attempt: 1, Key: o.Lease + "-1"}); err != nil {
+		t.Fatal(err)
+	}
+	obs, err := p.Create(t.Context(), provider.Spec{Owner: o, Attempt: 1, Size: provider.SizeSmall, TTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []lease.Event{lease.RemoteNamed{ID: obs.Ref.ID}, lease.BootEnds{WorkDir: "/home/user/burst"}, lease.JobBegins{MaxLog: 1 << 20}} {
+		if err := held.Apply(step); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := held.Release(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return held.Lease()
+}
+
+// TestE2BCollectFromAnOpenSandbox: the owner is proven, so the engine goes on after the failed
+// look. The Adapter still has to keep each command at home, and the sandbox has to go.
+func TestE2BCollectFromAnOpenSandbox(t *testing.T) {
+	t.Parallel()
+	for name, open := range map[string]bool{"closed": false, "open": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, sim := e2bHost(t)
+			l := h.crashed()
+			sim.HideNetwork = open
+			_, _, errs := h.run("collect", l.ID)
+			if sent := len(sim.Requests("", "/process")) + len(sim.Requests("", "/files")); (sent == 0) != open {
+				t.Errorf("%d guest requests\n%s", sent, errs)
+			}
+			if l = h.leases()[0]; len(sim.Alive()) != 0 || l.Phase != lease.Deleted || l.Outcome != lease.OutcomeInfraFailed {
+				t.Errorf("left %v, %+v\n%s", sim.Alive(), l, errs)
+			}
+		})
+	}
+}
+
+// smallE2B is an E2B with one sandbox and no socket, for tests in virtual time.
+type smallE2B struct {
+	t        *testing.T
+	labels   string
+	born     time.Time
+	lag      time.Duration // until a list shows the sandbox
+	ignores  int           // so many deletions do nothing
+	creates  int
+	deletes  int
+	conflict string // the error code of each create, which still makes the sandbox
+}
+
+func (c *smallE2B) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	reply := func(status int, body string, header ...string) (*http.Response, error) {
+		h := http.Header{}
+		for i := 0; i+1 < len(header); i += 2 {
+			h.Set(header[i], header[i+1])
+		}
+		return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body))}, nil
+	}
+	alive := c.labels != ""
+	switch r.Method + " " + r.URL.Path {
+	case "GET /v2/templates/t":
+		return reply(200, `{"defaultBuild":{"cpuCount":2,"memoryMB":4096,"envdVersion":"0.12.0"}}`)
+	case "POST /v2/sandboxes":
+		var q struct {
+			Metadata json.RawMessage `json:"metadata"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			c.t.Error(err)
+		}
+		c.creates++
+		c.labels, c.born = string(q.Metadata), time.Now()
+		return reply(409, fmt.Sprintf(`{"code":409,"message":"x","error_code":%q}`, c.conflict))
+	case "GET /v2/sandboxes":
+		if !alive || time.Since(c.born) < c.lag {
+			return reply(200, `[]`, "X-Total-Running", "0")
+		}
+		return reply(200, `[{"sandboxID":"vm","state":"running","metadata":`+c.labels+`}]`, "X-Total-Running", "1")
+	case "GET /sandboxes/vm":
+		if alive {
+			return reply(200, `{"sandboxID":"vm","state":"running","metadata":`+c.labels+`}`)
+		}
+	case "DELETE /sandboxes/vm":
+		if c.deletes++; alive {
+			if c.deletes > c.ignores {
+				c.labels = ""
+			}
+			return reply(204, "")
+		}
+	default:
+		c.t.Errorf("asked for %s %s", r.Method, r.URL.Path)
+	}
+	return reply(404, `{"code":404,"message":"x"}`)
+}
+
+func (c *smallE2B) adapter() provider.Provider {
+	a, err := e2b.New(e2b.Config{Account: provider.AccountKey{Provider: "e2b", AccountID: "a"}, Key: func() string { return "k" }, Transport: c, Template: "t"})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return a
+}
+
+// TestE2BDeletionThatDoesNothing: E2B takes the deletion with a 204, but the sandbox runs on.
+// The first pass has to give the deletion up, or no later one would ask again.
+func TestE2BDeletionThatDoesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &smallE2B{t: t, ignores: 1, born: time.Now().Add(-2 * time.Hour)}
+		o, err := providertest.TestKeyring(t).Sign(provider.Owner{Provider: "e2b", AccountID: "a", Pool: testPool, Lease: provider.NewLeaseID(), Expires: time.Now().Add(-time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		labels, err := json.Marshal(o.Labels())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.labels = string(labels)
+		e := engineOn(t, stateInMemory(t), c.adapter(), 0)
+		for pass, want := range []int{engine.ExitDebt, engine.ExitOK, engine.ExitOK} {
+			rep, err := e.Reap(t.Context(), engine.ReapOptions{Stateless: true, Skew: time.Minute, PerAccount: 40 * time.Second})
+			if err != nil || rep.ExitCode() != want || c.deletes != min(pass+1, 2) {
+				t.Errorf("pass %d: exit %d after %d deletions, %+v %v", pass+1, rep.ExitCode(), c.deletes, rep.Accounts, err)
+			}
+		}
+		if c.labels != "" {
+			t.Error("the sandbox still runs")
+		}
+	})
+}
+
+// TestE2BCreateWithoutAnAnswer writes down what the engine does today with a list that lags.
+// After two seconds it takes the sandbox for never made, and only a later reap finds it.
+func TestE2BCreateWithoutAnAnswer(t *testing.T) {
+	for name, tt := range map[string]struct {
+		lag       time.Duration
+		conflict  string
+		abandoned bool
+	}{
+		"in the list at once":  {0, "idempotency_in_progress", false},
+		"after one second":     {time.Second, "idempotency_in_progress", false},
+		"after three seconds":  {3 * time.Second, "idempotency_in_progress", true},
+		"unknown, but listed":  {0, "idempotency_outcome_unknown", false},
+		"unknown, and lagging": {3 * time.Second, "idempotency_outcome_unknown", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := &smallE2B{t: t, lag: tt.lag, conflict: tt.conflict}
+				s := stateInMemory(t)
+				e := engineOn(t, s, c.adapter(), 0)
+				w := waveOf(1)
+				w.MaxAttempts = 1
+				res, err := e.Wave(t.Context(), w)
+				if err != nil || c.creates != 1 {
+					t.Fatalf("%d creates, %+v %v", c.creates, res, err)
+				}
+				l := res[0].Lease
+				if tt.abandoned {
+					if l.Phase != lease.Abandoned || l.Debt() || c.deletes != 0 || c.labels == "" {
+						t.Errorf("the engine has learned to wait, so change this test and docs/providers.md: %+v, %d deletions", l, c.deletes)
+					}
+				} else if l.Phase != lease.Deleted || l.RemoteID != "vm" || c.labels != "" {
+					t.Errorf("%+v, %d deletions", l, c.deletes)
+				}
+				time.Sleep(2 * time.Hour)
+				rep, err := e.Reap(t.Context(), engine.ReapOptions{Skew: time.Minute, PerAccount: 40 * time.Second})
+				if err != nil || rep.ExitCode() != engine.ExitOK || c.labels != "" {
+					t.Errorf("a reap after the expiry: exit %d, %+v %v", rep.ExitCode(), rep.Accounts, err)
+				}
+			})
+		})
+	}
+}

@@ -21,7 +21,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,8 +44,18 @@ jobs:
           GOOS=linux GOARCH=arm64 go vet ./...
           go vet -tags live ./...
 
+      - name: Vet experimental Adapters (host, Linux amd64/arm64, live tag)
+        run: |
+          go vet -tags experimental_adapters ./...
+          GOOS=linux GOARCH=amd64 go vet -tags experimental_adapters ./...
+          GOOS=linux GOARCH=arm64 go vet -tags experimental_adapters ./...
+          go vet -tags live,experimental_adapters ./...
+
       - name: Run race test suite and archtest
         run: go test -race -count=1 ./...
+
+      - name: Run race test suite with experimental Adapters
+        run: go test -race -count=1 -tags experimental_adapters ./...
 
       - name: Build static binaries
         run: |
@@ -54,9 +64,20 @@ jobs:
           CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
           CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
 
+      - name: Build static binaries with experimental Adapters
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags experimental_adapters -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -tags experimental_adapters -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
+          CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -tags experimental_adapters -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
+          CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -tags experimental_adapters -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
+
       - name: Patch parser fuzz smoke test
         if: matrix.os == 'ubuntu-latest'
         run: go test -fuzz=FuzzInspect -fuzztime=15s ./internal/patch
+
+      - name: E2B stream fuzz smoke test
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -tags experimental_adapters -run '^$' -fuzz=FuzzReadExecStream -fuzztime=15s ./internal/provider/e2b
 
   secrets:
     runs-on: ubuntu-latest
