@@ -1,6 +1,6 @@
 # burst
 
-Run a job in a throwaway cloud sandbox and always clean up. `burst` sends your working tree to a fresh VM, runs one command (or a parallel wave of jobs), brings back logs and a quarantined patch, and deletes the machine. It knows four clouds: **Heaven**, **Boat**, **InstaBox**, and **Agent37 VMs**. A fifth one, **boxd**, is [experimental](docs/providers.md#boxd-experimental) and not in an ordinary build.
+Run a job in a throwaway cloud sandbox and always clean up. `burst` sends your working tree to a fresh VM, runs one command (or a parallel wave of jobs), brings back logs and a quarantined patch, and deletes the machine. It knows four clouds: **Heaven**, **Boat**, **InstaBox**, and **Agent37 VMs**. Two more, [**boxd**](docs/providers.md#boxd-experimental) and [**E2B**](docs/providers.md#e2b-experimental-build), are experimental and not in an ordinary build.
 
 One static Go binary. No daemon, no open port, no vendor CLI, and zero third-party Go packages.
 
@@ -10,37 +10,54 @@ One static Go binary. No daemon, no open port, no vendor CLI, and zero third-par
   <a href="https://scorecard.dev/viewer/?uri=github.com/serhii12/burst"><img src="https://api.scorecard.dev/projects/github.com/serhii12/burst/badge" alt="OpenSSF Scorecard"></a>
 </p>
 
-**Contents:** [What you can count on](#what-you-can-count-on) · [Quick start](#quick-start) · [Set up an account](#set-up-an-account) · [Use](#use) · [How a job moves](#how-a-job-moves) · [Patch review](#patch-review) · [The reaper](#the-reaper) · [Multi-host pools & host policy](#multi-host-pools--host-policy) · [For developers](#for-developers) · [Live checks](#live-checks-make-live) · [Contributing](#contributing) · [License](#license)
-
-## What you can count on
-
-- **No secret leaves by accident.** The source export drops `.env`, keys, submodules, and symlinks, then scans every file before upload. A hit stops the run before any VM exists. The `provider.Provider` Seam has no option to pass host credentials or cloud keys into a sandbox.
-- **Every returned patch is hostile until proven clean.** Stage-1 grammar checks and a throwaway Git index inspect every file path, mode, and change. `burst` never applies a patch by itself, never stages, and never commits.
-- **Machines die.** Three layers clean them up: the run itself, `burst reap` (from any host in the pool), and the cloud's own timer.
-- **Two answers, not one.** Every job reports how your command ended *and* whether the machine is gone. If a machine may still exist, the exit code is `3`, whatever else happened.
+**Contents:** [Quick start](#quick-start) · [Update](#update) · [Verify a download](#verify-a-download) · [What you can count on](#what-you-can-count-on) · [Set up an account](#set-up-an-account) · [Use](#use) · [How a job moves](#how-a-job-moves) · [Patch review](#patch-review) · [The reaper](#the-reaper) · [Multi-host pools & host policy](#multi-host-pools--host-policy) · [For developers](#for-developers) · [Live checks](#live-checks-make-live) · [Contributing](#contributing) · [License](#license)
 
 ## Quick start
 
-You need **Go 1.27** or newer and **Git 2.40** or newer on macOS or Linux.
-
 ### 1. Install
 
-```bash
-go install github.com/serhii12/burst/cmd/burst@latest
-```
+You need **Git 2.40** or newer for the demo and for real jobs. `burst` runs on macOS and Linux, on `arm64` and `amd64`.
 
-Or build a static binary from source:
+**Today: build it.** No release is published yet, so there is nothing to download. With **Go 1.27** or newer:
 
 ```bash
 git clone https://github.com/serhii12/burst.git
 cd burst
-CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o /tmp/burst ./cmd/burst
-sudo install -m 0755 /tmp/burst /usr/local/bin/burst
+mkdir -p ~/.local/bin
+CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ~/.local/bin/burst ./cmd/burst
 ```
 
-Prebuilt tarballs with `SHA256SUMS` and GitHub build provenance attestations are also published on [Releases](https://github.com/serhii12/burst/releases) for `darwin/arm64`, `darwin/amd64`, `linux/amd64`, and `linux/arm64`.
+**Once a release tag is out: take the binary.** `install.sh`, `burst upgrade`, and the Homebrew formula work only with a published release. Until then the script stops with `no release is published yet` and changes nothing. You don't need Go for it:
 
-### 2. Initialize config and pool key
+```bash
+curl -fsSL https://raw.githubusercontent.com/serhii12/burst/main/install.sh | sh
+```
+
+The script never calls `sudo`. It checks the download against `SHA256SUMS`, puts one file into `~/.local/bin` (as root into `/usr/local/bin`), and edits no shell file.
+
+Want one exact version? Put it in front of `sh`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/serhii12/burst/main/install.sh | BURST_VERSION=v1.2.3 sh
+```
+
+Want to read it first? Good idea:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/serhii12/burst/main/install.sh
+less install.sh
+sh install.sh
+```
+
+### 2. Try it for $0
+
+```bash
+burst demo
+```
+
+This is a local simulation. It needs no account, no key, and no network. The sandbox is made up, but the secret scan and the patch review are the real code. You see a key get blocked, a harmless patch wait for you, and a hostile one get refused. It works in a temporary directory and never reads your config.
+
+### 3. Go live
 
 ```bash
 burst init
@@ -48,21 +65,45 @@ burst init
 
 This creates `~/.config/burst/config.json`, `config.example.json`, and an HMAC reap key at `~/.config/burst/secrets/reap-k1.key` (`0600`).
 
-### 3. Add a cloud key and verify
-
 1. Put one provider API key in `~/.config/burst/secrets/<name>.key` (mode `0600`, single line).
 2. Add the matching account and profile in `~/.config/burst/config.json` (copy from `config.example.json`).
-3. Check everything before spending a cent:
+3. Check everything before you spend a cent, then run your first job:
 
 ```bash
 burst doctor
-```
-
-### 4. Run your first job
-
-```bash
 burst run -- pnpm test
 ```
+
+## Update
+
+This also needs a published release.
+
+```bash
+burst version --check   # is there a newer release?
+burst upgrade           # get it
+```
+
+`burst` never phones home. Only these two commands ask GitHub, and only when you run them.
+
+`burst upgrade` takes the same checks as the installer and swaps the file in one step. If anything goes wrong before that, your old version stays. It never goes back to an older one. It leaves a binary alone that a package manager installed or that you built yourself.
+
+## Verify a download
+
+For a published release, the installer and `burst upgrade` check `SHA256SUMS` on their own. That proves the download is complete. To prove that this repo built it, ask GitHub for the signed build record:
+
+```bash
+gh release download --repo serhii12/burst --pattern 'burst_*_linux_amd64.tar.gz'
+gh attestation verify burst_*_linux_amd64.tar.gz --repo serhii12/burst
+```
+
+A release has all of its files on the [Releases](https://github.com/serhii12/burst/releases) page.
+
+## What you can count on
+
+- **No secret leaves by accident.** The source export drops `.env`, keys, submodules, and symlinks, then scans every file before upload. A hit stops the run before any VM exists. The `provider.Provider` Seam has no option to pass host credentials or cloud keys into a sandbox.
+- **Every returned patch is hostile until proven clean.** Stage-1 grammar checks and a throwaway Git index inspect every file path, mode, and change. `burst` never applies a patch by itself, never stages, and never commits.
+- **Machines die.** Three layers clean them up: the run itself, `burst reap` (from any host in the pool), and the cloud's own timer.
+- **Two answers, not one.** Every job reports how your command ended *and* whether the machine is gone. If a machine may still exist, the exit code is `3`, whatever else happened.
 
 ## Set up an account
 
@@ -77,13 +118,14 @@ Use a dedicated project or workspace that does nothing except burst jobs, with a
 | **Boat** | `team_...` ID (and same `org` in options; personal accounts omit `org`) | `from` requires $100 plan; network rules require $500 plan | Stops and erases the disk |
 | **Agent37** | Any stable name (same on every host) | `type`, `region`, and automatic top-up turned off (network closed by default) | Sleeps after 5 idle minutes, deletes about an hour later |
 
-Set `"policy": { "require_native_delete": true }` in `config.json` to allow only clouds that delete machines by themselves (today, InstaBox and the experimental boxd).
+Set `"policy": { "require_native_delete": true }` in `config.json` to allow only clouds that delete machines by themselves (today, InstaBox and the experimental boxd and E2B).
 
 Set `patch_dir` if you want an extra copy of every returned patch saved outside `~/.local/state/burst/leases/`.
 
 ## Use
 
 ```bash
+burst demo                                               # see the guards at work, for $0 and offline
 burst run -- pnpm test                                   # run one job, bring back log + patch
 burst run --no-patch --setup "pnpm i" -- pnpm lint       # run checks only, no patch
 burst wave --shards 20 --no-patch -- ./shard.sh {i} {n}  # 20 sandboxes in parallel ({i}=1..20)
@@ -96,6 +138,8 @@ burst cancel LEASE                                       # or --wave ID, or --al
 burst collect LEASE                                      # recover a job after a local crash
 burst reap                                               # clean up expired or orphaned VMs
 burst prune --older 14d                                  # remove old finished leases
+burst version --check                                    # ask GitHub for a newer release
+burst upgrade                                            # replace this binary with it
 ```
 
 One line of `jobs.jsonl`:
@@ -110,7 +154,7 @@ Use `"command"` instead of `"argv"` for a bash line.
 - **Per-job env:** `--env-file PATH` sends variables made for that job only. `burst` refuses its own keys and personal login tokens.
 - **Output:** job stdout goes to stdout; status lines go to stderr. Pass `--json` for one JSON record per line on stdout. [schemas/v1.json](schemas/v1.json) describes every record, and [v1.examples.ndjson](schemas/v1.examples.ndjson) shows them.
 - **Errors for programs:** a run ends with a `done` record. A command that fails prints `{"event":"error","exit":4,"code":"not_found","message":"...","next":"burst status"}`, as its last record or right before `done`. `code` comes from a closed list, and `exit` is the exit code of the process. Don't parse stderr, its text is for people.
-- **Hints:** `next` in a record names a `burst` command that helps. It's a hint, and no permission to spend money or to apply a patch.
+- **Hints:** `next` in a record names a command that helps, one of `burst` or `brew upgrade burst`. It's a hint, and no permission to spend money or to apply a patch.
 - **Coding agents:** [skills/burst/SKILL.md](skills/burst/SKILL.md) teaches an agent when to ask before it spends money or applies a patch. If you want, `npx skills add serhii12/burst` installs that skill. It doesn't install the `burst` binary.
 - **Signals:** first Ctrl-C stops the job, collects results, and deletes the VM. A second Ctrl-C aborts cleanup immediately and exits `3`. It counts only after one second, so a doubled key press or a wrapper that passes the signal on can't abort by accident. When the reader of the output goes away (`burst run ... | head -1`), `burst` stops cleanly too.
 - **Crash recovery:** `burst collect LEASE` finishes the job, fetches logs/patches, and deletes the VM (within the 15-minute orphan window before `reap` claims it). If `burst` dies after it has fetched the patch, the lease says `patch_rejected` until `burst collect` has reviewed that patch. Do not move or delete the local repo before `burst apply`, because patch verification reads unchanged files from its Git objects.
@@ -118,9 +162,9 @@ Use `"command"` instead of `"argv"` for a bash line.
 | Exit code | Meaning |
 |---|---|
 | `0` | Every job passed and every machine is gone |
-| `1` | A job failed, exceeded its log limit, or returned a rejected patch (for `reap`: an alert) |
-| `2` | The cloud failed; all machines are confirmed gone |
-| `3` | A machine may still exist — run `burst reap` (for `reap`: pending deletion, broken list, or orphaned receipt) |
+| `1` | A job failed, exceeded its log limit, or returned a rejected patch (for `reap`: an alert, for `upgrade`: a damaged download) |
+| `2` | The cloud failed; all machines are confirmed gone (for `upgrade` and `version --check`: GitHub gave no usable answer) |
+| `3` | A machine may still exist. Run `burst reap` (for `reap`: pending deletion, broken list, or orphaned receipt) |
 | `4` | Bad usage, config, or host policy; nothing was created |
 | `130` | Interrupted cleanly; all machines are confirmed gone |
 
@@ -184,12 +228,26 @@ burst print reaper-config  # minimal config for a dedicated low-privilege reaper
 
 ## For developers
 
+You need **Go 1.27** or newer. Build your own, or let Go install the latest tag (while there is none, it takes the newest commit on `main`):
+
 ```bash
-make          # gofmt, go vet, race test suite + archtest
-make fuzz     # 60s fuzz run on internal/patch
-make dist     # static binaries for darwin/arm64, linux/amd64, linux/arm64
+git clone https://github.com/serhii12/burst.git
+cd burst
+CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o /tmp/burst ./cmd/burst
+
+go install github.com/serhii12/burst/cmd/burst@latest
+```
+
+`burst upgrade` leaves both alone. Update them the way you made them.
+
+```bash
+make                    # gofmt, go vet, race test suite + archtest
+make fuzz               # 60s fuzz run on internal/patch
+make shellcheck         # install.sh and the release scripts
+make dist               # static binaries for macOS and Linux, each on arm64 and amd64
+make release-dry-run    # pack a release and install it, without publishing anything
 make live BURST_LIVE_CONFIG=~/.config/burst/config.json   # paid live check (1 VM/profile)
-make live LIVE_TAGS=live,experimental_adapters BURST_LIVE_CONFIG=FILE   # the same with boxd
+make live LIVE_TAGS=live,experimental_adapters BURST_LIVE_CONFIG=FILE   # the same with boxd and E2B
 ```
 
 `sdk/typescript` and `sdk/python` are thin SDKs over the binary. They have no runtime dependency, and their tests run the real `burst` and one with a cloud in memory. Neither is published yet:
@@ -206,12 +264,14 @@ Read [AGENTS.md](AGENTS.md) before changing code. `internal/archtest` mechanical
 | `internal/provider` | The single 9-method `Provider` Seam, fault taxonomy, and HMAC owner proof |
 | `internal/provider/{heaven,boat,instabox,agent37}` | One Adapter per cloud with all wire-format quirks |
 | `internal/provider/boxd` | The experimental Adapter for boxd: its messages, reply grammar and regions. Only `-tags experimental_adapters` builds it in |
+| `internal/provider/e2b` | The experimental Adapter for E2B, behind the same tag |
 | `internal/provider/execfs` | Chunked file transfer over an exec channel |
 | `internal/guest` | Detached POSIX job scripts and strict output parsers |
 | `internal/source` | Isolated Git export and streaming secret scanner |
 | `internal/patch` | Stage-1 grammar validator, throwaway-index quarantine, and manual apply |
 | `internal/lease` | Atomic JSON leases, `flock` locks, quotas, and deletion receipts |
 | `internal/engine` | Admission gate, run/recovery lifecycle, waves, deletion settlement, and reaper |
+| `internal/release` | Release lookup, checked download, and `burst upgrade` |
 | `internal/{fsx,httpx,gitx}` | Durable files/locks, bounded HTTPS + retry/pacer, sealed Git helpers |
 | `internal/app` | CLI dispatch, config validation, and optional host policy |
 
@@ -219,7 +279,7 @@ Read [AGENTS.md](AGENTS.md) before changing code. `internal/archtest` mechanical
 
 ## Live checks (`make live`)
 
-CI runs the unit, race, and architecture tests on macOS and Linux, and a fuzz run on Linux. Each Adapter also passes one shared conformance suite against a simulated cloud, whose requests and replies are checked against the pinned OpenAPI document of the vendor (Agent37 publishes none, so its rules come from its docs).
+CI runs the unit, race, and architecture tests on macOS and Linux, and a fuzz run on Linux. Each Adapter also passes one shared conformance suite against a simulated cloud, whose requests and replies are checked against the pinned OpenAPI document of the vendor (Agent37 publishes none, so its rules come from its docs). None of that talks to a paid cloud. After each release, the workflow installs it on four runners (macOS and Linux, `arm64` and `amd64`), runs the demo, and upgrades.
 
 `make live` runs that same suite on real accounts and never takes a cached result. Run it on a disposable project with a spending cap before your first unattended wave:
 

@@ -17,7 +17,7 @@ test("every example of the schema decodes, whatever the chunks", () => {
   const whole = [...new Lines().push(corpus)];
   const kinds = whole.map((line) => decode(line).kind);
   assert.deepEqual([...new Set(kinds)], [
-    "EventRecord", "ResultRecord", "DoneRecord", "StatusRecord", "VerdictRecord", "ReapReportRecord", "CheckRecord", "ErrorRecord",
+    "EventRecord", "ResultRecord", "DoneRecord", "StatusRecord", "VerdictRecord", "ReapReportRecord", "CheckRecord", "ErrorRecord", "VersionRecord", "DemoRecord",
   ]);
   for (const size of [1, 2, 3, 7, 1000]) {
     const lines = new Lines();

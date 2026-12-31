@@ -41,7 +41,7 @@ func (a *app) init(ctx context.Context, args []string) (int, error) {
 	dir := filepath.Dir(path)
 	for _, d := range []string{dir, filepath.Join(dir, "secrets"), a.stateDir(config{})} {
 		if err := a.allowed(ctx, "directory", d); err != nil {
-			return 0, &usageError{err}
+			return 0, err
 		}
 		if err := fsx.MakePrivateDir(d); err != nil {
 			return 0, refuse(codeConfig, "", err)
@@ -252,6 +252,9 @@ func (a *app) doctor(ctx context.Context, args []string) (int, error) {
 		v.judge("git", err, "2.40 or newer")
 	}
 	rd, err := a.startDefault(ctx, u)
+	if errors.Is(err, context.Canceled) {
+		return engine.ExitOK, err
+	}
 	if err != nil {
 		a.recall()
 	}
@@ -474,7 +477,7 @@ func cloudDate(ctx context.Context, cloud, baseURL string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("no clock host for %s", cloud)
 	}
 	var h http.Header
-	resp, err := httpx.New(httpx.Options{UserAgent: "burst/" + Version}).Stream(ctx, httpx.Req{Method: http.MethodHead, Path: host + "/", Replay: true, NoAuth: true})
+	resp, err := httpx.New(httpx.Options{UserAgent: userAgent()}).Stream(ctx, httpx.Req{Method: http.MethodHead, Path: host + "/", Replay: true, NoAuth: true})
 	if se, ok := errors.AsType[*httpx.StatusError](err); ok {
 		h = se.Header // each answer has a date
 	} else if err != nil {

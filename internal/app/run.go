@@ -189,7 +189,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		return 0, err
 	}
 	if rd.partial != nil {
-		return 0, &usageError{rd.partial}
+		return 0, refuse(codeConfig, "burst doctor", rd.partial)
 	}
 	all, ttl, err := a.plan(ctx, j, rd, tasks)
 	if err != nil {
@@ -211,7 +211,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	}
 	for _, p := range j.include {
 		if err := a.allowed(ctx, "--include", filepath.Join(repo, p)); err != nil {
-			return 0, &usageError{err}
+			return 0, err
 		}
 	}
 	src, unlock, err := a.export(ctx, repo, j, rd)
@@ -450,8 +450,7 @@ func (a *app) summary(ctx context.Context, wave string, results []engine.Result,
 	}
 	code = a.settle(ctx, code)
 	if a.json {
-		line(a, doneLine{Event: "done", Wave: a.hide(wave), Exit: code, Next: doneNext(code)})
-		a.summed = true
+		answer(a, doneLine{Event: "done", Wave: a.hide(wave), Exit: code, Next: doneNext(code)})
 	} else if debt {
 		a.errorf("a sandbox may still exist and cost money. Run: burst reap")
 	}

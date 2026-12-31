@@ -14,3 +14,7 @@
 {"check":"git","level":"fail"}
 {"event":"error","exit":4,"code":"not_found","message":"lease not found on this machine: l0123456789abcdef0123","next":"burst status"}
 {"event":"error","exit":1,"code":"failed","message":"the patch needs --force"}
+{"event":"version","version":"1.3.0","previous":"1.2.9","latest":"1.3.0","update_available":false,"path":"/usr/local/bin/burst","changed":true,"durability_warning":"a power cut could bring the old version back","next":"burst upgrade"}
+{"event":"version","version":"0.0.0-dev"}
+{"event":"demo","step":"hostile_patch","expected":true,"blocked":true,"simulated":true,"cost_usd":0,"verdict":"reject","rule":"protected_path:.github/**","path":".github/workflows/pwn.yml","files":["greeting.txt"],"applied":false,"ok":true,"seconds":0.8,"message":"hostile patch rejected","next":"burst init"}
+{"event":"demo","step":"done"}

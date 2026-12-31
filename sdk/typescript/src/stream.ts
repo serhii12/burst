@@ -1,6 +1,6 @@
 import { FORMS } from "./records.gen.js";
 import type {
-  CheckRecord, DoneRecord, ErrorRecord, EventRecord, ExitCode, ReapReportRecord, ResultRecord, StatusRecord, VerdictRecord,
+  CheckRecord, DemoRecord, DoneRecord, ErrorRecord, EventRecord, ExitCode, ReapReportRecord, ResultRecord, StatusRecord, VerdictRecord, VersionRecord,
 } from "./records.gen.js";
 
 /** The longest record that the SDK takes. A log event of burst is far smaller. */
@@ -47,6 +47,8 @@ interface Kinds {
   ReapReportRecord: ReapReportRecord;
   CheckRecord: CheckRecord;
   ErrorRecord: ErrorRecord;
+  VersionRecord: VersionRecord;
+  DemoRecord: DemoRecord;
 }
 
 type Named = { [K in keyof Kinds]: { readonly kind: K; readonly record: Kinds[K] } }[keyof Kinds];
@@ -56,6 +58,8 @@ const BY_EVENT: Readonly<Record<string, keyof Kinds>> = {
   done: "DoneRecord",
   status: "StatusRecord",
   error: "ErrorRecord",
+  version: "VersionRecord",
+  demo: "DemoRecord",
 };
 
 function kindOf(v: object): keyof Kinds {
@@ -72,6 +76,7 @@ const basic: Readonly<Record<string, (v: unknown) => boolean>> = {
   string: (v) => typeof v === "string",
   boolean: (v) => typeof v === "boolean",
   integer: Number.isInteger,
+  number: Number.isFinite,
   count: (v) => Number.isInteger(v) && Number(v) >= 0,
   EventKind: (v) => typeof v === "string", // an observer can pass over one that it doesn't know
 };

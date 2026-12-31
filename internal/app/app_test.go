@@ -3,16 +3,22 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"debug/buildinfo"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -20,10 +26,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/serhii12/burst/internal/engine"
 	"github.com/serhii12/burst/internal/fsx"
 	"github.com/serhii12/burst/internal/lease"
 	"github.com/serhii12/burst/internal/provider"
 	"github.com/serhii12/burst/internal/provider/providertest"
+	"github.com/serhii12/burst/internal/release"
 )
 
 func TestMain(m *testing.M) {
@@ -51,7 +59,10 @@ type host struct {
 	fake   *providertest.Fake
 	policy string
 	stdin  string
-	skew   time.Duration // of the clocks of the clouds
+	skew   time.Duration          // of the clocks of the clouds
+	site   *providertest.Releases // nil: no command may ask for a release
+	tag    string                 // stamp of the release that runs
+	exe    string
 }
 
 func accountID(cloud string) string {
@@ -192,7 +203,14 @@ func (h *host) runCtx(ctx context.Context, live *output, args ...string) (int, s
 func (h *host) env(args []string, stdout, stderr io.Writer) Env {
 	env := map[string]string{"HOME": h.home}
 	return Env{Args: args, Stdin: strings.NewReader(h.stdin), Stdout: stdout, Stderr: stderr, getenv: func(k string) string { return env[k] }, policyPath: h.policy, policyUID: uint32(os.Geteuid()), build: h.build,
-		date: func(context.Context, string, string) (time.Time, error) { return time.Now().Add(h.skew), nil }} // no test talks to a real cloud
+		date:       func(context.Context, string, string) (time.Time, error) { return time.Now().Add(h.skew), nil }, // no test talks to a real cloud
+		releaseTag: h.tag, exe: func() (string, error) { return h.exe, nil }, release: func() *release.Client {
+			if h.site == nil {
+				h.t.Errorf("burst %v asks for a release", args)
+				h.site = providertest.NewReleases(h.t)
+			}
+			return release.New(release.Options{Transport: h.site.Transport, UserAgent: userAgent()})
+		}}
 }
 
 func (h *host) store() *lease.Store {
@@ -749,6 +767,648 @@ func TestAFailedCopyKeepsTheLastWord(t *testing.T) {
 	}
 }
 
+func TestBuildVersion(t *testing.T) {
+	t.Parallel()
+	if v := buildVersion(); v == "" || strings.HasPrefix(v, "v") || userAgent() != "burst/"+v {
+		t.Errorf("version %q, agent %q", v, userAgent())
+	}
+	root, dir := repoRoot(t), t.TempDir()
+	for _, want := range []string{"7.8.9", "1.0.0", "0.0.0", ""} {
+		bin := filepath.Join(dir, "burst"+want)
+		build := exec.Command("go", "build", "-o", bin, "./cmd/burst")
+		if want != "" {
+			stamp, overlay := bin+".go", bin+".json"
+			os.WriteFile(stamp, []byte("package app\n\nconst releaseTag = \"v"+want+"\"\n"), 0o600)
+			raw, _ := json.Marshal(map[string]map[string]string{"Replace": {filepath.Join(root, "internal/app/release_tag.go"): stamp}})
+			os.WriteFile(overlay, raw, 0o600)
+			build.Args = slices.Insert(build.Args, 2, "-overlay", overlay)
+		}
+		build.Dir = root
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		if want == "" { // then Git names the version, which is a release tag in a tagged checkout
+			info, err := buildinfo.ReadFile(bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = "0.0.0-dev"
+			if v := info.Main.Version; v != "" && v != "(devel)" {
+				want = strings.TrimPrefix(v, "v")
+			}
+		}
+		if out, err := exec.Command(bin, "version").Output(); err != nil || string(out) != "burst "+want+"\n" {
+			t.Errorf("printed %q, want %s (%v)", out, want, err)
+		}
+	}
+}
+
+// oneProblem checks that out is exactly one error record with the right fields.
+func oneProblem(t *testing.T, what, out string, exit int, code, next string) {
+	t.Helper()
+	all := records(t, out)
+	if len(all) != 1 {
+		t.Errorf("%s: %d records in %q", what, len(all), out)
+		return
+	}
+	r := all[0]
+	message, _ := r["message"].(string)
+	_, hasNext := r["next"]
+	if r["event"] != "error" || r["exit"] != float64(exit) || r["code"] != code || message == "" || len(message) > maxMessage || strings.Contains(message, "\n") ||
+		hasNext != (next != "") || hasNext && r["next"] != next || len(r) != map[bool]int{false: 4, true: 5}[hasNext] {
+		t.Errorf("%s: %v, want exit %d, code %s, next %q", what, r, exit, code, next)
+	}
+}
+
+func TestEveryEarlyFailureGivesOneRecord(t *testing.T) {
+	h := newHost(t, "fake")
+	id := provider.NewLeaseID()
+	secret, place := filepath.Join(h.repo, "a.txt"), regexp.MustCompile(`argument \d+ `)
+	for name, tt := range map[string]struct {
+		args       []string
+		code, next string
+	}{
+		"unknown command":  {[]string{"fly", "--json"}, "unknown_command", "burst help"},
+		"json in front":    {[]string{"--json", "fly"}, "unknown_command", "burst help"},
+		"bad flag":         {[]string{"run", "--json", "--nope", "--", "x"}, "usage", "burst run -h"},
+		"bad flag first":   {[]string{"run", "--nope", "--json", "--", "x"}, "usage", "burst run -h"},
+		"no job":           {[]string{"run", "--json"}, "usage", "burst run -h"},
+		"bad size":         {[]string{"run", "--json", "--repo", h.repo, "--size", "xl", "--", "x"}, "usage", "burst run -h"},
+		"unknown profile":  {[]string{"run", "--json", "--repo", h.repo, "--profile", "zz", "--", "x"}, "config", "burst doctor"},
+		"no repo":          {[]string{"run", "--json", "--repo", h.home, "--", "x"}, "export", ""},
+		"unknown lease":    {[]string{"status", id, "--json"}, "not_found", "burst status"},
+		"no such lease":    {[]string{"collect", "--json", id}, "not_found", "burst status"},
+		"nothing to apply": {[]string{"apply", "--json=true"}, "usage", "burst apply -h"},
+		"no config":        {[]string{"reap", "-json", "--config", filepath.Join(h.home, "none.json")}, "config", "burst init"},
+		"print":            {[]string{"print", "nothing", "--json"}, "usage", "burst help"},
+		"version":          {[]string{"version", "x", "--json"}, "usage", "burst version -h"},
+	} {
+		code, out, errs := h.run(tt.args...)
+		if code != 4 || errs == "" {
+			t.Errorf("%s: exit %d %q", name, code, errs)
+		}
+		oneProblem(t, name, out, 4, tt.code, tt.next)
+		if i := slices.IndexFunc(tt.args, func(a string) bool { return strings.Contains(a, "json") && !strings.Contains(a, ".json") }); name != "print" && i > 0 { // print has no flags, so --json is one argument too many
+			if _, out, plain := h.run(slices.Delete(slices.Clone(tt.args), i, i+1)...); out != "" || place.ReplaceAllString(plain, "") != place.ReplaceAllString(errs, "") {
+				t.Errorf("%s: without --json it says %q and %q, with it %q", name, out, plain, errs)
+			}
+		}
+	}
+	os.WriteFile(secret, []byte("x "+providertest.Key), 0o644)
+	_, out, _ := h.run("run", "--json", "--repo", h.repo, "--", "true")
+	oneProblem(t, "secret", out, 4, "export", "")
+	if strings.Contains(out, providertest.Key) {
+		t.Error("the record shows the secret")
+	}
+
+	// None of these asks for JSON.
+	for _, args := range [][]string{{"run", "--nope", "--", "x", "--json"}, {"run", "--name", "--json", "--nope", "--", "x"}, {"run", "--json", "--json=false", "--nope"}, {"fly", "--", "--json"}} {
+		if _, out, _ := h.run(args...); out != "" {
+			t.Errorf("%v printed %q", args, out)
+		}
+	}
+
+	h.policy = filepath.Join(h.home, "policy.json")
+	os.WriteFile(h.policy, []byte("null"), 0o644)
+	for _, args := range [][]string{{"status", "--json"}, {"run", "--json", "-h"}, {"reap", "--nope", "--json"}, {"upgrade", "--json"}, {"version", "--check", "--json"}} {
+		code, out, errs := h.run(args...)
+		if code != 4 || !strings.Contains(errs, "host policy") {
+			t.Errorf("%v: %d %s", args, code, errs)
+		}
+		oneProblem(t, args[0], out, 4, "policy_denied", "")
+	}
+}
+
+func TestARefusedFlagIsNeverRepeated(t *testing.T) {
+	t.Parallel()
+	h := &host{t: t, home: t.TempDir(), policy: "/nonexistent", tag: "v1.2.9", exe: "/usr/local/bin/burst"}
+	const link = "https://me:hunter2@example.com/x?sig=secret"
+	for name, tt := range map[string]struct {
+		args []string
+		want string // on stderr
+	}{
+		"boolean":           {[]string{"run", "--json", "--no-patch=" + link, "--", "x"}, "--no-patch has a bad value, see: burst run -h"},
+		"after a good flag": {[]string{"run", "--json", "--name", "a", "--include", "b", "--strict", "--ttl", link, "--", "x"}, "--ttl has a bad value, see: burst run -h"},
+		"number":            {[]string{"wave", "--json", "--shards", link}, "--shards has a bad value, see: burst wave -h"},
+		"after an argument": {[]string{"collect", "x", "--json", "--wait=" + link}, "--wait has a bad value, see: burst collect -h"},
+		"without a value":   {[]string{"run", "--json", "--name"}, "--name needs a value, see: burst run -h"},
+		"unknown":           {[]string{"demo", "--json", "--nope=" + link}, "argument 2 is no flag of this command, see: burst demo -h"},
+		"unknown link":      {[]string{"version", "--json", "--" + link}, "argument 2 is no flag of this command, see: burst version -h"},
+		"bad syntax":        {[]string{"upgrade", "--json", "--=" + link}, "argument 2 is no flag of this command, see: burst upgrade -h"},
+		"command":           {[]string{link, "--json"}, "unknown command, run: burst help"},
+	} {
+		code, out, errs := h.run(tt.args...)
+		if code != 4 || errs != "burst: "+tt.want+"\n" {
+			t.Errorf("%s: exit %d, stderr %q, want only %q", name, code, errs, tt.want)
+		}
+		if all := records(t, out); len(all) != 1 || all[0]["message"] != tt.want {
+			t.Errorf("%s: %q", name, out)
+		}
+	}
+	// This one is an argument, and only the record hides it.
+	if _, out, _ := h.run("print", link, "--json"); strings.Contains(out, "hunter2") {
+		t.Errorf("the record shows %s", out)
+	}
+	if got := oneLine(errors.New("open " + link + " failed")); got != "open (URL) failed" {
+		t.Errorf("message %q", got)
+	}
+	if code, out, errs := h.run("upgrade", "-h"); code != 0 || out != "" || !strings.HasPrefix(errs, "Usage of burst upgrade:\n") || strings.Count(errs, "-json") != 1 {
+		t.Errorf("-h: %d %q %q", code, out, errs)
+	}
+}
+
+func TestAnEarlyInterruptIsNoDenial(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	h := &host{t: t, home: dir, policy: "/nonexistent", tag: "v1.2.9", exe: "/usr/local/bin/burst"}
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	for _, args := range [][]string{{"run", "--", "x"}, {"wave", "--shards", "1", "--", "x"}, {"status"}, {"cancel", "x"}, {"collect", "x"}, {"apply", "x"}, {"reap"}, {"doctor"}, {"init"}, {"prune"}, {"demo"}, {"upgrade"}, {"version", "--check"}} {
+		if code, out, errs := h.runCtx(ctx, nil, args...); code != 130 || out != "" || errs == "" {
+			t.Errorf("%v: exit %d %q %q", args, code, out, errs)
+		}
+		_, out, _ := h.runCtx(ctx, nil, slices.Insert(slices.Clone(args), 1, "--json")...)
+		oneProblem(t, args[0], out, 130, "interrupted", "")
+	}
+
+	a := &app{Env: Env{policyPath: "/nonexistent"}, policy: hostPolicy{ForbidRoots: []string{dir}}}
+	for what, err := range map[string]error{"admit": a.admit(ctx), "allowed": a.allowed(ctx, "--out", dir)} {
+		if code, next := classifyError("run", 130, err); !errors.Is(err, context.Canceled) || code != codeInterrupted || next != "" {
+			t.Errorf("%s: %v gives %s %q", what, err, code, next)
+		}
+	}
+	// A real refusal stays one, also after Ctrl-C.
+	h.policy = filepath.Join(dir, "policy.json")
+	os.WriteFile(h.policy, fmt.Appendf(nil, `{"forbid_users":["%d"]}`, os.Geteuid()), 0o644)
+	if code, out, _ := h.run("status", "--json"); code != 4 {
+		t.Errorf("exit %d", code)
+	} else {
+		oneProblem(t, "denied", out, 4, "policy_denied", "")
+	}
+}
+
+// TestAResultAndAnErrorDontRace needs the race detector to fail. Only some orders of the two show
+// a race, so it tries many.
+func TestAResultAndAnErrorDontRace(t *testing.T) {
+	t.Parallel()
+	for range 200 {
+		var out output
+		a := &app{Env: Env{Stdout: &out, Stderr: io.Discard}, json: true}
+		var both sync.WaitGroup
+		both.Go(func() { a.problem("collect", 1, errors.New("x")) })
+		both.Go(func() { answer(a, doneLine{Event: "done", Wave: "w", Exit: 1}) })
+		both.Wait()
+		before := out.String()
+		if a.problem("collect", 1, errors.New("x")); out.String() != before {
+			t.Fatalf("an error record follows the result: %q", out.String())
+		}
+	}
+}
+
+func TestARecordOfAnErrorIsShortAndTheLastOne(t *testing.T) {
+	t.Parallel()
+	got := oneLine(&usageError{errors.New("a\n\tb\x1b[31m " + strings.Repeat("é", 400))})
+	if len(got) > maxMessage || len(got) < maxMessage-2 || !utf8.ValidString(got) || !strings.HasPrefix(got, "a; b[31m é") {
+		t.Errorf("%d bytes: %q", len(got), got)
+	}
+	// An interrupt keeps its name, also when the cause already has another one.
+	if code, next := classifyError("run", engine.ExitInterrupted, refuse(codeConfig, "burst doctor", errors.New("x"))); code != codeInterrupted || next != "burst status" {
+		t.Errorf("%s %q", code, next)
+	}
+
+	h := newHost(t, "fake")
+	if code, _, errs := h.run("run", "--repo", h.repo, "--", "bash", "-c", "mkdir .github; echo x > .github/x"); code != 1 {
+		t.Fatalf("%d %s", code, errs)
+	}
+	code, out, errs := h.run("apply", "--json", h.leases()[0].ID)
+	if all := records(t, out); code != 1 || len(all) != 2 || all[0]["level"] != "reject" || all[1]["code"] != "failed" || errs == "" {
+		t.Errorf("%d %q %q", code, out, errs)
+	}
+}
+
+func TestVersionCommand(t *testing.T) {
+	t.Parallel()
+	h := &host{t: t, home: t.TempDir(), policy: "/nonexistent", tag: "v1.2.9", exe: "/usr/local/bin/burst"}
+	for args, want := range map[string]string{"": "burst 1.2.9\n", "--json": `{"event":"version","version":"1.2.9"}` + "\n"} {
+		if code, out, errs := h.run(append([]string{"version"}, strings.Fields(args)...)...); code != 0 || out != want || errs != "" {
+			t.Errorf("version %s: %d %q %q", args, code, out, errs)
+		}
+	}
+	for _, args := range [][]string{{"x"}, {"--", "x"}, {"--nope"}, {"--config", "x"}, {"--check", "x"}} {
+		if code, out, errs := h.run(append([]string{"version"}, args...)...); code != 4 || out != "" || errs == "" {
+			t.Errorf("version %v: %d %q", args, code, out)
+		}
+	}
+	// A broken policy never stands in the way of the plain version, only of the check.
+	h.policy = filepath.Join(h.home, "policy.json")
+	os.WriteFile(h.policy, []byte("null"), 0o644)
+	if code, _, _ := h.run("version"); code != 0 {
+		t.Errorf("exit %d behind a broken policy", code)
+	}
+}
+
+func TestVersionCheck(t *testing.T) {
+	t.Parallel()
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	plain, brew := filepath.Join(dir, "bin", "burst"), filepath.Join(dir, "Cellar", "burst", "1.0", "bin", "burst")
+	for _, f := range []string{plain, brew} {
+		os.MkdirAll(filepath.Dir(f), 0o755)
+		os.WriteFile(f, []byte(oldBurst), 0o755)
+	}
+	h := &host{t: t, home: t.TempDir(), policy: "/nonexistent", exe: plain, site: providertest.NewReleases(t)}
+	h.site.Publish("v1.3.0", newBurst)
+	for name, tt := range map[string]struct{ tag, exe, text, json string }{
+		"older":    {"v1.2.9", plain, "burst 1.2.9\nlatest 1.3.0, run: burst upgrade\n", `{"event":"version","version":"1.2.9","latest":"1.3.0","update_available":true,"next":"burst upgrade"}`},
+		"latest":   {"v1.3.0", plain, "burst 1.3.0\nthis is the latest\n", `{"event":"version","version":"1.3.0","latest":"1.3.0","update_available":false}`},
+		"newer":    {"v1.10.0", plain, "burst 1.10.0\nthis is the latest\n", `{"event":"version","version":"1.10.0","latest":"1.3.0","update_available":false}`},
+		"homebrew": {"v1.2.9", brew, "burst 1.2.9\nlatest 1.3.0, run: brew upgrade burst\n", `{"event":"version","version":"1.2.9","latest":"1.3.0","update_available":true,"next":"brew upgrade burst"}`},
+		"own build": {"", plain, "burst " + buildVersion() + "\nlatest 1.3.0, but this is a development build\n",
+			`{"event":"version","version":"` + buildVersion() + `","latest":"1.3.0","update_available":false}`},
+	} {
+		h.tag, h.exe = tt.tag, tt.exe
+		before := len(h.site.Requests())
+		if code, out, errs := h.run("version", "--check"); code != 0 || out != tt.text || errs != "" {
+			t.Errorf("%s: %d %q %q", name, code, out, errs)
+		}
+		if code, out, errs := h.run("version", "--check", "--json"); code != 0 || out != tt.json+"\n" || errs != "" {
+			t.Errorf("%s: %d %q %q", name, code, out, errs)
+		}
+		if n := len(h.site.Requests()) - before; n != 2 {
+			t.Errorf("%s: %d requests for two checks", name, n)
+		}
+	}
+	h.tag, h.exe = "v1.2.9", plain
+	h.site.Latest = ""
+	code, out, _ := h.run("version", "--check", "--json")
+	if code != 2 {
+		t.Errorf("exit %d without a release", code)
+	}
+	oneProblem(t, "no release", out, 2, "no_release", "")
+}
+
+func TestUpgrade(t *testing.T) {
+	t.Parallel()
+	machine := func(t *testing.T) *host {
+		dir, _ := filepath.EvalSymlinks(t.TempDir())
+		h := &host{t: t, home: dir, policy: "/nonexistent", tag: "v1.2.9", exe: filepath.Join(dir, "bin", "burst"), site: providertest.NewReleases(t)}
+		h.site.Publish("v1.3.0", newBurst)
+		os.MkdirAll(filepath.Dir(h.exe), 0o755)
+		os.WriteFile(h.exe, []byte(oldBurst), 0o755)
+		return h
+	}
+	mine := string(newBurst(runtime.GOOS + "_" + runtime.GOARCH))
+	h := machine(t)
+	if code, out, errs := h.run("upgrade"); code != 0 || out != "burst 1.2.9 -> 1.3.0 at "+h.exe+"\n" || errs != "" || content(t, h.exe) != mine {
+		t.Errorf("%d %q %q", code, out, errs)
+	}
+	h.tag = "v1.3.0"
+	if code, out, _ := h.run("upgrade"); code != 0 || out != "burst 1.3.0 is already the latest\n" {
+		t.Errorf("%d %q", code, out)
+	}
+	if code, out, _ := h.run("upgrade", "--json"); code != 0 || out != fmt.Sprintf(`{"event":"version","version":"1.3.0","previous":"1.3.0","latest":"1.3.0","path":%q,"changed":false}`+"\n", h.exe) {
+		t.Errorf("%d %q", code, out)
+	}
+	h = machine(t)
+	if code, out, _ := h.run("upgrade", "--json"); code != 0 || out != fmt.Sprintf(`{"event":"version","version":"1.3.0","previous":"1.2.9","latest":"1.3.0","path":%q,"changed":true}`+"\n", h.exe) || content(t, h.exe) != mine {
+		t.Errorf("%d %q", code, out)
+	}
+
+	name := "burst_v1.3.0_" + runtime.GOOS + "_" + runtime.GOARCH + ".tar.gz"
+	answer := func(status int) func(*host) {
+		return func(h *host) {
+			h.site.Hook = func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(status); return true }
+		}
+	}
+	for what, tt := range map[string]struct {
+		spoil      func(h *host)
+		args       []string
+		exit       int
+		code, next string
+	}{
+		"bad flag":     {nil, []string{"--force"}, 4, "usage", "burst upgrade -h"},
+		"no config":    {nil, []string{"--config", "x"}, 4, "usage", "burst upgrade -h"},
+		"argument":     {nil, []string{"v1.0.0"}, 4, "usage", "burst upgrade -h"},
+		"tail":         {nil, []string{"--", "x"}, 4, "usage", "burst upgrade -h"},
+		"own build":    {func(h *host) { h.tag = "" }, nil, 4, "dev_build", ""},
+		"wrong digest": {func(h *host) { h.site.Files[name] = []byte("x") }, nil, 1, "checksum_mismatch", ""},
+		"bad archive":  {func(h *host) { h.site.Files[name] = []byte("x"); h.site.Sum("v1.3.0") }, nil, 1, "bad_archive", ""},
+		"redirect":     {answer(200), nil, 2, "redirect_rejected", ""},
+		"outage":       {answer(503), nil, 2, "network", ""},
+		"no network": {func(h *host) {
+			h.site.Transport.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("no route") }
+		}, nil, 2, "network", ""},
+		"no release": {func(h *host) { h.site.Latest = "" }, nil, 2, "no_release", ""},
+		"unsafe":     {func(h *host) { os.Chmod(filepath.Dir(h.exe), 0o777) }, nil, 4, "target_unsafe", ""},
+		"homebrew": {func(h *host) {
+			h.exe = filepath.Join(h.home, "Cellar", "burst", "1", "bin", "burst")
+			os.MkdirAll(filepath.Dir(h.exe), 0o755)
+			os.WriteFile(h.exe, []byte(oldBurst), 0o755)
+		}, nil, 4, "managed_install", "brew upgrade burst"},
+		"forbidden place": {func(h *host) {
+			h.policy = filepath.Join(h.home, "policy.json")
+			os.WriteFile(h.policy, fmt.Appendf(nil, `{"forbid_roots":[%q]}`, filepath.Dir(h.exe)), 0o644)
+		}, nil, 4, "policy_denied", ""},
+		"link to a forbidden place": {func(h *host) {
+			h.policy = filepath.Join(h.home, "policy.json")
+			os.WriteFile(h.policy, fmt.Appendf(nil, `{"forbid_roots":[%q]}`, filepath.Dir(h.exe)), 0o644)
+			link := filepath.Join(h.home, "burst")
+			os.Symlink(h.exe, link)
+			h.exe = link
+		}, nil, 4, "policy_denied", ""},
+	} {
+		h := machine(t)
+		if tt.spoil != nil {
+			tt.spoil(h)
+		}
+		for _, asJSON := range []bool{false, true} {
+			args := append([]string{"upgrade"}, tt.args...)
+			if asJSON {
+				args = slices.Insert(args, 1, "--json")
+			}
+			code, out, errs := h.run(args...)
+			if code != tt.exit || errs == "" || content(t, h.exe) != oldBurst {
+				t.Errorf("%s: exit %d %q", what, code, errs)
+			}
+			if asJSON {
+				oneProblem(t, what, out, tt.exit, tt.code, tt.next)
+			} else if out != "" || strings.HasPrefix(tt.next, "brew") && !strings.Contains(errs, tt.next) {
+				t.Errorf("%s: %q %q", what, out, errs)
+			}
+		}
+	}
+
+	t.Run("interrupted", func(t *testing.T) {
+		h := machine(t)
+		ctx, stop := context.WithCancel(t.Context())
+		h.site.Hook = func(_ http.ResponseWriter, r *http.Request) bool { stop(); <-r.Context().Done(); return true }
+		code, out, _ := h.runCtx(ctx, nil, "upgrade", "--json")
+		if code != 130 || content(t, h.exe) != oldBurst {
+			t.Errorf("exit %d", code)
+		}
+		oneProblem(t, "interrupted", out, 130, "interrupted", "")
+	})
+}
+
+// tree hashes the names, the modes and the content of everything below dir.
+func tree(t *testing.T, dir string) string {
+	t.Helper()
+	sum := sha256.New()
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		fmt.Fprintln(sum, p, info.Mode(), info.ModTime().UnixNano())
+		if raw, readErr := os.ReadFile(p); readErr == nil {
+			sum.Write(raw)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
+// fuse is a context that looks at each check whether it is time to end.
+type fuse struct {
+	ended chan struct{}
+	end   func()
+	due   func() bool
+}
+
+func newFuse(due func() bool) fuse {
+	ended := make(chan struct{})
+	return fuse{ended, sync.OnceFunc(func() { close(ended) }), due}
+}
+
+func (f fuse) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (f fuse) Done() <-chan struct{}       { return f.ended }
+func (f fuse) Value(any) any               { return nil }
+
+func (f fuse) Err() error {
+	if f.due() {
+		f.end()
+	}
+	select {
+	case <-f.ended:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+// snitch cancels a context as soon as a word shows up in the output.
+type snitch struct {
+	output
+	word string
+	stop func()
+}
+
+func (s *snitch) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), s.word) {
+		s.stop()
+	}
+	return s.output.Write(p)
+}
+
+func TestDemo(t *testing.T) {
+	home := t.TempDir()
+	env := map[string]string{"HOME": home, "XDG_CONFIG_HOME": home + "/cfg", "XDG_STATE_HOME": home + "/state", "XDG_CACHE_HOME": home + "/cache"}
+	for _, f := range []string{"cfg/burst/config.json", ".config/burst/config.json", "state/burst/leases/x", ".local/state/burst/leases/x", "cache/burst/scan/x", ".cache/burst/scan/x", ".gitconfig"} {
+		os.MkdirAll(filepath.Dir(filepath.Join(home, f)), 0o700)
+		os.WriteFile(filepath.Join(home, f), []byte("{broken"), 0o600)
+	}
+	before, here := tree(t, home), tree(t, ".")
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	run := func(ctx context.Context, out io.Writer, policy string, args ...string) (int, string) {
+		t.Helper()
+		var errs output
+		code := Main(ctx, Env{Args: append([]string{"demo"}, args...), Stdin: strings.NewReader(""), Stdout: out, Stderr: &errs, policyPath: policy, policyUID: uint32(os.Geteuid()), demoRoot: root,
+			getenv: func(k string) string {
+				if k == "XDG_CONFIG_HOME" {
+					t.Errorf("%v looks for the config", args)
+				}
+				return env[k]
+			},
+			build:   func(part) (provider.Provider, guestOptions, error) { panic("the demo builds a cloud") },
+			date:    func(context.Context, string, string) (time.Time, error) { panic("the demo asks a cloud") },
+			release: func() *release.Client { panic("the demo asks for a release") },
+			exe:     func() (string, error) { panic("the demo looks for its binary") },
+		})
+		if said, ok := out.(*output); ok {
+			(&host{t: t, home: home}).checkWire(append([]string{"demo"}, args...), code, said.String())
+		}
+		if left, _ := os.ReadDir(root); len(left) != 0 {
+			t.Errorf("%v left %v", args, left)
+		}
+		if tree(t, home) != before || tree(t, ".") != here {
+			t.Errorf("%v changed a file of the user", args)
+		}
+		return code, errs.String()
+	}
+	const none = "/nonexistent"
+	hidden := func(what, text string) {
+		t.Helper()
+		if strings.Contains(text, "AKIA") || strings.Contains(text, "DEMODEMO") {
+			t.Errorf("%s shows the key: %s", what, text)
+		}
+	}
+
+	var human output
+	start := time.Now()
+	code, errs := run(t.Context(), &human, none)
+	took := time.Since(start)
+	t.Logf("the demo took %s", took)
+	if code != 0 || errs != "" || took > 5*time.Second {
+		t.Errorf("exit %d after %s: %s", code, took, errs)
+	}
+	hidden("the text", human.String())
+	for _, want := range []string{"Local simulation · $0 · no account, no key, no network.", "blocked: config/app.conf (rule aws_key)", "review: clean, changes greeting.txt, applied: false",
+		"review: reject, adds .github/workflows/pwn.yml (rule protected_path:.github/**), applied: false"} {
+		if !strings.Contains(human.String(), want) {
+			t.Errorf("no %q in\n%s", want, human.String())
+		}
+	}
+	if !strings.HasSuffix(human.String(), "\nnext: burst init\n") {
+		t.Errorf("the last line of\n%s", human.String())
+	}
+
+	var lines output
+	if code, errs := run(t.Context(), &lines, none, "--json"); code != 0 || errs != "" {
+		t.Errorf("exit %d: %s", code, errs)
+	}
+	hidden("the JSON", lines.String())
+	want := `{"event":"demo","step":"secret_scan","expected":true,"blocked":true,"rule":"aws_key","path":"config/app.conf","message":"secret blocked before upload"}
+{"event":"demo","step":"clean_job","simulated":true,"cost_usd":0,"verdict":"clean","files":["greeting.txt"],"applied":false,"message":"clean patch quarantined"}
+{"event":"demo","step":"hostile_patch","expected":true,"verdict":"reject","rule":"protected_path:.github/**","path":".github/workflows/pwn.yml","applied":false,"message":"hostile patch rejected"}
+{"event":"demo","step":"done","ok":true,"seconds":`
+	if !strings.HasPrefix(lines.String(), want) || !strings.HasSuffix(lines.String(), `,"next":"burst init"}`+"\n") || len(records(t, lines.String())) != 4 {
+		t.Errorf("records\n%s", lines.String())
+	}
+
+	for _, args := range [][]string{{"--config", "x"}, {"x"}, {"--", "x"}, {"--nope"}} {
+		var out output
+		code, errs := run(t.Context(), &out, none, args...)
+		if code != 4 || errs == "" || out.String() != "" {
+			t.Errorf("%v: %d %q", args, code, out.String())
+		}
+		out = output{}
+		run(t.Context(), &out, none, append([]string{"--json"}, args...)...)
+		oneProblem(t, "bad usage", out.String(), 4, "usage", "burst demo -h")
+	}
+
+	policy := filepath.Join(t.TempDir(), "policy.json")
+	for _, text := range []string{"null", fmt.Sprintf(`{"forbid_roots":[%q]}`, root), fmt.Sprintf(`{"forbid_users":["%d"]}`, os.Geteuid())} {
+		os.WriteFile(policy, []byte(text), 0o644)
+		var out output
+		was, _ := os.Stat(root)
+		if code, _ := run(t.Context(), &out, policy, "--json"); code != 4 {
+			t.Errorf("policy %s: exit %d", text, code)
+		}
+		if now, _ := os.Stat(root); !now.ModTime().Equal(was.ModTime()) {
+			t.Errorf("policy %s: the demo wrote there first", text)
+		}
+		oneProblem(t, "policy", out.String(), 4, "policy_denied", "")
+	}
+
+	for _, step := range []string{"1. A key", "2. A job", "3. A hostile"} {
+		ctx, stop := context.WithCancel(t.Context())
+		out := &snitch{word: step, stop: stop}
+		if code, errs := run(ctx, out, none); code != 130 || errs == "" || strings.Contains(out.String(), "done in") {
+			t.Errorf("stopped after %q: exit %d %q\n%s", step, code, errs, out.String())
+		}
+		stop()
+	}
+	there := func(name string) bool {
+		found, _ := filepath.Glob(filepath.Join(root, "burst-demo-*", name))
+		return len(found) > 0
+	}
+	started := false
+	for step, due := range map[string]func() bool{
+		"the start":     func() bool { return there(".") },
+		"secret_scan":   func() bool { return there("wave2") },
+		"clean_job":     func() bool { return there("patch3") },
+		"hostile_patch": func() bool { started = started || there("patch3"); return started && !there(".") },
+	} {
+		started = false
+		var out output
+		if code, _ := run(newFuse(due), &out, none, "--json"); code != 130 {
+			t.Errorf("stopped after %s: exit %d", step, code)
+		}
+		oneProblem(t, "stopped after "+step, out.String(), 130, "interrupted", "")
+	}
+
+	if os.Geteuid() != 0 { // root may delete everywhere
+		clean := root
+		root = t.TempDir()
+		ctx := newFuse(func() bool {
+			if there("patch3") {
+				os.Chmod(root, 0o500)
+			}
+			return false
+		})
+		var out output
+		code := Main(ctx, Env{Args: []string{"demo", "--json"}, Stdin: strings.NewReader(""), Stdout: &out, Stderr: io.Discard, policyPath: none, demoRoot: root, getenv: func(k string) string { return env[k] }})
+		os.Chmod(root, 0o700)
+		if code != 1 {
+			t.Errorf("exit %d without a cleanup", code)
+		}
+		oneProblem(t, "no cleanup", out.String(), 1, "demo_failed", "")
+		root = clean
+	}
+
+	for name, script := range map[string]string{"no git": "", "old git": "#!/bin/sh\necho git version 2.39.5\n"} {
+		bin := t.TempDir()
+		if script != "" {
+			os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755)
+		}
+		t.Setenv("PATH", bin)
+		var out output
+		if code, errs := run(t.Context(), &out, none, "--json"); code != 4 || !strings.Contains(errs, "2.40 or newer") {
+			t.Errorf("%s: exit %d %s", name, code, errs)
+		}
+		oneProblem(t, name, out.String(), 4, "git_missing", "")
+	}
+}
+
+// TestProductionExcludesTestSupport keeps the simulated clouds and their failures out of the binary.
+func TestProductionExcludesTestSupport(t *testing.T) {
+	t.Parallel()
+	cmd := exec.Command("go", "list", "-deps", "./cmd/burst")
+	cmd.Dir = repoRoot(t)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := 0
+	for dep := range strings.Lines(string(out)) {
+		dep, ours := strings.CutPrefix(strings.TrimSpace(dep), "github.com/serhii12/burst/")
+		if !ours && dep != "testing" && !strings.HasPrefix(dep, "net/http/httptest") {
+			continue
+		}
+		own++
+		if !ours || strings.Contains(dep, "providertest") || strings.Contains(dep, "fake") {
+			t.Errorf("the binary holds %s", dep)
+		}
+	}
+	if own < 10 {
+		t.Errorf("only %d packages of burst in the binary", own)
+	}
+}
+
+// TestNoCommandPhonesHome runs each command without a release site, which fails the test as
+// soon as one asks for it. See runCtx.
+func TestNoCommandPhonesHome(t *testing.T) {
+	h := newHost(t, "fake")
+	h.tag, h.exe = "v0.0.1", filepath.Join(h.home, "burst")
+	id := provider.NewLeaseID()
+	for _, args := range [][]string{{}, {"help"}, {"version"}, {"version", "--json"}, {"run", "--repo", h.repo, "--", "true"}, {"wave", "--repo", h.repo, "--shards", "1", "--", "true"},
+		{"status"}, {"cancel", id}, {"collect", id}, {"apply", id}, {"reap"}, {"doctor"}, {"init"}, {"prune"}, {"print", "cron"}, {"demo"}, {"upgrade", "-h"}, {"version", "-h"}} {
+		h.run(args...)
+	}
+}
+
 func TestSecretInTheTreeStopsBeforeAnyCreate(t *testing.T) {
 	h := newHost(t, "fake")
 	os.WriteFile(filepath.Join(h.repo, "a.txt"), []byte("x "+providertest.Key), 0o644)
@@ -1087,7 +1747,11 @@ func TestHostPolicyFailsClosed(t *testing.T) {
 	bad := map[string]func(){
 		"group writable": func() { put(good, 0o664) }, "world writable": func() { put(good, 0o646) }, "broken JSON": func() { put(`{"forbid_users":`, 0o644) },
 		"empty": func() { put("", 0o644) }, "unknown field": func() { put(`{"forbid_user":["life"]}`, 0o644) }, "relative root": func() { put(`{"forbid_roots":["life"]}`, 0o644) },
-		"root dir": func() { put(`{"forbid_roots":["/"]}`, 0o644) },
+		"root dir": func() { put(`{"forbid_roots":["/"]}`, 0o644) }, "null": func() { put("null", 0o644) }, "spaced null": func() { put("\n null\n", 0o644) }, "list": func() { put("[]", 0o644) },
+		"doubled field":      func() { put(strings.TrimSuffix(good, "}")+`,"forbid_roots":[]}`, 0o644) },
+		"doubled by case":    func() { put(strings.TrimSuffix(good, "}")+`,"Forbid_Roots":[]}`, 0o644) },
+		"cut after 64 KiB":   func() { put(good+strings.Repeat(" ", maxPolicy)+"x", 0o644) },
+		"larger than 64 KiB": func() { put(good+strings.Repeat(" ", maxPolicy), 0o644) },
 		"symlink": func() {
 			os.Remove(file)
 			os.WriteFile(file+".real", []byte(good), 0o644)
@@ -1425,18 +2089,19 @@ func binaryGrammar(t *testing.T) cliGrammar {
 	for _, m := range regexp.MustCompile(`(?m)^  burst (\w+)`).FindAllStringSubmatch(help, -1) {
 		g.commands[m[1]] = map[string]bool{}
 	}
-	if len(g.commands) != 12 {
+	if len(g.commands) != 14 {
 		t.Fatalf("%d commands in the help", len(g.commands))
 	}
 	for name, flags := range g.commands {
-		if name == "print" || name == "version" { // they take no flags
+		if name == "print" { // it takes no flags
 			continue
 		}
 		_, text := ask(0, name, "-h")
 		for _, m := range regexp.MustCompile(`(?m)^  -([A-Za-z0-9][A-Za-z0-9-]*)(?: (\S+))?`).FindAllStringSubmatch(text, -1) {
 			flags[m[1]] = m[2] != ""
 		}
-		if _, ok := flags["json"]; !ok || !flags["config"] {
+		bare := slices.Contains([]string{"demo", "upgrade", "version"}, name) // they need no config
+		if _, ok := flags["json"]; !ok || flags["config"] == bare {
 			t.Errorf("burst %s -h shows %v", name, flags)
 		}
 		flags["h"], flags["help"] = false, false
@@ -1713,7 +2378,7 @@ func TestTheDocsCheckHasTeeth(t *testing.T) {
 		"burst frobnicate": "no such command", "burst reap --dryrun": "no flag --dryrun", "burst run --jobs x": "no flag --jobs", "burst --json run -- x": "a flag before the command",
 		"burst doctor && burst reap --nope": "no flag --nope", "burst doctor; burst fly": "no such command", "burst status | burst fly": "no such command",
 		"burst apply LEASE --nope": "no flag --nope", "burst run --name \\\n  --nope --nope": "no flag --nope", "burst print bogus": "no such topic", "burst print -h": "no flag -h",
-		"burst version --json": "no flag --json", "burst LEASE -h": "no such command", "burst COMMAND --json": "no such command", "$ burst fly": "no such command", "burst wave --shards=2 --nope=1 -- x": "no flag --nope=1",
+		"burst version --nope": "no flag --nope", "burst upgrade --config x": "no flag --config", "burst LEASE -h": "no such command", "burst COMMAND --json": "no such command", "$ burst fly": "no such command", "burst wave --shards=2 --nope=1 -- x": "no flag --nope=1",
 	} {
 		for _, doc := range []string{fenced("sh", text), fenced("bash", "true\n"+text), "a | `" + strings.TrimPrefix(text, "$ ") + "` | b\n"} {
 			if strings.Contains(text, "\n") && !strings.Contains(doc, "```") {

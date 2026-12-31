@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator
 from typing import Final, cast, get_args
 
@@ -64,7 +65,14 @@ class Tail:
         return self._kept[-MAX_STDERR:].decode(errors="replace")
 
 
-_BY_EVENT: Final = {"result": "ResultRecord", "done": "DoneRecord", "status": "StatusRecord", "error": "ErrorRecord"}
+_BY_EVENT: Final = {
+    "result": "ResultRecord",
+    "done": "DoneRecord",
+    "status": "StatusRecord",
+    "error": "ErrorRecord",
+    "version": "VersionRecord",
+    "demo": "DemoRecord",
+}
 
 
 def _check(at: str, value: object, form: object) -> None:
@@ -99,6 +107,8 @@ def _fits(value: object, form: str) -> bool:
             return isinstance(value, str)
         case "boolean":
             return isinstance(value, bool)
+        case "number":
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
     return isinstance(value, int) and not isinstance(value, bool) and (form == "integer" or value >= 0)
 
 

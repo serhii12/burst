@@ -25,11 +25,13 @@ burst run --json -- go test ./...  # paid: ask the user first
 
 ## Package Map
 
+- `install.sh`: POSIX installer without `sudo`, with a mandatory `SHA256SUMS` check
 - `cmd/burst/`: thin CLI entrypoint and two-stage graceful signal handling
-- `internal/app/`: CLI dispatch, config loading, optional `/etc/burst/policy.json` guard, setup helpers, and the `--json` records (`wire.go`)
+- `internal/app/`: CLI dispatch, config loading, optional `/etc/burst/policy.json` guard, setup helpers, the `--json` records (`wire.go`), `burst demo` (offline, $0), `burst upgrade`, and `burst version --check`
+- `internal/release/`: release lookup, checked download, strict archive reader, and the upgrade state machine
 - `internal/engine/`: wave orchestration, run/recovery lifecycle, admission gate, deletion settlement, and reaper reconciliation
 - `internal/lease/`: durable atomic JSON + OS `flock` leases, account quota tracking, and deletion receipts
-- `internal/provider/`: 9-method `Provider` Seam, HMAC owner-proof keyring, typed faults, 4 cloud Adapters (`boat`, `heaven`, `instabox`, `agent37`) and an experimental one (`boxd`, only with `-tags experimental_adapters`) + `fake` + `providertest`
+- `internal/provider/`: 9-method `Provider` Seam, HMAC owner-proof keyring, typed faults, 4 cloud Adapters (`boat`, `heaven`, `instabox`, `agent37`) and two experimental ones (`boxd`, `e2b`, only with `-tags experimental_adapters`) + `fake` + `providertest`
 - `internal/guest/`: POSIX detached-job scripts, byte-offset log polling, and patch export
 - `internal/source/`: isolated Git index export and streaming secret scanner
 - `internal/patch/`: stage-1 grammar validator, throwaway-index inspection, policy checks, and manual apply

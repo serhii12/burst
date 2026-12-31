@@ -132,7 +132,7 @@ type Meta struct {
 // Adapter reads Body to find the provider code.
 type StatusError struct {
 	Status int
-	Header http.Header // after a request with a credential only Retry-After and Date
+	Header http.Header // Retry-After, Date and Should-Retry, and with Req.NoAuth also Location
 	Body   []byte      // without the credential, nil when it was over the limit or broke off
 	// PriorUncertain is set when an earlier try of the same call may have
 	// reached the provider, so a clean refusal now proves nothing.
@@ -308,9 +308,13 @@ func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Respons
 		if err != nil || int64(len(raw)) > c.maxErr {
 			raw = nil // the first part alone can look like a clear reply
 		}
-		header := resp.Header
-		if c.auth != nil && !r.NoAuth {
-			raw, header = c.scrub(raw, header)
+		header := timing(resp.Header)
+		if r.NoAuth { // only a request without a credential may learn where a redirect goes
+			if to := resp.Header["Location"]; len(to) > 0 {
+				header["Location"] = to
+			}
+		} else if c.auth != nil {
+			raw = c.scrub(raw)
 		}
 		return nil, &StatusError{Status: resp.StatusCode, Header: header, Body: raw}
 	}
@@ -325,10 +329,9 @@ const (
 
 // scrub takes the credential of c out of an error reply, because a cloud may echo it. A body
 // that isn't JSON goes as a whole, since nobody reads it.
-func (c *Client) scrub(raw []byte, from http.Header) ([]byte, http.Header) {
-	kept := timing(from)
+func (c *Client) scrub(raw []byte) []byte {
 	if !json.Valid(raw) {
-		return nil, kept
+		return nil
 	}
 	var secrets []string
 	probe := http.Header{}
@@ -341,7 +344,7 @@ func (c *Client) scrub(raw []byte, from http.Header) ([]byte, http.Header) {
 					continue
 				}
 				if strings.ContainsFunc(secret, func(r rune) bool { return r < 0x20 || strings.ContainsRune(`"\<>&`, r) }) {
-					return nil, kept // JSON can spell it in several ways
+					return nil // JSON can spell it in several ways
 				}
 				secrets = append(secrets, secret)
 			}
@@ -360,11 +363,11 @@ func (c *Client) scrub(raw []byte, from http.Header) ([]byte, http.Header) {
 	for _, secret := range secrets { // a key of digits can also be a number
 		raw = bytes.ReplaceAll(raw, []byte(secret), []byte(redacted))
 	}
-	return raw, kept
+	return raw
 }
 
-// timing keeps the two headers that a caller reads. Each is written anew from its meaning, so
-// that no text of the cloud gets through.
+// timing keeps the three headers about time that a caller reads. Each is written anew from its
+// meaning, so that no text of the cloud gets through.
 func timing(from http.Header) http.Header {
 	kept := http.Header{}
 	if t, err := http.ParseTime(from.Get("Date")); err == nil {

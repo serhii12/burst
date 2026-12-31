@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,6 +47,23 @@ func TestRedirectNeverLeaksCredentials(t *testing.T) {
 	}
 	if leaked.Load() {
 		t.Fatal("redirect was followed")
+	}
+}
+
+func TestARefusalKeepsOnlySafeHeaders(t *testing.T) {
+	c := client(t, func(w http.ResponseWriter, r *http.Request) {
+		for _, name := range []string{"Location", "Www-Authenticate", "X-Request-Key", "Set-Cookie"} {
+			w.Header()[name] = []string{"one", "two"}
+		}
+		w.Header()["Retry-After"], w.Header()["Date"] = []string{"5", "two"}, []string{"Thu, 31 Dec 2026 00:00:00 GMT", "two"}
+		w.WriteHeader(302)
+	})
+	for noAuth, want := range map[bool][]string{false: {"Date", "Retry-After"}, true: {"Date", "Location", "Retry-After"}} {
+		_, err := c.Stream(t.Context(), Req{Method: "GET", Path: "/x", NoAuth: noAuth})
+		se, ok := errors.AsType[*StatusError](err)
+		if !ok || !slices.Equal(slices.Sorted(maps.Keys(se.Header)), want) || len(se.Header["Location"]) != 2*len(want[2:]) {
+			t.Errorf("no credential %v: %v", noAuth, err)
+		}
 	}
 }
 
@@ -775,15 +793,15 @@ func TestAnErrorReplyEchoesNoKey(t *testing.T) {
 	}
 }
 
-// TestAReplyWithoutACredentialKeepsItsHeaders: nothing can leak there, and a caller may need the
-// clock or the place of a redirect.
-func TestAReplyWithoutACredentialKeepsItsHeaders(t *testing.T) {
+// TestAReplyWithoutACredentialKeepsWhatACallerReads: that is the clock, the place of a redirect and
+// the body. A signed URL is a secret too, so an echo of it in another header stays out.
+func TestAReplyWithoutACredentialKeepsWhatACallerReads(t *testing.T) {
 	c := New(Options{BaseURL: "https://x.invalid", Auth: func(h http.Header) { h.Set("Authorization", "Bearer "+providertest.Key) },
 		Transport: replyFunc(func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"/there"}, "Date": {"x"}, "X-Other": {"y"}}, Body: io.NopCloser(strings.NewReader("a"))}, nil
+			return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"/there"}, "Date": {"Thu, 31 Dec 2026 00:00:00 GMT"}, "X-Other": {"y"}}, Body: io.NopCloser(strings.NewReader("a"))}, nil
 		})})
 	_, err := c.Stream(t.Context(), Req{Method: "HEAD", Path: "/", NoAuth: true})
-	if se, ok := errors.AsType[*StatusError](err); !ok || se.Header.Get("Location") != "/there" || len(se.Header) != 3 || string(se.Body) != "a" {
+	if se, ok := errors.AsType[*StatusError](err); !ok || se.Header.Get("Location") != "/there" || se.Header.Get("Date") == "" || len(se.Header) != 2 || string(se.Body) != "a" {
 		t.Errorf("%+v %v", se, err)
 	}
 }

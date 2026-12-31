@@ -119,7 +119,53 @@ export interface ErrorRecord {
   readonly code: ErrorCode;
   /** One line of at most 500 bytes. */
   readonly message: string;
-  /** A burst command that helps. It never starts a job. */
+  /** A command that helps, of burst or of the package manager that owns this binary. It never starts a job. */
+  readonly next?: string;
+}
+
+/** The only record of version and upgrade, unless they fail. */
+export interface VersionRecord {
+  readonly event: "version";
+  /** What is installed when the command ends. */
+  readonly version: string;
+  /** What was installed before upgrade. */
+  readonly previous?: string;
+  /** The latest release. */
+  readonly latest?: string;
+  /** There is a newer release than this one. */
+  readonly update_available?: boolean;
+  /** The binary that upgrade looked at. */
+  readonly path?: string;
+  /** The binary was replaced. */
+  readonly changed?: boolean;
+  /** The new binary is in place, but a power cut could undo that. */
+  readonly durability_warning?: string;
+  /** The command that gets the latest release. */
+  readonly next?: string;
+}
+
+/** One step of the demo. They all come at the end, once it has worked and cleaned up. */
+export interface DemoRecord {
+  readonly event: "demo";
+  readonly step: DemoStep;
+  /** The refusal is what the demo wants to show. */
+  readonly expected?: boolean;
+  /** The scan stopped the upload. */
+  readonly blocked?: boolean;
+  /** No sandbox was there. */
+  readonly simulated?: boolean;
+  readonly cost_usd?: number;
+  readonly verdict?: VerdictLevel;
+  readonly rule?: string;
+  readonly path?: string;
+  readonly files?: readonly string[];
+  /** The patch changed the tree of the demo. */
+  readonly applied?: boolean;
+  /** Every step went as expected. */
+  readonly ok?: boolean;
+  readonly seconds?: number;
+  readonly message?: string;
+  /** A burst command that goes on from here. It never starts a job. */
   readonly next?: string;
 }
 
@@ -223,8 +269,11 @@ export type CheckLevel = "ok" | "warn" | "fail";
 /** What a sweep decided. */
 export type ReapAction = "keep" | "delete" | "would_delete" | "pending" | "failed" | "alert" | "close";
 
+/** A step of the demo. */
+export type DemoStep = "secret_scan" | "clean_job" | "hostile_patch" | "done";
+
 /** What kind of problem ended the command. */
-export type ErrorCode = "unknown_command" | "policy_denied" | "usage" | "config" | "export" | "not_found" | "busy" | "failed" | "infra" | "debt" | "interrupted" | "internal" | "error";
+export type ErrorCode = "unknown_command" | "policy_denied" | "usage" | "config" | "export" | "not_found" | "busy" | "failed" | "infra" | "debt" | "interrupted" | "internal" | "error" | "git_missing" | "demo_failed" | "no_release" | "network" | "redirect_rejected" | "checksum_mismatch" | "bad_archive" | "managed_install" | "dev_build" | "target_unsafe";
 
 /** One line that burst prints on stdout with --json. The text on stderr is for people and has no fixed form. */
 export type WireRecord =
@@ -235,7 +284,9 @@ export type WireRecord =
   | VerdictRecord
   | ReapReportRecord
   | CheckRecord
-  | ErrorRecord;
+  | ErrorRecord
+  | VersionRecord
+  | DemoRecord;
 
 /** What each record holds, for a check at run time. A list has the only words that fit, and a field with a question mark may be missing. */
 export const FORMS = {
@@ -247,6 +298,8 @@ export const FORMS = {
   "ReapReportRecord": { "time": "string", "busy?": "boolean", "accounts": "ReapAccount[]" },
   "CheckRecord": { "check": "string", "level": "CheckLevel", "detail?": "string", "next?": "string" },
   "ErrorRecord": { "event": ["error"], "exit": "ExitCode", "code": "ErrorCode", "message": "string", "next?": "string" },
+  "VersionRecord": { "event": ["version"], "version": "string", "previous?": "string", "latest?": "string", "update_available?": "boolean", "path?": "string", "changed?": "boolean", "durability_warning?": "string", "next?": "string" },
+  "DemoRecord": { "event": ["demo"], "step": "DemoStep", "expected?": "boolean", "blocked?": "boolean", "simulated?": "boolean", "cost_usd?": "count", "verdict?": "VerdictLevel", "rule?": "string", "path?": "string", "files?": "string[]", "applied?": "boolean", "ok?": "boolean", "seconds?": "number", "message?": "string", "next?": "string" },
   "Account": { "provider": "string", "account_id": "string" },
   "VerdictFile": { "path": "string", "status": ["A", "M", "D", "T"], "old_mode": "string", "mode": "string", "size": "count" },
   "VerdictFinding": { "level": "VerdictLevel", "rule": "string", "path?": "string", "override?": "boolean" },
@@ -261,5 +314,6 @@ export const FORMS = {
   "VerdictLevel": ["", "clean", "warn", "reject"],
   "CheckLevel": ["ok", "warn", "fail"],
   "ReapAction": ["keep", "delete", "would_delete", "pending", "failed", "alert", "close"],
-  "ErrorCode": ["unknown_command", "policy_denied", "usage", "config", "export", "not_found", "busy", "failed", "infra", "debt", "interrupted", "internal", "error"],
+  "DemoStep": ["secret_scan", "clean_job", "hostile_patch", "done"],
+  "ErrorCode": ["unknown_command", "policy_denied", "usage", "config", "export", "not_found", "busy", "failed", "infra", "debt", "interrupted", "internal", "error", "git_missing", "demo_failed", "no_release", "network", "redirect_rejected", "checksum_mismatch", "bad_archive", "managed_install", "dev_build", "target_unsafe"],
 } as const;

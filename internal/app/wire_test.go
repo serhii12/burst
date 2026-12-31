@@ -364,6 +364,12 @@ func samples(t *testing.T) []sample {
 		sampleOf(t, "ErrorRecord",
 			errorLine{Event: "error", Exit: engine.ExitUsage, Code: codeNotFound, Message: "lease not found on this machine: " + id, Next: "burst status"},
 			errorLine{Event: "error", Exit: engine.ExitJobFailed, Code: codeFailed, Message: "the patch needs --force"}),
+		sampleOf(t, "VersionRecord",
+			versionLine{Event: "version", Version: "1.3.0", Previous: "1.2.9", Latest: "1.3.0", UpdateAvailable: new(false), Path: "/usr/local/bin/burst", Changed: new(true), DurabilityWarning: "a power cut could bring the old version back", Next: "burst upgrade"},
+			versionLine{Event: "version", Version: "0.0.0-dev"}),
+		sampleOf(t, "DemoRecord",
+			demoLine{Event: "demo", Step: stepHostilePatch, Expected: true, Blocked: true, Simulated: true, CostUSD: new(0), Verdict: patch.Reject, Rule: "protected_path:.github/**", Path: demoWorkflow, Files: []string{demoGreeting}, Applied: new(false), OK: true, Seconds: 0.8, Message: "hostile patch rejected", Next: "burst init"},
+			demoLine{Event: "demo", Step: stepDone}),
 	}
 }
 
@@ -629,6 +635,7 @@ func TestWireEnums(t *testing.T) {
 		"ExitCode": exits, "EventKind": kinds, "CheckLevel": levels, "VerdictLevel": append(verdicts, ""), "ErrorCode": constants(own, of("errorCode")),
 		"Outcome": constants(leases, of("Outcome")), "Cleanup": constants(leases, of("Cleanup")), "Phase": constants(leases, of("Phase")),
 		"Evidence": constants(leases, of("Evidence")), "ReapAction": constants(engines, of("reapAction")),
+		"DemoStep": constants(own, of("demoStep")),
 	} {
 		var got []string
 		for _, raw := range d.Defs.get(name).Enum {
@@ -711,6 +718,7 @@ func (h *host) checkWire(args []string, code int, out string) {
 	grammar, known := map[string]string{
 		"run": `^E*R*(X?D|X)$`, "wave": `^E*R*(X?D|X)$`, "collect": `^E*R*(X?D|X)$`, "status": `^S*X?$`, "apply": `^V?X?$`,
 		"reap": `^P?X?$`, "doctor": `^C*X?$`, "cancel": `^X?$`, "prune": `^X?$`, "init": `^X?$`,
+		"demo": `^(D{4}|X)$`, "version": `^[VX]$`, "upgrade": `^[VX]$`,
 	}[args[0]]
 	if !known {
 		grammar = `^X$`
@@ -1386,7 +1394,7 @@ func python(d *schema) string {
 		case s.Type == "array":
 			return "list[" + typed(s.Items) + "]"
 		}
-		return map[string]string{"string": "str", "integer": "int", "boolean": "bool"}[s.Type]
+		return map[string]string{"string": "str", "integer": "int", "number": "float", "boolean": "bool"}[s.Type]
 	}
 	done := map[string]bool{}
 	var print func(name string)

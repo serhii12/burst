@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import signal
@@ -52,7 +53,7 @@ class Stream(Case):
         kinds = [decode(line)[0] for line in whole]
         self.assertEqual(
             list(dict.fromkeys(kinds)),
-            ["EventRecord", "ResultRecord", "DoneRecord", "StatusRecord", "VerdictRecord", "ReapReportRecord", "CheckRecord", "ErrorRecord"],
+            ["EventRecord", "ResultRecord", "DoneRecord", "StatusRecord", "VerdictRecord", "ReapReportRecord", "CheckRecord", "ErrorRecord", "VersionRecord", "DemoRecord"],
         )
         for size in (1, 2, 3, 7, 1000):
             lines = Lines()
@@ -155,7 +156,7 @@ class Stream(Case):
             """Every field, also further in, gets a value of another type."""
             bads: list[Any] = [None, 7]
             if not isinstance(value, (dict, list)):
-                bads = [None, {"a": 1}, [], [value], 7 if isinstance(value, str) else "7", 1 if isinstance(value, bool) else True, 1.5]
+                bads = [None, {"a": 1}, [], [value], 7 if isinstance(value, str) else "7", 1 if isinstance(value, bool) else True, math.nan if isinstance(value, float) else 1.5]
             for bad in bads:
                 with self.subTest(put(bad)), self.assertRaises(ValueError):
                     decode(put(bad))

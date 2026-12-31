@@ -21,6 +21,21 @@ Do not include real API keys, tokens, or personal data in the report.
 
 Fixes land on `main` and ship in the next tagged release (`v*`). Older tags are not backported.
 
+## Install and upgrade
+
+What you trust when you run `install.sh` or `burst upgrade`:
+
+- **GitHub and this repo.** Both ask only `github.com` and follow at most one redirect, only to `release-assets.githubusercontent.com`. Any other target stops them.
+- **`SHA256SUMS`.** The check is not optional. Without a hash tool the script stops. The digest is checked before anything is unpacked.
+- **The old binary stays until the end.** The new one is complete on the disk before one rename puts it in place.
+
+What that does not cover:
+
+- `SHA256SUMS` sits next to the archives. It finds a damaged download. It can't help if somebody takes over the release itself. `gh attestation verify` can, because it proves which workflow built the file. It's a separate step that you have to run.
+- `curl | sh` runs whatever `install.sh` on `main` says at that moment. Read it first, or take the archive from the release page and check it yourself.
+
+Release tags match `v*`. A ruleset (`.github/rulesets/tags.json`) keeps them from being moved or deleted once the maintainer has imported it. In the release workflow, the job that runs code from this repo can't publish, and the job that publishes runs no code from this repo.
+
 ## What the checks hold
 
 `AGENTS.md` lists the architectural and security invariants of this repository. Mechanical checks in `internal/archtest` and CI enforce:

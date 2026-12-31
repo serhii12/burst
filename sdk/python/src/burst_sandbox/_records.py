@@ -300,6 +300,16 @@ ErrorCode = Literal[
     "interrupted",
     "internal",
     "error",
+    "git_missing",
+    "demo_failed",
+    "no_release",
+    "network",
+    "redirect_rejected",
+    "checksum_mismatch",
+    "bad_archive",
+    "managed_install",
+    "dev_build",
+    "target_unsafe",
 ]
 
 
@@ -312,7 +322,65 @@ class ErrorRecord(TypedDict):
     code: ErrorCode
     # One line of at most 500 bytes.
     message: str
-    # A burst command that helps. It never starts a job.
+    # A command that helps, of burst or of the package manager that owns this binary. It never starts a job.
+    next: NotRequired[str]
+
+
+
+class VersionRecord(TypedDict):
+    """The only record of version and upgrade, unless they fail."""
+
+    event: Literal["version"]
+    # What is installed when the command ends.
+    version: str
+    # What was installed before upgrade.
+    previous: NotRequired[str]
+    # The latest release.
+    latest: NotRequired[str]
+    # There is a newer release than this one.
+    update_available: NotRequired[bool]
+    # The binary that upgrade looked at.
+    path: NotRequired[str]
+    # The binary was replaced.
+    changed: NotRequired[bool]
+    # The new binary is in place, but a power cut could undo that.
+    durability_warning: NotRequired[str]
+    # The command that gets the latest release.
+    next: NotRequired[str]
+
+
+# A step of the demo.
+DemoStep = Literal[
+    "secret_scan",
+    "clean_job",
+    "hostile_patch",
+    "done",
+]
+
+
+class DemoRecord(TypedDict):
+    """One step of the demo. They all come at the end, once it has worked and cleaned up."""
+
+    event: Literal["demo"]
+    step: DemoStep
+    # The refusal is what the demo wants to show.
+    expected: NotRequired[bool]
+    # The scan stopped the upload.
+    blocked: NotRequired[bool]
+    # No sandbox was there.
+    simulated: NotRequired[bool]
+    cost_usd: NotRequired[int]
+    verdict: NotRequired[VerdictLevel]
+    rule: NotRequired[str]
+    path: NotRequired[str]
+    files: NotRequired[list[str]]
+    # The patch changed the tree of the demo.
+    applied: NotRequired[bool]
+    # Every step went as expected.
+    ok: NotRequired[bool]
+    seconds: NotRequired[float]
+    message: NotRequired[str]
+    # A burst command that goes on from here. It never starts a job.
     next: NotRequired[str]
 
 
@@ -342,6 +410,8 @@ WireRecord = (
     | ReapReportRecord
     | CheckRecord
     | ErrorRecord
+    | VersionRecord
+    | DemoRecord
 )
 
 # What each record holds, for a check at run time. A list has the only words that fit, and a field with a question mark may be missing.
@@ -354,6 +424,8 @@ FORMS: Final[dict[str, object]] = {
     "ReapReportRecord": { "time": "string", "busy?": "boolean", "accounts": "ReapAccount[]" },
     "CheckRecord": { "check": "string", "level": "CheckLevel", "detail?": "string", "next?": "string" },
     "ErrorRecord": { "event": ["error"], "exit": "ExitCode", "code": "ErrorCode", "message": "string", "next?": "string" },
+    "VersionRecord": { "event": ["version"], "version": "string", "previous?": "string", "latest?": "string", "update_available?": "boolean", "path?": "string", "changed?": "boolean", "durability_warning?": "string", "next?": "string" },
+    "DemoRecord": { "event": ["demo"], "step": "DemoStep", "expected?": "boolean", "blocked?": "boolean", "simulated?": "boolean", "cost_usd?": "count", "verdict?": "VerdictLevel", "rule?": "string", "path?": "string", "files?": "string[]", "applied?": "boolean", "ok?": "boolean", "seconds?": "number", "message?": "string", "next?": "string" },
     "Account": { "provider": "string", "account_id": "string" },
     "VerdictFile": { "path": "string", "status": ["A", "M", "D", "T"], "old_mode": "string", "mode": "string", "size": "count" },
     "VerdictFinding": { "level": "VerdictLevel", "rule": "string", "path?": "string", "override?": "boolean" },
@@ -368,5 +440,6 @@ FORMS: Final[dict[str, object]] = {
     "VerdictLevel": ["", "clean", "warn", "reject"],
     "CheckLevel": ["ok", "warn", "fail"],
     "ReapAction": ["keep", "delete", "would_delete", "pending", "failed", "alert", "close"],
-    "ErrorCode": ["unknown_command", "policy_denied", "usage", "config", "export", "not_found", "busy", "failed", "infra", "debt", "interrupted", "internal", "error"],
+    "DemoStep": ["secret_scan", "clean_job", "hostile_patch", "done"],
+    "ErrorCode": ["unknown_command", "policy_denied", "usage", "config", "export", "not_found", "busy", "failed", "infra", "debt", "interrupted", "internal", "error", "git_missing", "demo_failed", "no_release", "network", "redirect_rejected", "checksum_mismatch", "bad_archive", "managed_install", "dev_build", "target_unsafe"],
 }

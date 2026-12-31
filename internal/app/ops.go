@@ -175,7 +175,7 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 		return 0, badUsage("want: burst collect LEASE [--wait] [--out DIR]")
 	}
 	if err := a.allowed(ctx, "--out", *out); err != nil {
-		return 0, &usageError{err}
+		return 0, err
 	}
 	rd, err := a.start(ctx, provider.SizeUnset, runsJobs)
 	if err != nil {

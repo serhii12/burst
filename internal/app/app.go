@@ -23,10 +23,8 @@ import (
 	"github.com/serhii12/burst/internal/engine"
 	"github.com/serhii12/burst/internal/lease"
 	"github.com/serhii12/burst/internal/provider"
+	"github.com/serhii12/burst/internal/release"
 )
-
-// Version is the burst version. The User-Agent holds it and nothing else.
-const Version = "1.0.0"
 
 // Env is the outside world of one command.
 type Env struct {
@@ -42,6 +40,10 @@ type Env struct {
 	policyUID  uint32
 	build      builder
 	date       func(ctx context.Context, cloud, baseURL string) (time.Time, error) // the clock of a cloud
+	release    func() *release.Client                                              // called only by version --check and upgrade
+	exe        func() (string, error)
+	releaseTag string // instead of the stamp of a release
+	demoRoot   string // instead of the temporary directory
 }
 
 type app struct {
@@ -51,16 +53,16 @@ type app struct {
 	json   bool
 	mute   bool // print no events
 
-	summed bool // a summary with the exit code is out
-
 	hidden []string // the keys of this machine in each spelling, the longest first
 
-	mu       sync.Mutex // guards the two writers
+	mu       sync.Mutex // guards the two writers and what follows
 	writeErr error      // the first record that got lost
+	closed   bool       // the last record is out, so an error record would contradict it
 }
 
 const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up.
 
+  burst demo                               see the guards at work, for $0 and offline
   burst run     [flags] -- CMD...          one job
   burst wave    [flags] --jobs FILE        many jobs, one JSON object per line
   burst wave    [flags] --shards M -- CMD  the same job M times, with {i} and {n}
@@ -73,7 +75,8 @@ const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up
   burst init                               make the config and the reap key
   burst prune   [--older 14d]              remove finished leases
   burst print   cron | cron-reaper | launchd | systemd | config-example | reaper-config
-  burst version
+  burst version [--check]                  this version, and with --check the latest
+  burst upgrade                            replace this binary with the latest release
 
 Run "burst COMMAND -h" for the flags.
 
@@ -108,6 +111,12 @@ func Main(ctx context.Context, env Env) int {
 	if env.date == nil {
 		env.date = cloudDate
 	}
+	if env.release == nil {
+		env.release = func() *release.Client { return release.New(release.Options{UserAgent: userAgent()}) }
+	}
+	if env.exe == nil {
+		env.exe = os.Executable
+	}
 	a := &app{Env: env}
 	if len(env.Args) == 0 || env.Args[0] == "help" || env.Args[0] == "-h" || env.Args[0] == "--help" {
 		fmt.Fprint(a.Stdout, usage)
@@ -119,11 +128,11 @@ func Main(ctx context.Context, env Env) int {
 	name, args := env.Args[0], env.Args[1:]
 	commands := map[string]func(context.Context, []string) (int, error){
 		"run": a.run, "wave": a.wave, "status": a.status, "cancel": a.cancel, "collect": a.collect, "apply": a.apply,
-		"reap": a.reap, "doctor": a.doctor, "init": a.init, "prune": a.prune, "print": a.print, "version": a.version,
+		"reap": a.reap, "doctor": a.doctor, "init": a.init, "prune": a.prune, "print": a.print, "version": a.version, "upgrade": a.upgrade, "demo": a.demo,
 	}
 	cmd, ok := commands[name]
 	if !ok {
-		a.json = wantsJSON(nil, env.Args)
+		a.json = wantsJSON(nil, env.Args) // a flag in front of the command is unknown too
 		return a.conclude(ctx, name, 0, refuse(codeUnknownCommand, "burst help", errors.New("unknown command, run: burst help")))
 	}
 	code, err := cmd(ctx, args)
@@ -147,9 +156,8 @@ func (a *app) printf(format string, args ...any) {
 
 // flags starts a flag set with the flags of every command.
 func (a *app) flags(name string) *flag.FlagSet {
-	f := flag.NewFlagSet("burst "+name, flag.ContinueOnError)
+	f := a.bare(name)
 	f.StringVar(&a.config, "config", a.configPath(), "config file")
-	f.BoolVar(&a.json, "json", false, "print JSON")
 	return f
 }
 
@@ -162,17 +170,17 @@ func parse(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 			break
 		}
 	}
-	out, total := f.Output(), len(args)
+	out := f.Output()
 	f.SetOutput(io.Discard) // the flag package repeats what was typed, and that can be a key
 	defer f.SetOutput(out)
+	total := len(args)
 	for len(args) > 0 {
-		if err := f.Parse(args); err != nil {
+		if err := f.Parse(args); errors.Is(err, flag.ErrHelp) {
 			f.SetOutput(out)
 			f.Usage()
-			if errors.Is(err, flag.ErrHelp) {
-				return nil, nil, err
-			}
-			return nil, nil, badFlag(f, total-f.NArg(), err)
+			return nil, nil, err
+		} else if err != nil {
+			return nil, nil, refusal(f, args, total-len(args))
 		}
 		if args = f.Args(); len(args) > 0 {
 			pos, args = append(pos, args[0]), args[1:]
@@ -181,18 +189,33 @@ func parse(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 	return pos, tail, nil
 }
 
-// badFlag names a flag only when the command has it. Of anything else it tells the place, at.
-func badFlag(f *flag.FlagSet, at int, err error) error {
-	text, known := err.Error(), ""
-	f.VisitAll(func(x *flag.Flag) {
-		if strings.Contains(text, " -"+x.Name+": ") || strings.HasSuffix(text, ": -"+x.Name) {
-			known = x.Name
+// refusal says which flag of the command was refused, and never its value. Anything else that was
+// typed can be a secret, so it tells only the place, which starts at from. args starts with a flag.
+func refusal(f *flag.FlagSet, args []string, from int) error {
+	what := "a flag is wrong"
+	for i := 0; i < len(args); i++ {
+		name, value, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(args[i], "-"), "-"), "=")
+		known := f.Lookup(name)
+		if known == nil {
+			what = fmt.Sprintf("argument %d is no flag of this command", from+i+1)
+			break
 		}
-	})
-	if known != "" {
-		return badUsage("--%s needs a valid value", known)
+		if !inline && !takesValue(known) {
+			continue
+		}
+		if !inline {
+			if i++; i == len(args) {
+				what = "--" + name + " needs a value"
+				break
+			}
+			value = args[i]
+		}
+		if known.Value.Set(value) != nil {
+			what = "--" + name + " has a bad value"
+			break
+		}
 	}
-	return badUsage("argument %d is no flag of this command", at)
+	return badUsage("%s, see: %s -h", what, f.Name())
 }
 
 // list is a flag that may be given many times.
@@ -251,7 +274,7 @@ func (a *app) load(ctx context.Context, u use) (config, *lease.Store, error) {
 	}
 	for what, p := range map[string]string{"patch_dir": c.PatchDir, "state_dir": a.stateDir(c)} {
 		if err := a.allowed(ctx, what, p); err != nil {
-			return c, nil, &usageError{err}
+			return c, nil, err
 		}
 	}
 	s, err := lease.Open(a.stateDir(c))
@@ -287,7 +310,7 @@ func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) 
 	if err != nil {
 		return ready{}, refuse(codeConfig, "burst doctor", err)
 	}
-	const agent = "burst/" + Version
+	agent := userAgent()
 	profiles, err := c.profiles(keys, size, agent, a.build)
 	if u == reaperOnly {
 		more, moreErr := c.reapers(keys, agent, a.build)
@@ -342,15 +365,16 @@ func (a *app) event(e engine.Event) {
 	fmt.Fprintln(a.Stderr)
 }
 
-func (a *app) version(context.Context, []string) (int, error) {
-	a.printf("burst %s\n", buildVersion())
-	return engine.ExitOK, nil
+// buildVersion trusts the stamp of a release first, then what the go command knows.
+func buildVersion() string {
+	if releaseTag != "" {
+		return strings.TrimPrefix(releaseTag, "v")
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return strings.TrimPrefix(info.Main.Version, "v")
+	}
+	return "0.0.0-dev"
 }
 
-func buildVersion() string {
-	info, ok := debug.ReadBuildInfo()
-	if !ok || info.Main.Version == "" || info.Main.Version == "(devel)" {
-		return Version
-	}
-	return strings.TrimPrefix(info.Main.Version, "v")
-}
+// userAgent holds the version and nothing else.
+func userAgent() string { return "burst/" + buildVersion() }

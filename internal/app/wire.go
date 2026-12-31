@@ -25,19 +25,38 @@ import (
 // record is everything that --json can print. schemas/v1.json describes each of them, and
 // the tests compare the two.
 type record interface {
-	check | doneLine | resultLine | statusLine | errorLine | engine.Event | engine.ReapReport | patch.Verdict
+	check | doneLine | resultLine | statusLine | errorLine | versionLine | demoLine | engine.Event | engine.ReapReport | patch.Verdict
 }
 
 // line writes one NDJSON record. A reader that is gone must not stop the cleanup, so the
 // first failure is only remembered. It changes the exit code at the end.
 func line[T record](a *app, v T) {
+	raw, err := encode(v)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.put(raw, err)
+}
+
+// answer writes the last record of a command. No error record may come after it.
+func answer[T record](a *app, v T) {
+	raw, err := encode(v)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.put(raw, err)
+	a.closed = true
+}
+
+func encode[T record](v T) ([]byte, error) {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		raw, _ = json.Marshal(errorLine{Event: "error", Exit: engine.ExitInfra, Code: codeInternal, Message: "failed to encode json record"})
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if _, lost := a.Stdout.Write(append(raw, '\n')); err == nil {
+	return append(raw, '\n'), err
+}
+
+// put needs the lock.
+func (a *app) put(raw []byte, err error) {
+	if _, lost := a.Stdout.Write(raw); err == nil {
 		err = lost
 	}
 	if a.writeErr == nil {
@@ -253,6 +272,48 @@ func verdictOf(v patch.Verdict) patch.Verdict {
 	return v
 }
 
+// versionLine is the JSON form of "burst version" and "burst upgrade".
+type versionLine struct {
+	Event             string `json:"event"`   // "version"
+	Version           string `json:"version"` // what is installed when the command ends
+	Previous          string `json:"previous,omitzero"`
+	Latest            string `json:"latest,omitzero"`
+	UpdateAvailable   *bool  `json:"update_available,omitzero"`
+	Path              string `json:"path,omitzero"`
+	Changed           *bool  `json:"changed,omitzero"`
+	DurabilityWarning string `json:"durability_warning,omitzero"`
+	Next              string `json:"next,omitzero"`
+}
+
+// demoStep names an act of the demo. The set is closed.
+type demoStep string
+
+const (
+	stepSecretScan   demoStep = "secret_scan"
+	stepCleanJob     demoStep = "clean_job"
+	stepHostilePatch demoStep = "hostile_patch"
+	stepDone         demoStep = "done"
+)
+
+// demoLine is one step of the demo in JSON.
+type demoLine struct {
+	Event     string   `json:"event"` // "demo"
+	Step      demoStep `json:"step"`
+	Expected  bool     `json:"expected,omitzero"`
+	Blocked   bool     `json:"blocked,omitzero"`
+	Simulated bool     `json:"simulated,omitzero"`
+	CostUSD   *int     `json:"cost_usd,omitzero"`
+	Verdict   string   `json:"verdict,omitzero"`
+	Rule      string   `json:"rule,omitzero"`
+	Path      string   `json:"path,omitzero"`
+	Files     []string `json:"files,omitzero"`
+	Applied   *bool    `json:"applied,omitzero"`
+	OK        bool     `json:"ok,omitzero"`
+	Seconds   float64  `json:"seconds,omitzero"`
+	Message   string   `json:"message,omitzero"`
+	Next      string   `json:"next,omitzero"`
+}
+
 // errorCode says what kind of problem ended a command. The set is closed.
 type errorCode string
 
@@ -270,10 +331,21 @@ const (
 	codeInterrupted    errorCode = "interrupted"
 	codeInternal       errorCode = "internal"
 	codeError          errorCode = "error"
+
+	codeGitMissing       errorCode = "git_missing"
+	codeDemoFailed       errorCode = "demo_failed"
+	codeNoRelease        errorCode = "no_release"
+	codeNetwork          errorCode = "network"
+	codeRedirectRejected errorCode = "redirect_rejected"
+	codeChecksumMismatch errorCode = "checksum_mismatch"
+	codeBadArchive       errorCode = "bad_archive"
+	codeManagedInstall   errorCode = "managed_install"
+	codeDevBuild         errorCode = "dev_build"
+	codeTargetUnsafe     errorCode = "target_unsafe"
 )
 
 // errorLine tells why a command failed. Its Exit is the one of the process, and Next is a
-// burst command that helps and never spends money.
+// command that helps and never spends money: one of burst, or the one of Homebrew.
 type errorLine struct {
 	Event   string    `json:"event"`
 	Exit    int       `json:"exit"`
@@ -305,12 +377,33 @@ func refuse(code errorCode, next string, err error) error {
 	return &usageError{err}
 }
 
+// admit loads the host policy and checks the user against it.
+func (a *app) admit(ctx context.Context) error {
+	p, err := loadPolicy(ctx, a.policyPath, a.policyUID)
+	if err == nil {
+		err = p.checkUser(os.Geteuid())
+	}
+	if err != nil {
+		return denied(err)
+	}
+	a.policy = p
+	return nil
+}
+
 // allowed asks the host policy about a path.
 func (a *app) allowed(ctx context.Context, what, path string) error {
 	if err := a.policy.checkPath(ctx, what, path); err != nil {
-		return &codedError{codePolicyDenied, "", err}
+		return denied(err)
 	}
 	return nil
+}
+
+// denied names a refusal of the host policy. A check that Ctrl-C has stopped refused nothing.
+func denied(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return &codedError{codeInterrupted, "", err}
+	}
+	return refuse(codePolicyDenied, "", err)
 }
 
 // combineExit returns the worse of two exit codes. The numbers have no order: a sandbox
@@ -330,7 +423,11 @@ func classifyError(name string, exit int, err error) (errorCode, string) {
 	if exit == engine.ExitDebt {
 		return codeDebt, nextReap
 	}
-	if c, ok := errors.AsType[*codedError](err); ok {
+	c, coded := errors.AsType[*codedError](err)
+	if exit == engine.ExitInterrupted && (!coded || c.code != codeInterrupted) {
+		return codeInterrupted, "burst status"
+	}
+	if coded {
 		switch {
 		case c.code != codeUsage || c.next != "":
 			return c.code, c.next
@@ -346,8 +443,6 @@ func classifyError(name string, exit int, err error) (errorCode, string) {
 		return codeNotFound, "burst status"
 	}
 	switch exit {
-	case engine.ExitInterrupted:
-		return codeInterrupted, "burst status"
 	case engine.ExitInfra:
 		return codeInfra, "burst doctor"
 	case engine.ExitUsage: // what the engine refuses comes from the config
@@ -360,17 +455,31 @@ func classifyError(name string, exit int, err error) (errorCode, string) {
 
 const maxMessage = 500 // bytes
 
-// oneLine puts an error on one short line that can't drive a terminal.
+// oneLine puts an error on one short line that can't drive a terminal. It hides each URL, because
+// one can carry a password or an access key.
 func oneLine(err error) string {
 	lines := strings.FieldsFunc(engine.Printable(err.Error()), func(r rune) bool { return r == '\n' })
-	text := strings.Join(strings.Fields(strings.Join(lines, "; ")), " ")
+	words := strings.Fields(strings.Join(lines, "; "))
+	for i, w := range words {
+		if strings.Contains(w, "://") {
+			words[i] = "(URL)"
+		}
+	}
+	text := strings.Join(words, " ")
 	return strings.ToValidUTF8(text[:min(len(text), maxMessage)], "")
 }
 
+// problem prints the error record, unless the last record is out.
 func (a *app) problem(name string, exit int, err error) {
-	if a.json {
-		code, next := classifyError(name, exit, err)
-		line(a, errorLine{Event: "error", Exit: exit, Code: code, Message: oneLine(errors.New(a.hide(err.Error()))), Next: next})
+	if !a.json {
+		return
+	}
+	code, next := classifyError(name, exit, err)
+	raw, encodeErr := encode(errorLine{Event: "error", Exit: exit, Code: code, Message: oneLine(errors.New(a.hide(err.Error()))), Next: next})
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.closed {
+		a.put(raw, encodeErr)
 	}
 }
 
@@ -378,16 +487,20 @@ func (a *app) problem(name string, exit int, err error) {
 // the last record.
 func (a *app) conclude(ctx context.Context, name string, code int, err error) int {
 	if err != nil {
-		a.recall()
-		if _, ok := errors.AsType[*usageError](err); ok {
+		if name != "demo" { // it promises to read no file of the user, and it knows no key
+			a.recall()
+		}
+		_, usage := errors.AsType[*usageError](err)
+		switch {
+		case code == engine.ExitOK && errors.Is(err, context.Canceled): // before the command had a code of its own
+			code = engine.ExitInterrupted
+		case usage:
 			code = engine.ExitUsage
-		} else {
+		default:
 			code = combineExit(code, engine.ExitJobFailed)
 		}
 		a.errorf("%v", err)
-		if !a.summed {
-			a.problem(name, code, err)
-		}
+		a.problem(name, code, err)
 	}
 	return a.settle(ctx, code)
 }
@@ -439,26 +552,26 @@ func takesValue(f *flag.Flag) bool {
 	return !ok || !b.IsBoolFlag()
 }
 
-// parse is the way into every command with flags. The host policy comes first, also before
-// the help. Then the flags may stand before and after the arguments.
+// parse is the way into every command that the host policy guards. The policy comes first, also
+// before the help.
 func (a *app) parse(ctx context.Context, f *flag.FlagSet, args []string) (pos, tail []string, err error) {
+	a.json = wantsJSON(f, args)
+	if err := a.admit(ctx); err != nil {
+		return nil, nil, err
+	}
+	return a.read(f, args)
+}
+
+// read takes the flags, which may stand before and after the arguments.
+func (a *app) read(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 	wanted := wantsJSON(f, args)
-	a.json = wanted
-	if a.policy, err = loadPolicy(ctx, a.policyPath, a.policyUID); err == nil {
-		err = a.policy.checkUser(os.Geteuid())
-	}
-	if err != nil {
-		return nil, nil, refuse(codePolicyDenied, "", err)
-	}
-	var said bytes.Buffer // package flag prints by itself, and a program has the record
-	f.SetOutput(&said)
+	var help bytes.Buffer
+	f.SetOutput(&help)
 	if pos, tail, err = parse(f, args); err != nil {
 		a.json = wanted // package flag has stopped halfway, maybe before the last --json
 	}
-	if !a.json || errors.Is(err, flag.ErrHelp) {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		a.Stderr.Write(said.Bytes())
-	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.Stderr.Write(help.Bytes())
 	return pos, tail, err
 }

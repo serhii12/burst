@@ -26,7 +26,7 @@ func TestLiveConformance(t *testing.T) {
 	if err != nil || partial != nil {
 		t.Fatal(err, partial)
 	}
-	profiles, err := c.profiles(keys, provider.SizeSmall, "burst/"+Version, buildProvider)
+	profiles, err := c.profiles(keys, provider.SizeSmall, userAgent(), buildProvider)
 	if err != nil {
 		t.Fatal(err)
 	}

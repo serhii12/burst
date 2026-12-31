@@ -44,6 +44,7 @@ The most common defect here is fixing only the one provider, mode, or OS you tes
 - **Experimental Adapters:** experimental Adapters (`boxd`, `e2b`) stay out of an ordinary build. Their packages carry **no** build tag, so every `go test ./...` covers them. Only `internal/app/experimental_{on,off}.go` and their tests carry `experimental_adapters`, and `experimental_on.go` is the only file that imports them.
 - **CLI & contract changes:** check human output, `--json` NDJSON records, exit codes (`0/1/2/3/4/130`), and `README.md`. Every record lives in `internal/app/wire.go` and in `schemas/v1.json`. `BURST_UPDATE=1 go test ./internal/app` rewrites what is made from them.
 - **SDK changes:** `sdk/typescript` and `sdk/python` keep one set of limits, rules, and argument checks, so change both. Neither may get a runtime dependency, an install script, or a `SIGKILL`: only a living `burst` deletes its sandboxes.
+- **Release changes:** tags, asset names, limits, and `SHA256SUMS` are one contract. Keep `.github/release/package.sh`, `.github/release/formula.sh`, `.github/workflows/release.yml`, `install.sh`, and `internal/release/` aligned.
 - **Cross-OS changes:** check both macOS (`darwin`) and Linux (`linux/amd64`, `linux/arm64`) — especially `flock`, atomic renames, permissions, and POSIX guest scripts.
 
 ## Design Language (Deep Modules)
@@ -115,7 +116,8 @@ done
 
 - Run the four builds again with `-tags experimental_adapters`.
 - When changing `internal/provider/e2b/connect.go`, also run `go test -run '^$' -fuzz=FuzzReadExecStream -fuzztime=30s ./internal/provider/e2b`.
-- When changing `sdk/`, `schemas/`, or a `--json` record, also run `npm ci --ignore-scripts && npm run check && npm test` in `sdk/typescript` and `python3 -m unittest discover -s tests` in `sdk/python`.
+- When changing `sdk/`, `schemas/`, or a `--json` record, also run `npm ci --ignore-scripts && npm run check && npm test` in `sdk/typescript`, `python3 -m unittest discover -s tests` and `mypy` in `sdk/python`, and `python3 schemas/check.py`. `sdk/python/requirements-dev.txt` has the Python tools.
+- When changing `install.sh`, `.github/release/`, or `internal/release`, also run `make shellcheck` and `make release-dry-run`. Neither publishes anything.
 - When changing `internal/patch`, also run `go test -fuzz=FuzzInspect -fuzztime=30s ./internal/patch`.
 - When changing `wire.go` or `frame.go` of `internal/provider/boxd`, also run `FuzzParse` and `FuzzReply` there for 30s each. `testdata/api.proto` is the pinned vendor document. Its codec in `proto_test.go` may never share code with `wire.go`.
 
