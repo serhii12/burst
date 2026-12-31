@@ -281,6 +281,17 @@ func (c *claim) overdue(ctx context.Context, limit int) (again bool, err error) 
 	return false, nil
 }
 
+// exact wants the output of a command byte for byte. All of it is valid UTF-8 and valid in JSON,
+// so no way home has an excuse to change it.
+func (c *claim) exact(ctx context.Context) error {
+	const want = "a\x00b\r\nc\rd\te\x1b[0m\x7f\x01\x1f \u00e9 \u20ac \U0001f600.\n"
+	res, err := c.exec(ctx, `printf 'a\000b\r\nc\rd\te\033[0m\177\001\037 \303\251 \342\202\254 \360\237\230\200.\n'`, time.Minute)
+	if err != nil || !res.Completed || res.Exit != 0 || string(res.Stdout) != want {
+		return errors.Join(fmt.Errorf("the output is %q, want %q", res.Stdout, want), err)
+	}
+	return nil
+}
+
 // Conformance checks the contract of the provider Seam.
 func Conformance(t *testing.T, h Harness) {
 	p, ctx := h.Provider, t.Context()
@@ -415,7 +426,7 @@ nohup $s sh -c "sleep 1; echo alive > $1" </dev/null >/dev/null 2>&1 &' x '` + f
 	for _, claims := range []struct {
 		name string
 		hold func(context.Context) error
-	}{{"ExecOverflow", c.overflow}, {"ExecDeadline", c.deadline}} {
+	}{{"ExecOverflow", c.overflow}, {"ExecDeadline", c.deadline}, {"ExecBytes", c.exact}} {
 		t.Run(claims.name, func(t *testing.T) {
 			if err := claims.hold(ctx); err != nil {
 				t.Error(err)

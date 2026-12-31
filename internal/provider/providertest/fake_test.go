@@ -69,6 +69,16 @@ func TestADishonestCloudFailsTheSuite(t *testing.T) {
 	type runs = func(context.Context, provider.Ref, provider.Command) (provider.ExecResult, error)
 	overflow := func(c *claim) func(context.Context) error { return c.overflow }
 	deadline := func(c *claim) func(context.Context) error { return c.deadline }
+	exact := func(c *claim) func(context.Context) error { return c.exact }
+	mangling := func(from, to string) func(*Fake) runs {
+		return func(f *Fake) runs {
+			return func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+				res, err := f.Exec(ctx, ref, cmd)
+				res.Stdout = bytes.ReplaceAll(res.Stdout, []byte(from), []byte(to))
+				return res, err
+			}
+		}
+	}
 	// overdue answers itself for a command with a short limit, and never for the look after it.
 	overdue := func(answer func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error)) func(*Fake) runs {
 		return func(f *Fake) runs {
@@ -102,7 +112,16 @@ func TestADishonestCloudFailsTheSuite(t *testing.T) {
 				return res, err
 			}
 		}, "at the cap"},
-		"deadline": {deadline, nil, ""},
+		"bytes":                   {exact, nil, ""},
+		"bytes, no nul":           {exact, mangling("\x00", ""), "the output is"},
+		"bytes, other line ends":  {exact, mangling("\r\n", "\n"), "the output is"},
+		"bytes, no lone return":   {exact, mangling("c\rd", "c\nd"), "the output is"},
+		"bytes, no colors":        {exact, mangling("\x1b[0m", ""), "the output is"},
+		"bytes, no delete":        {exact, mangling("\x7f", ""), "the output is"},
+		"bytes, no control bytes": {exact, mangling("\x01\x1f", ""), "the output is"},
+		"bytes, short characters": {exact, mangling("\U0001f600", "\ufffd"), "the output is"},
+		"bytes, no last line end": {exact, mangling(".\n", "."), "the output is"},
+		"deadline":                {deadline, nil, ""},
 		"deadline, patient": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 			cmd.Timeout = 10 * time.Second // the command goes on behind the answer
 			f.Exec(ctx, ref, cmd)
