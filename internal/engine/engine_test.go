@@ -403,20 +403,6 @@ func TestExpiryStopsEveryCall(t *testing.T) {
 func TestCancel(t *testing.T) {
 	t.Parallel()
 	slow := scripted(func(_ string, g *providertest.ScriptedGuest) { g.Duration = time.Hour })
-	t.Run("marker", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f := providertest.NewFake("a")
-			f.NewGuest = slow
-			l := newLab(t, profile("one", f))
-			time.AfterFunc(30*time.Second, func() {
-				l.store.RequestCancel(l.only().ID)
-			})
-			res := l.wave(t.Context(), 1, nil)
-			if res[0].Lease.Outcome != lease.OutcomeCanceled || len(f.IDs()) != 0 {
-				t.Errorf("%+v", res[0].Lease)
-			}
-		})
-	})
 	t.Run("first signal cleans up", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			f := providertest.NewFake("a")

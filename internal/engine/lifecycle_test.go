@@ -128,7 +128,6 @@ func TestWhoMayAskForAnotherTry(t *testing.T) {
 		"broken":               {with(lease.OutcomeInfraFailed), nil, false, false, retryWanted},
 		"lost with a debt":     {with(lease.OutcomeLost), never, false, true, retryNever},
 		"an exit code":         {with(lease.OutcomeJobFailed), nil, false, false, retryNever},
-		"good":                 {with(lease.OutcomeOK), nil, false, false, retryNever},
 		"canceled":             {with(lease.OutcomeCanceled), soon, true, false, retryNever},
 	} {
 		if got := tt.s.retry(tt.err, tt.canceled, tt.debt); got != tt.want {

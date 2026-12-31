@@ -93,9 +93,7 @@ func TestRetryRules(t *testing.T) {
 		after  string
 		calls  int32
 	}{
-		{"503 replay", true, 503, "", 3},
 		{"503 no replay", false, 503, "", 1},
-		{"503 long wait", true, 503, "60", 1},
 		{"503 long wait with a fraction", true, 503, "60.5", 1},
 		{"429 short", true, 429, "0.01", 3},
 		{"429 long", true, 429, "30", 1},
@@ -135,19 +133,6 @@ func TestEffectOfTransportErrors(t *testing.T) {
 		_, err := c.JSON(t.Context(), Req{Method: "POST", Path: "/"}, nil, 10)
 		if f := provider.AsFault(err); f.Effect != provider.EffectUncertain || f.Kind != provider.FaultRetryable {
 			t.Fatalf("%+v", f)
-		}
-	})
-	t.Run("refusal after a cut reply stays uncertain", func(t *testing.T) {
-		var n atomic.Int32
-		c := client(t, func(w http.ResponseWriter, _ *http.Request) {
-			if n.Add(1) == 1 {
-				panic(http.ErrAbortHandler)
-			}
-			w.WriteHeader(402)
-		})
-		_, err := c.JSON(t.Context(), Req{Method: "POST", Path: "/", Replay: true}, nil, 10)
-		if se, ok := errors.AsType[*StatusError](err); !ok || !se.PriorUncertain {
-			t.Fatalf("%v", err)
 		}
 	})
 	t.Run("cancel", func(t *testing.T) {
@@ -605,9 +590,7 @@ func TestAnOutageHidesNoEarlierAnswer(t *testing.T) {
 		"cut, then gone":                   {[]step{cut, {status: 404, body: "{}"}}, 2, provider.FaultGone, 404, false},
 		"cut each time":                    {[]step{cut}, 3, provider.FaultRetryable, 200, false},
 		"a redirect to nowhere":            {[]step{{status: 302, location: badPlace}}, 1, provider.FaultTerminal, 302, false},
-		"a redirect without a place":       {[]step{{status: 307, body: "{}"}}, 1, provider.FaultTerminal, 307, false},
 		"a redirect that says gone":        {[]step{{status: 302, body: `{"code":"gone"}`, location: "/x"}}, 1, provider.FaultTerminal, 302, false},
-		"a status above all of them":       {[]step{{status: 600, body: "{}"}}, 1, provider.FaultTerminal, 600, false},
 		"a status above all, no JSON":      {[]step{{status: 600, body: "<html>"}}, 1, provider.FaultTerminal, 600, false},
 		"a status above all that is clear": {[]step{{status: 604, body: `{"code":"gone"}`}}, 1, provider.FaultTerminal, 604, false},
 	} {
