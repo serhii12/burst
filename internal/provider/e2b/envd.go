@@ -1,5 +1,3 @@
-//go:build experimental_adapters
-
 package e2b
 
 import (

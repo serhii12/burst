@@ -4,6 +4,7 @@ package app
 
 import (
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -31,6 +32,23 @@ func TestAReleaseKnowsNoExperimentalCloud(t *testing.T) {
 	}
 	if _, err := cloudDate(t.Context(), "e2b"); err == nil || !strings.Contains(err.Error(), "no clock") {
 		t.Errorf("the clock of an unknown cloud: %v", err)
+	}
+}
+
+// TestOnlyTheWiringHasATag: a plain test run covers each Adapter, also one that no release has.
+func TestOnlyTheWiringHasATag(t *testing.T) {
+	files := func(tags string) []string {
+		out, err := exec.Command("go", "list", "-tags="+tags, "-f", `{{$p := .ImportPath}}{{range .GoFiles}}{{$p}}/{{.}} {{end}}{{range .TestGoFiles}}{{$p}}/{{.}} {{end}}`, "../../...").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Fields(string(out))
+	}
+	plain := files("")
+	hidden := slices.DeleteFunc(files("experimental_adapters"), func(name string) bool { return slices.Contains(plain, name) })
+	const app = "github.com/serhii12/burst/internal/app/"
+	if want := []string{app + "experimental_on.go", app + "experimental_on_test.go"}; !slices.Equal(hidden, want) {
+		t.Errorf("a plain run leaves out %v, want only %v", hidden, want)
 	}
 }
 

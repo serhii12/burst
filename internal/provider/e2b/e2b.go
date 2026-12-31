@@ -1,5 +1,3 @@
-//go:build experimental_adapters
-
 // Package e2b is the Adapter for E2B hosted sandboxes.
 //
 // E2B separates its control plane (api.e2b.app, the key of the account) from its
