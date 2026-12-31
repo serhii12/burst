@@ -95,6 +95,66 @@ func TestConfigIsChecked(t *testing.T) {
 	}
 }
 
+func TestConformance(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		for _, regions := range [][]string{nil, {"fra", "nyc"}} {
+			t.Run(fmt.Sprintf("h2=%v/%d regions", h2, len(regions)), func(t *testing.T) {
+				t.Parallel()
+				c := newCluster(t, regions...)
+				c.guests, c.bootPolls, c.headRefusal = true, 1, h2
+				wire := c.serve(h2)
+				a := c.adapter(func(cfg *Config) {
+					cfg.Transport = wire
+					if len(regions) > 1 {
+						cfg.Region = regions[1]
+					}
+				})
+				providertest.Conformance(t, providertest.Harness{Provider: a, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID()})
+				if len(c.vms) != 0 {
+					t.Errorf("%d machines are left", len(c.vms))
+				}
+			})
+		}
+	}
+}
+
+// TestHTTPErrorsProveNothing: a proxy in front of boxd can say 404 about its own route. That is
+// no word of boxd about a machine.
+func TestHTTPErrorsProveNothing(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("h2=%v", h2), func(t *testing.T) {
+			c := newCluster(t, "fra", "nyc")
+			wire := c.serve(h2)
+			a := c.adapter(func(cfg *Config) { cfg.Transport = wire })
+			if _, err := a.Preflight(t.Context()); err != nil { // the directory is known from here on
+				t.Fatal(err)
+			}
+			providertest.ProvesNothing(t, a, provider.Ref{ID: "fra/vm_1"}, "running", "not_found", func(status int, body string) {
+				for _, m := range []method{getVM, destroyVM, createVM} {
+					c.over[string(m)] = func(request) *answer { return &answer{status: status, body: body} }
+				}
+			})
+		})
+	}
+	c := newCluster(t)
+	a := c.adapter(nil)
+	for status, want := range map[int]struct {
+		kind   provider.FaultKind
+		effect provider.FaultEffect
+	}{
+		301: {provider.FaultConfig, provider.EffectRejected}, 404: {provider.FaultConfig, provider.EffectRejected}, 401: {provider.FaultAuth, provider.EffectRejected},
+		403: {provider.FaultAuth, provider.EffectRejected}, 429: {provider.FaultRateLimited, provider.EffectRejected}, 408: {provider.FaultRetryable, provider.EffectUncertain}, 500: {provider.FaultRetryable, provider.EffectUncertain},
+	} {
+		c.over["ListOrgs"] = func(request) *answer {
+			return &answer{status: status, body: hidden, header: http.Header{"Retry-After": {"60"}, "Grpc-Status": {"5"}}}
+		}
+		_, err := a.Preflight(t.Context())
+		if f := provider.AsFault(err); f == nil || f.Kind != want.kind || f.Effect != want.effect || f.Status != status || f.RetryAfter != time.Minute || strings.Contains(err.Error(), hidden) {
+			t.Errorf("preflight, HTTP %d: %+v", status, f)
+		}
+	}
+}
+
 // badReplies are bodies next to HTTP 200 that no request may take for an answer.
 func badReplies(c *cluster) map[string]*answer {
 	gone, done := c.refuse(5, hidden, "").body, c.good("DestroyVmResponse", node{}).body

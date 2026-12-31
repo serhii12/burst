@@ -55,6 +55,8 @@ type Config struct {
 	Size           provider.Size // checked against the org by Preflight
 }
 
+var _ provider.Provider = (*Adapter)(nil)
+
 // Adapter implements provider.Provider.
 type Adapter struct {
 	c      Config
