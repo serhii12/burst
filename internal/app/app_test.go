@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/serhii12/burst/internal/fsx"
 	"github.com/serhii12/burst/internal/lease"
@@ -436,12 +437,16 @@ func records(t *testing.T, out string) []map[string]any {
 	return all
 }
 
-// safeNext wants a hint that is one line for burst, spends no money and changes no tree.
-func safeNext(t *testing.T, next string) {
+// safeNext wants a hint that is one line for burst, spends no money and changes no tree. The binary
+// must know the command, too.
+func safeNext(t *testing.T, g cliGrammar, next string) {
 	t.Helper()
 	free := regexp.MustCompile(`^burst (help|status|doctor|reap|reap --stateless|print cron|print cron-reaper|[a-z]+ -h|(apply l[0-9a-f]{20} --check|collect l[0-9a-f]{20} --wait))$`)
-	if next != "" && !free.MatchString(next) {
-		t.Errorf("a program could run %q without asking", next)
+	if next == "" {
+		return
+	}
+	if checked, findings := checkDocs("`"+next+"`", g); !free.MatchString(next) || checked != 1 || len(findings) != 0 {
+		t.Errorf("a program could run %q without asking, %v", next, findings)
 	}
 }
 
@@ -467,6 +472,7 @@ func (h *host) openLease() lease.Lease {
 func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")
+	grammar := binaryGrammar(t)
 	open, id, none := h.openLease(), provider.NewLeaseID(), filepath.Join(h.home, "none", "config.json")
 	run := func(args ...string) []string { return append([]string{"run", "--repo", h.repo}, args...) }
 	busy := func() func() {
@@ -569,7 +575,7 @@ func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
 			if message == "" || len(message) > maxSummary || strings.ContainsAny(message, "\n\t\x1b") || strings.Contains(message, providertest.Key) {
 				t.Errorf("message %q", message)
 			}
-			safeNext(t, next)
+			safeNext(t, grammar, next)
 		})
 	}
 	if code, out, errs := h.run("run", "--json", "-h"); code != 0 || out != "" || !strings.Contains(errs, "-parallel") && !strings.Contains(errs, "-attempts") {
@@ -607,6 +613,7 @@ func TestExplainAndSummarize(t *testing.T) {
 func TestHintsAreSafeCommands(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")
+	grammar := binaryGrammar(t)
 	hints := func(args ...string) (int, map[string]string) {
 		t.Helper()
 		code, out, errs := h.run(args...)
@@ -616,7 +623,7 @@ func TestHintsAreSafeCommands(t *testing.T) {
 			if there == (next == "") {
 				t.Errorf("an empty hint in %v", r)
 			}
-			safeNext(t, next)
+			safeNext(t, grammar, next)
 			key := r["event"]
 			if key == nil {
 				key = r["check"]
@@ -1339,5 +1346,398 @@ func TestPolicyWithoutAViewOfTheRoot(t *testing.T) {
 	os.Chmod(agent, 0o700)
 	if got := p.blindSpots(t.Context()); len(got) != 0 {
 		t.Errorf("blind spots %v", got)
+	}
+}
+
+// cliGrammar is what the binary says about itself: the commands, and for each flag whether it
+// takes a value.
+type cliGrammar struct {
+	commands map[string]map[string]bool
+	topics   []string // of "burst print"
+}
+
+// binaryGrammar asks Main in a home of its own. It reads no file of the person who runs the test.
+func binaryGrammar(t *testing.T) cliGrammar {
+	t.Helper()
+	home := t.TempDir()
+	ask := func(want int, args ...string) (string, string) {
+		t.Helper()
+		var out, errs bytes.Buffer
+		code := Main(t.Context(), Env{
+			Args: args, Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errs, policyPath: filepath.Join(home, "no-policy.json"),
+			getenv: func(k string) string {
+				if k == "HOME" || strings.HasPrefix(k, "XDG_") {
+					return home
+				}
+				return ""
+			},
+			build: func(part) (provider.Provider, guestOptions, error) {
+				return nil, guestOptions{}, errors.New("no cloud here")
+			},
+			date: func(context.Context, string) (time.Time, error) { return time.Time{}, errors.New("no clock here") },
+		})
+		if code != want {
+			t.Errorf("burst %v: exit %d, want %d\n%s", args, code, want, errs.String())
+		}
+		return out.String(), errs.String()
+	}
+	g := cliGrammar{commands: map[string]map[string]bool{}}
+	help, _ := ask(0, "help")
+	for _, m := range regexp.MustCompile(`(?m)^  burst (\w+)`).FindAllStringSubmatch(help, -1) {
+		g.commands[m[1]] = map[string]bool{}
+	}
+	if len(g.commands) != 12 {
+		t.Fatalf("%d commands in the help", len(g.commands))
+	}
+	for name, flags := range g.commands {
+		if name == "print" || name == "version" { // they take no flags
+			continue
+		}
+		_, text := ask(0, name, "-h")
+		for _, m := range regexp.MustCompile(`(?m)^  -([A-Za-z0-9][A-Za-z0-9-]*)(?: (\S+))?`).FindAllStringSubmatch(text, -1) {
+			flags[m[1]] = m[2] != ""
+		}
+		if _, ok := flags["json"]; !ok || !flags["config"] {
+			t.Errorf("burst %s -h shows %v", name, flags)
+		}
+		flags["h"], flags["help"] = false, false
+	}
+	for _, alias := range []string{"-h", "--help"} {
+		ask(0, alias)
+	}
+	ask(4, "print", "-h")
+	ask(0, "version", "-h")
+	ask(4, "frobnicate")
+	line := regexp.MustCompile(`(?m)^  burst print +(.+)$`).FindStringSubmatch(help)
+	g.topics = strings.Split(line[1], " | ")
+	if len(g.topics) != 6 {
+		t.Errorf("the topics of print: %q", g.topics)
+	}
+	for _, topic := range g.topics {
+		ask(0, "print", topic)
+	}
+	ask(4, "print", "bogus")
+	return g
+}
+
+// shellCommands splits a script into its commands, and those into words. It knows quotes, escapes,
+// joined lines and comments, and nothing else.
+func shellCommands(script string) [][]string {
+	var out [][]string
+	var words []string
+	word, open := "", false
+	endWord := func() {
+		if open {
+			words = append(words, word)
+		}
+		word, open = "", false
+	}
+	endCommand := func() {
+		endWord()
+		if len(words) > 0 {
+			out = append(out, words)
+		}
+		words = nil
+	}
+	text := []rune(strings.ReplaceAll(script, "\\\n", " "))
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case c == '\'' || c == '"':
+			open = true
+			for i++; i < len(text) && text[i] != c; i++ {
+				if c == '"' && text[i] == '\\' && i+1 < len(text) {
+					i++
+				}
+				word += string(text[i])
+			}
+		case c == '\\' && i+1 < len(text):
+			i++
+			word, open = word+string(text[i]), true
+		case c == '#' && !open:
+			for i+1 < len(text) && text[i+1] != '\n' {
+				i++
+			}
+		case strings.ContainsRune("\n;|&", c):
+			endCommand()
+		case c == ' ' || c == '\t' || c == '\r':
+			endWord()
+		default:
+			word, open = word+string(c), true
+		}
+	}
+	endCommand()
+	return out
+}
+
+// checkCommand returns what the binary would refuse in one command line of burst.
+func (g cliGrammar) checkCommand(words []string) (findings []string) {
+	line := strings.Join(words, " ")
+	bad := func(format string, args ...any) {
+		findings = append(findings, fmt.Sprintf("%q: ", line)+fmt.Sprintf(format, args...))
+	}
+	name, args := words[1], words[2:]
+	flags, known := g.commands[name]
+	switch {
+	case name == "help" || name == "-h" || name == "--help":
+		return nil
+	case line == "burst COMMAND -h": // stands for each command
+		return nil
+	case strings.HasPrefix(name, "-"):
+		bad("a flag before the command")
+		return findings
+	case !known:
+		bad("no such command")
+		return findings
+	}
+	for i := 0; i < len(args) && args[i] != "--"; i++ {
+		flag, dashed := strings.CutPrefix(args[i], "-")
+		if !dashed || flag == "" {
+			if name == "print" && i == 0 && !slices.Contains(g.topics, args[i]) {
+				bad("no such topic")
+			}
+			continue
+		}
+		flag, _, given := strings.Cut(strings.TrimPrefix(flag, "-"), "=")
+		value, ok := flags[flag]
+		if !ok {
+			bad("no flag %s", args[i])
+		}
+		if value && !given {
+			i++
+		}
+	}
+	return findings
+}
+
+func (g cliGrammar) checkScript(script string) (checked int, findings []string) {
+	for _, words := range shellCommands(script) {
+		if words[0] == "$" { // the prompt of a console
+			words = words[1:]
+		}
+		if len(words) > 1 && words[0] == "burst" {
+			checked++
+			findings = append(findings, g.checkCommand(words)...)
+		}
+	}
+	return checked, findings
+}
+
+// checkDocs reads each command of burst in the shell blocks and code spans of a Markdown text.
+func checkDocs(doc string, g cliGrammar) (checked int, findings []string) {
+	add := func(n int, found []string) { checked, findings = checked+n, append(findings, found...) }
+	fence, tag, block := "", "", ""
+	for l := range strings.Lines(doc) {
+		text := strings.TrimSpace(l)
+		mark := regexp.MustCompile("^(```+|~~~+) *([A-Za-z0-9_+-]*)").FindStringSubmatch(text)
+		switch {
+		case fence == "" && mark != nil:
+			fence, tag, block = mark[1], mark[2], ""
+		case fence != "" && mark != nil && mark[2] == "" && strings.HasPrefix(mark[1], fence):
+			if slices.Contains([]string{"sh", "bash", "shell", "console"}, tag) {
+				add(g.checkScript(block))
+			}
+			fence = ""
+		case fence != "" && tag == "" && strings.HasPrefix(text, "burst "):
+			add(0, []string{fmt.Sprintf("%q: tag this fence", text)})
+		case fence != "":
+			block += l
+		default:
+			for _, span := range regexp.MustCompile("`([^`]+)`").FindAllStringSubmatch(l, -1) {
+				if strings.HasPrefix(span[1], "burst ") {
+					add(g.checkScript(span[1]))
+				}
+			}
+		}
+	}
+	if fence != "" {
+		add(0, []string{"a fence has no end"})
+	}
+	return checked, findings
+}
+
+// checkUsage compares the flags in the overview of the help with the ones of each command.
+func checkUsage(text string, g cliGrammar) (checked int, findings []string) {
+	for _, m := range regexp.MustCompile(`(?m)^  burst (\w+)(.*)$`).FindAllStringSubmatch(text, -1) {
+		checked++
+		form, _, _ := strings.Cut(m[2], " -- ")
+		for _, flag := range regexp.MustCompile(`--([a-z0-9][a-z0-9-]*)`).FindAllStringSubmatch(form, -1) {
+			if _, ok := g.commands[m[1]][flag[1]]; !ok {
+				findings = append(findings, fmt.Sprintf("burst %s has no flag --%s", m[1], flag[1]))
+			}
+		}
+	}
+	for _, m := range regexp.MustCompile(`"(burst [^"]+)"`).FindAllStringSubmatch(text, -1) {
+		n, found := g.checkScript(m[1])
+		checked, findings = checked+n, append(findings, found...)
+	}
+	return checked, findings
+}
+
+const maxSkillLines = 500
+
+// checkSkill returns what keeps an agent from loading a skill of that directory. The front matter
+// has two keys on two plain lines, so each reader understands it in the same way.
+func checkSkill(raw []byte, dir string) (findings []string) {
+	bad := func(format string, args ...any) { findings = append(findings, fmt.Sprintf(format, args...)) }
+	if !utf8.Valid(raw) {
+		bad("it is no UTF-8")
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimSuffix(l, "\r")
+	}
+	if len(lines) >= maxSkillLines {
+		bad("%d lines, want less than %d", len(lines), maxSkillLines)
+	}
+	end := slices.Index(lines[1:], "---") + 1
+	if lines[0] != "---" || end == 0 {
+		bad("no front matter")
+		return findings
+	}
+	if strings.TrimSpace(strings.Join(lines[end+1:], "")) == "" {
+		bad("nothing after the front matter")
+	}
+	values := map[string]string{}
+	for _, l := range lines[1:end] {
+		m := regexp.MustCompile(`^([a-z][a-z0-9_-]*): (\S.*)$`).FindStringSubmatch(l)
+		if m == nil {
+			bad("the front matter has the line %q", l)
+			continue
+		}
+		if _, twice := values[m[1]]; twice || m[1] != "name" && m[1] != "description" {
+			bad("the key %s is unknown or there twice", m[1])
+		}
+		values[m[1]] = m[2]
+	}
+	if n := values["name"]; n != dir || len(n) > 64 || !regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`).MatchString(n) {
+		bad("the name %q isn't the one of its directory %q", n, dir)
+	}
+	about := ""
+	if !strings.HasPrefix(values["description"], `"`) || json.Unmarshal([]byte(values["description"]), &about) != nil {
+		bad("the description is no quoted text")
+	} else if about == "" || utf8.RuneCountInString(about) > 1024 || strings.ContainsAny(about, "<>") {
+		bad("the description is empty, too long or has a tag")
+	}
+	return findings
+}
+
+// TestDocsMatchTheBinary runs no command of the docs. It asks the binary for its commands and flags,
+// and compares each line that a person or an agent could copy.
+func TestDocsMatchTheBinary(t *testing.T) {
+	g := binaryGrammar(t)
+	read := func(name string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(name)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	for _, name := range []string{"README.md", "llms.txt", "docs/providers.md", "skills/burst/SKILL.md"} {
+		checked, findings := checkDocs(read(name), g)
+		if checked == 0 {
+			t.Errorf("%s has no command of burst, so nothing was checked", name)
+		}
+		for _, f := range findings {
+			t.Errorf("%s: %s", name, f)
+		}
+	}
+	if checked, findings := checkUsage(usage, g); checked < 14 || len(findings) != 0 {
+		t.Errorf("the help: %d commands checked, %v", checked, findings)
+	}
+	for _, f := range checkSkill([]byte(read("skills/burst/SKILL.md")), "burst") {
+		t.Errorf("skills/burst/SKILL.md: %s", f)
+	}
+	// Each cloud has one row, and its state is one of two.
+	_, table, _ := strings.Cut(read("docs/providers.md"), "## Verification status\n")
+	table, _, _ = strings.Cut(table, "\n## ")
+	var rows []string
+	for _, m := range regexp.MustCompile(`(?m)^\| \*\*(\w+)\*\* \| (?:Simulated \([^|]+\)|Verified live \d{4}-\d{2}-\d{2}[^|]*) \|`).FindAllStringSubmatch(table, -1) {
+		rows = append(rows, strings.ToLower(m[1]))
+	}
+	slices.Sort(rows)
+	if want := []string{"agent37", "boat", "heaven", "instabox"}; !slices.Equal(rows, want) || strings.Count(table, "\n| **") != len(want) {
+		t.Errorf("the verification table has the rows %v, want %v", rows, want)
+	}
+	for _, cloud := range rows {
+		if _, _, err := buildProvider(part{account: provider.AccountKey{Provider: cloud}}); err == nil || strings.Contains(err.Error(), "is unknown") {
+			t.Errorf("%s: %v", cloud, err)
+		}
+	}
+}
+
+// TestTheDocsCheckHasTeeth plants one mistake after the other.
+func TestTheDocsCheckHasTeeth(t *testing.T) {
+	g := binaryGrammar(t)
+	fenced := func(tag, text string) string { return "x\n\n```" + tag + "\n" + text + "\n```\n" }
+	for text, want := range map[string]string{
+		"burst frobnicate": "no such command", "burst reap --dryrun": "no flag --dryrun", "burst run --jobs x": "no flag --jobs", "burst --json run -- x": "a flag before the command",
+		"burst doctor && burst reap --nope": "no flag --nope", "burst doctor; burst fly": "no such command", "burst status | burst fly": "no such command",
+		"burst apply LEASE --nope": "no flag --nope", "burst run --name \\\n  --nope --nope": "no flag --nope", "burst print bogus": "no such topic", "burst print -h": "no flag -h",
+		"burst version --json": "no flag --json", "burst LEASE -h": "no such command", "burst COMMAND --json": "no such command", "$ burst fly": "no such command", "burst wave --shards=2 --nope=1 -- x": "no flag --nope=1",
+	} {
+		for _, doc := range []string{fenced("sh", text), fenced("bash", "true\n"+text), "a | `" + strings.TrimPrefix(text, "$ ") + "` | b\n"} {
+			if strings.Contains(text, "\n") && !strings.Contains(doc, "```") {
+				continue // no code span has two lines
+			}
+			if checked, findings := checkDocs(doc, g); checked == 0 || len(findings) != 1 || !strings.Contains(findings[0], want) {
+				t.Errorf("%q: %d checked, %v, want %q", doc, checked, findings, want)
+			}
+		}
+	}
+	for doc, want := range map[string]string{fenced("", "burst run -- x"): "tag this fence", "```sh\nburst run -- x\n": "a fence has no end"} {
+		if _, findings := checkDocs(doc, g); len(findings) != 1 || !strings.Contains(findings[0], want) {
+			t.Errorf("%q: %v", doc, findings)
+		}
+	}
+	for text, want := range map[string]int{
+		"burst run --name a -- go test -race ./...": 1, "burst apply LEASE --3way": 1, "burst apply LEASE --check": 1, "burst wave --jobs - --parallel 2": 1,
+		`burst run --setup "pnpm i --x; burst fly" -- pnpm lint`: 1, "burst COMMAND -h": 1, "burst run -h": 1, "burst help": 1, "burst run -json=true --ttl=5m -- x": 1,
+		"go install example.com/cmd/burst@latest": 0, "/tmp/burst fly": 0, "burst-ctl fly": 0, "cd burst": 0, "echo burst fly": 0, "true # burst fly": 0, "burst run -- a && burst reap": 2, `burst run --name "a \" b" --json -- x`: 1,
+		"burst run --name 'a # b' -- x # burst fly": 1, "burst init --pool <POOL_ID>": 1,
+	} {
+		if checked, findings := checkDocs(fenced("console", text), g); checked != want || len(findings) != 0 {
+			t.Errorf("%q: %d checked, want %d, %v", text, checked, want, findings)
+		}
+	}
+	for _, doc := range []string{"burst fly, he said\n", fenced("text", "burst fly"), fenced("json", "burst fly"), "`burst` and `burst-ctl fly`\n", fenced("", "x burst fly")} {
+		if checked, findings := checkDocs(doc, g); checked != 0 || len(findings) != 0 {
+			t.Errorf("%q: %d checked, %v", doc, checked, findings)
+		}
+	}
+	if _, findings := checkUsage("  burst reap    [--dryrun]  x\nRun \"burst fly\".\n", g); len(findings) != 2 {
+		t.Errorf("a wrong help: %v", findings)
+	}
+}
+
+func TestTheSkillCheckHasTeeth(t *testing.T) {
+	const top = "---\nname: burst\ndescription: \"Runs jobs.\"\n---\n"
+	long := func(lines int, end string) string {
+		return top + strings.Repeat("x\n", lines-5) + "x" + end
+	}
+	for name, tt := range map[string]struct {
+		text string
+		want string // "" for a good one
+	}{
+		"good": {top + "x\n", ""}, "499 lines": {long(499, "\n"), ""}, "499 lines, no last line end": {long(499, ""), ""}, "windows": {strings.ReplaceAll(long(499, "\n"), "\n", "\r\n"), ""},
+		"500 lines": {long(500, "\n"), "500 lines"}, "500 lines, no last line end": {long(500, ""), "500 lines"}, "500 windows lines": {strings.ReplaceAll(long(500, "\n"), "\n", "\r\n"), "500 lines"},
+		"a third key":        {strings.Replace(top, "---\n", "---\nlicense: MIT\n", 1) + "x", "license is unknown"},
+		"a key twice":        {strings.Replace(top, "---\n", "---\nname: burst\n", 1) + "x", "name is unknown or there twice"},
+		"no quotes":          {"---\nname: burst\ndescription: Runs jobs.\n---\nx", "no quoted text"},
+		"broken quotes":      {"---\nname: burst\ndescription: \"Runs \"jobs\".\"\n---\nx", "no quoted text"},
+		"two lines":          {"---\nname: burst\ndescription: \"Runs\n  jobs.\"\n---\nx", "the line"},
+		"an empty text":      {"---\nname: burst\ndescription: \"\"\n---\nx", "is empty"},
+		"a long text":        {"---\nname: burst\ndescription: \"" + strings.Repeat("x", 1025) + "\"\n---\nx", "too long"},
+		"a tag":              {"---\nname: burst\ndescription: \"<b>\"\n---\nx", "a tag"},
+		"another name":       {strings.Replace(top, "name: burst", "name: bursts", 1) + "x", "isn't the one"},
+		"no name":            {"---\ndescription: \"x\"\n---\nx", "isn't the one"},
+		"no front matter":    {"x\n", "no front matter"},
+		"front matter alone": {top, "nothing after"},
+		"no end":             {"---\nname: burst\n", "no front matter"},
+		"no UTF-8":           {top + "\xff", "no UTF-8"},
+	} {
+		if found := checkSkill([]byte(tt.text), "burst"); (len(found) == 0) != (tt.want == "") || !strings.Contains(strings.Join(found, "\n"), tt.want) {
+			t.Errorf("%s: %v, want %q", name, found, tt.want)
+		}
 	}
 }
