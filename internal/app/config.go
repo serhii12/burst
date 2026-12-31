@@ -13,6 +13,7 @@ import (
 
 	"github.com/serhii12/burst/internal/fsx"
 	"github.com/serhii12/burst/internal/gitx"
+	"github.com/serhii12/burst/internal/httpx"
 	"github.com/serhii12/burst/internal/patch"
 	"github.com/serhii12/burst/internal/provider"
 )
@@ -100,6 +101,7 @@ type accountConfig struct {
 	Provider        string `json:"provider"`
 	AccountID       string `json:"account_id"`
 	KeyFile         string `json:"key_file"`
+	BaseURL         string `json:"base_url,omitempty"` // of a self-hosted boxd cluster
 	MaxLive         int    `json:"max_live"`
 	StartsPerMin    int    `json:"starts_per_min"`
 	StartsPerHour   int    `json:"starts_per_hour"`
@@ -208,6 +210,11 @@ func (c config) check(u use) error {
 	for name, a := range c.Accounts {
 		k := provider.AccountKey{Provider: a.Provider, AccountID: a.AccountID}
 		want(a.AccountID != "" && a.KeyFile != "", "account %s: account_id and key_file are needed", name)
+		if a.BaseURL != "" {
+			_, _, err := httpx.Origin(a.BaseURL)
+			want(a.Provider == "boxd", "account %s: base_url is only for a self-hosted boxd cluster", name)
+			want(err == nil, "account %s: base_url: %v", name, err)
+		}
 		want(a.MaxLive > 0, "account %s: max_live must be positive", name)
 		want(a.StartsPerMin >= 0 && a.StartsPerHour >= 0 && a.StartsPerDay >= 0 && a.MaxHTTPInFlight >= 0 && a.HTTPPerMin >= 0, "account %s: a limit is negative", name)
 		want(used[name] || u == reaperOnly, "account %s has no profile, so nothing would clean it up", name)

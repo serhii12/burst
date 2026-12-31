@@ -46,7 +46,7 @@ type Env struct {
 	policyPath string
 	policyUID  uint32
 	build      builder
-	date       func(ctx context.Context, cloud string) (time.Time, error) // the clock of a cloud
+	date       func(ctx context.Context, cloud, baseURL string) (time.Time, error) // the clock of a cloud
 }
 
 type app struct {

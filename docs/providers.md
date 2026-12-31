@@ -1,4 +1,4 @@
-# The four clouds
+# The four clouds, and an experimental one
 
 What you need from each cloud, where to click, and what will surprise you. Specs pinned 2026-12-31. Start with the [README](../README.md).
 
@@ -92,3 +92,35 @@ Two kinds of host need keys:
 - A small machine takes at most 60 GB of disk. `upload_parallel` is 4 to 8.
 - The timer only deletes a machine that sleeps. Keep a reaper running.
 - The list comes in one reply. If it says in two fields whether more machines follow, such as `more` and `HAS_MORE`, `burst` treats it as broken and deletes nothing.
+
+## boxd (experimental)
+
+**Nobody has run this Adapter against a live cluster yet.** It passes the same Conformance suite as the others, but only against a simulated cluster. An ordinary `burst` doesn't contain it. Build it in on purpose:
+
+```bash
+go install -tags experimental_adapters ./cmd/burst
+```
+
+| | |
+|---|---|
+| Keys and bill | <https://app.boxd.sh> |
+| `account_id` | The **ID** of the org, not its name |
+| Mode A | A `bxd_...` API key of a member of the org. `burst` also checks the personal variables of that member, which a key of the org itself isn't expected to show |
+| Mode B | An API key of any member, or one of the org itself |
+
+```json
+"accounts": { "boxd-main": { "provider": "boxd", "account_id": "ORG_ID", "key_file": "secrets/boxd.key", "max_live": 10 } },
+"profiles": { "boxd": { "account": "boxd-main", "options": { "region": "fra", "egress": ["registry.npmjs.org"] } } }
+```
+
+- **Use an org and an account without any variable or secret.** boxd puts each one of them into every machine, your personal ones too. `burst` asks for them before a wave, and before a `burst collect` works in a machine. It refuses when there is one. It can't see one that somebody adds after that, so keep the org for burst alone.
+- Every machine is shared with the org. A private one would be invisible to the key of a reaper, and "not found" would look like "deleted".
+- `region` is optional. Without it, machines go to the home region of the org. `burst reap` asks every region where the org can have machines. It fails when boxd counts some in a region that it can't ask.
+- `egress` takes at most 256 hosts, `*.` wildcards, addresses and ranges. `"deny_egress": true` closes the network. Without either, the network is open.
+- Sizes are 2 vCPU with 8 GiB, 4 with 16 and 8 with 32. That is twice the memory of most clouds here. A large one may need a grant from boxd.
+- boxd deletes a machine at the deadline by itself, in any state. The longest TTL is 23h50m.
+- `burst` turns the idle suspend off. It can't turn off a hibernation that the cluster sets, so it refuses a machine that would hibernate before its deadline. Use a shorter `--ttl` then.
+- An ID holds its region, such as `fra/vm_1`. Reports drop the slash and show `fravm_1`. The leases keep the exact ID.
+- Set `base_url` in the account for a cluster of your own, such as `"base_url": "https://boxd.example.com"`. The port is 9443 unless you name one. The key only goes to that host and to hosts below it, always over HTTPS and never through a proxy. The certificate must be one that this machine trusts. `burst doctor` compares the clock with your cluster then, never with boxd.sh.
+- An older cluster that doesn't take API keys directly answers with `key_not_direct`.
+- A cluster can leave out whose key it is when `burst` asks for its regions. Then `account_id` must be in the list of orgs that the key sees, also for a cleanup. Else "not found" proves nothing, and the sandbox counts as alive.

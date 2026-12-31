@@ -37,26 +37,42 @@ jobs:
       - name: Verify zero third-party Go dependencies
         run: test "$(go list -m all | wc -l)" -eq 1
 
-      - name: Vet (host, Linux amd64/arm64, live tag)
+      - name: Vet (host, Linux amd64/arm64, live and experimental tags)
         run: |
-          go vet ./...
-          GOOS=linux GOARCH=amd64 go vet ./...
-          GOOS=linux GOARCH=arm64 go vet ./...
+          for tags in "" experimental_adapters; do
+            go vet -tags="$tags" ./...
+            GOOS=linux GOARCH=amd64 go vet -tags="$tags" ./...
+            GOOS=linux GOARCH=arm64 go vet -tags="$tags" ./...
+          done
           go vet -tags live ./...
+          go vet -tags live,experimental_adapters ./...
 
       - name: Run race test suite and archtest
         run: go test -race -count=1 ./...
 
+      # The Adapters themselves carry no tag, so the run above has tested them already.
+      - name: Run the wiring of the experimental Adapters
+        run: go test -race -count=1 -tags experimental_adapters ./internal/app ./cmd/...
+
+      - name: Keep experimental Adapters out of an ordinary build
+        run: |
+          if go list -deps ./cmd/burst | grep -Eq 'internal/provider/(boxd|e2b)$'; then exit 1; fi
+          go list -deps -tags experimental_adapters ./cmd/burst | grep 'internal/provider/boxd$'
+
       - name: Build static binaries
         run: |
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
-          CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
-          CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
+          for tags in "" experimental_adapters; do
+            for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+              CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -tags="$tags" -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
+            done
+          done
 
-      - name: Patch parser fuzz smoke test
+      - name: Parser fuzz smoke tests
         if: matrix.os == 'ubuntu-latest'
-        run: go test -fuzz=FuzzInspect -fuzztime=15s ./internal/patch
+        run: |
+          go test -fuzz=FuzzInspect -fuzztime=15s ./internal/patch
+          go test -run xxx -fuzz=FuzzParse -fuzztime=15s ./internal/provider/boxd
+          go test -run xxx -fuzz=FuzzReply -fuzztime=15s ./internal/provider/boxd
 
   secrets:
     runs-on: ubuntu-latest

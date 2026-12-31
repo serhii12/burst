@@ -52,6 +52,7 @@ func (c *Client) read(ctx context.Context, err error) attempt {
 	se, ok := errors.AsType[*StatusError](err)
 	if !ok {
 		a.fault = *provider.AsFault(err)
+		a.pause = a.fault.Wait(time.Now())
 		return a
 	}
 	now := time.Now()
@@ -65,7 +66,7 @@ func (c *Client) read(ctx context.Context, err error) attempt {
 func (a attempt) transient() bool {
 	switch a.status {
 	case 0:
-		return a.fault.Kind == provider.FaultRetryable
+		return a.fault.Kind == provider.FaultRetryable && a.pause <= maxInlineRetry
 	case http.StatusTooManyRequests:
 		return a.pause > 0 && a.pause <= maxInlineRetry
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:

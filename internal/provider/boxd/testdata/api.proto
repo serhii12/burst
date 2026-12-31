@@ -1,0 +1,374 @@
+// A slice of the boxd API: the 12 calls that burst makes and every type that they name.
+// Declarations are verbatim. The comments of the vendor are left out.
+//
+// Source:  https://github.com/boxd-sh/sdk/blob/main/proto/api.proto
+// Commit:  fb0a6e2c83e1a077ad481c9a815303bd6b93db5e (2026-12-22), fetched 2026-12-31
+// SHA-256: 1228cde5e0eebf57664fc59193f4d6dd87753b343b17c96ca4295d0ec7f9a35d (the whole file)
+syntax = "proto3";
+package boxd.api.v1;
+
+service BoxdApi {
+  rpc ListOrgs(ListOrgsRequest) returns (ListOrgsResponse);
+  rpc ListVars(ListVarsRequest) returns (VarListReply);
+  rpc ListRegions(ListRegionsRequest) returns (ListRegionsResponse);
+  rpc GetOrgMachineDefaults(GetOrgMachineDefaultsRequest) returns (GetOrgMachineDefaultsResponse);
+  rpc GetOrgMachineLimit(GetOrgMachineLimitRequest) returns (GetOrgMachineLimitResponse);
+  rpc CreateVm(CreateVmRequest) returns (CreateVmResponse);
+  rpc GetVm(GetVmRequest) returns (GetVmResponse);
+  rpc ListVms(ListVmsRequest) returns (ListVmsResponse);
+  rpc DestroyVm(DestroyVmRequest) returns (DestroyVmResponse);
+  rpc Exec(stream ExecChunk) returns (stream ExecChunk);
+  rpc FsRead(FsReadRequest) returns (stream FsReadChunk);
+  rpc FsWrite(stream FsWriteChunk) returns (FsWriteResponse);
+}
+
+message VmConfig {
+  uint32        vcpu         = 1;
+  uint64        memory_bytes = 2;
+  uint64        disk_bytes   = 3;
+  SrfConfig     srf          = 4;
+  NetworkConfig network      = 5;
+  repeated VolumeMount volumes = 6;
+  optional bool idle_ignore_outbound = 7;
+}
+
+message SrfConfig {
+  optional uint32 auto_suspend_timeout_secs = 1;
+  uint32          auto_destroy_timeout_secs = 2;
+}
+
+message NetworkConfig {
+  optional bool        ssh     = 1;
+  repeated ProxyEntry  proxies = 2;
+  optional bool        rdp     = 3;
+}
+
+message ProxyEntry {
+  string name = 1;
+  uint32 port = 2;
+  string auth = 3;
+}
+
+message VolumeMount {
+  string disk_id    = 1;
+  string mount_path = 2;
+  bool   read_only  = 3;
+}
+
+message CreateVmRequest {
+  string          name           = 1;
+  string          image_ref      = 2;
+  reserved 3;
+  reserved 4;
+  repeated EnvVar env            = 5;
+  repeated string cmd            = 6;
+  string          restart_policy = 7;
+  VmConfig        config         = 8;
+  string          org            = 9;
+  bool            shared         = 10;
+  repeated string networks       = 11;
+  bool            isolated       = 12;
+  string          team           = 13;
+  map<string, string> labels   = 14;
+  MachineSpec spec = 15;
+  optional uint64 delete_after_secs = 16;
+  optional string delete_after_cron = 17;
+  string os = 18;
+}
+
+message MachineSpecBase {
+  oneof kind {
+    string team     = 1;
+    string snapshot = 2;
+  }
+}
+
+message MachineSpec {
+  uint32 version = 1;
+  MachineSpecBase base = 2;
+  string size = 3;
+  map<string, string> labels = 4;
+  repeated string networks = 5;
+  bool isolated = 6;
+  repeated string egress = 7;
+  map<string, string> env = 8;
+  map<string, string> connections = 9;
+  repeated string agents = 10;
+  string assign_to = 11;
+  repeated string secrets = 12;
+  repeated string packages = 13;
+}
+
+message EnvVar {
+  string key   = 1;
+  string value = 2;
+}
+
+message CreateVmResponse {
+  string vm_id        = 1;
+  string name         = 2;
+  string public_ip    = 3;
+  string url          = 4;
+  string image        = 5;
+  string status       = 6;
+  uint64 boot_time_ms = 7;
+  uint32 paused_automations = 8;
+  GetVmResponse machine = 9;
+}
+
+message DestroyVmRequest  { string vm_id = 1; }
+
+message DestroyVmResponse {}
+
+message ListVarsRequest { string org = 1; string kind = 2; }
+
+message VarItem {
+  string name  = 1;
+  string kind  = 2;
+  string scope = 3;
+  string value = 4;
+  reserved 5;
+  repeated string domains = 6;
+  uint32 bound_machines = 7;
+  repeated string replace_in = 8;
+}
+
+message VarListReply { repeated VarItem vars = 1; }
+
+message GetVmRequest { string vm_id = 1; }
+
+message GetVmResponse {
+  string vm_id          = 1;
+  string name           = 2;
+  string image_ref      = 3;
+  string public_ip      = 4;
+  string status         = 5;
+  string restart_policy = 6;
+  uint64 disk_bytes     = 7;
+  uint32 auto_suspend_timeout_secs = 8;
+  uint32 ssh_port = 9;
+  string org         = 10;
+  string billing_org = 11;
+  string access_domain = 12;
+  uint32 auto_hibernate_timeout_secs = 13;
+  string source = 14;
+  uint32 vcpu         = 15;
+  uint64 memory_bytes = 16;
+  int64 created_at = 17;
+  int64 hibernated_at_ms = 18;
+  uint32 auto_destroy_timeout_secs = 19;
+  int64 boot_time_ms       = 20;
+  int64 last_connected_ms  = 21;
+  string org_id         = 22;
+  string billing_org_id = 23;
+  VmSource source_info = 24;
+  repeated string networks = 25;
+  bool isolated = 26;
+  repeated CustomDomainInfo custom_domains = 27;
+  repeated string egress_allow = 28;
+  bool bot_protection = 29;
+  int64 delete_at_ms = 30;
+  string delete_after_cron = 31;
+  bool idle_ignore_outbound = 32;
+  string bot_protection_mode = 33;
+  map<string, string> labels = 34;
+  MachineSpec spec         = 35;
+  MachineSpec created_spec = 36;
+  string created_by      = 37;
+  string created_by_name = 38;
+  repeated MachineRequirement requirements = 39;
+  repeated MachinePackage packages = 40;
+  bool ssh_disabled = 41;
+  string region = 42;
+  string os = 43;
+  uint32 rdp_port         = 44;
+  bool   rdp_disabled     = 45;
+  bool   rdp_password_set = 46;
+  string failure_reason   = 47;
+}
+
+message MachinePackage {
+  string command     = 1;
+  string state       = 2;
+  optional int32 exit_code = 3;
+  string output_tail = 4;
+  string reason      = 5;
+  int64 started_at_ms  = 6;
+  int64 finished_at_ms = 7;
+}
+
+message MachineRequirement {
+  string kind    = 1;
+  string name    = 2;
+  string scope   = 3;
+  string tag     = 4;
+  bool   met     = 5;
+  bool   can_fix = 6;
+  string reason  = 7;
+}
+
+message VmSource {
+  string kind    = 1;
+  string name    = 2;
+  uint64 version = 3;
+  string id      = 4;
+}
+
+message ListVmsRequest {
+  string org = 1;
+  bool all_contexts = 2;
+  repeated string label_selector = 3;
+  bool with_elsewhere = 4;
+  string owner = 5;
+}
+
+message ListVmsResponse {
+  repeated GetVmResponse vms = 1;
+  string ssh_host_key = 2;
+  repeated RegionCount elsewhere = 3;
+}
+
+message ExecChunk {
+  bytes  data      = 1;
+  bool   stdin     = 2;
+  bool   tty       = 3;
+  string command   = 4;
+  string vm_id     = 5;
+  int32  exit_code = 6;
+  uint32 cols          = 7;
+  uint32 rows          = 8;
+  bool   window_change = 9;
+  bool   is_stderr     = 10;
+  string device_id    = 11;
+}
+
+message CustomDomainInfo {
+  string domain     = 1;
+  string vm_id      = 2;
+  string vm_name    = 3;
+  string status     = 4;
+  string last_error = 5;
+}
+
+enum FsEntryType {
+  FS_ENTRY_TYPE_UNSPECIFIED = 0;
+  FS_ENTRY_TYPE_FILE        = 1;
+  FS_ENTRY_TYPE_DIRECTORY   = 2;
+  FS_ENTRY_TYPE_SYMLINK     = 3;
+  FS_ENTRY_TYPE_OTHER       = 4;
+}
+
+message FsEntry {
+  bytes       name           = 1;
+  bytes       path           = 2;
+  FsEntryType type           = 3;
+  FsEntryType target_type    = 4;
+  uint64      size           = 5;
+  uint32      mode           = 6;
+  int64       mtime_ns       = 7 [jstype = JS_STRING];
+  uint32      uid            = 8;
+  uint32      gid            = 9;
+  bytes       symlink_target = 10;
+}
+
+message FsReadRequest {
+  string vm_id  = 1;
+  bytes  path   = 2;
+  uint64 offset = 3;
+  optional uint64 length = 4;
+}
+
+message FsReadChunk {
+  FsEntry entry      = 1;
+  bytes   data       = 2;
+  bool    eof        = 3;
+  uint64  bytes_read = 4;
+}
+
+message FsWriteChunk {
+  string vm_id = 1;
+  bytes  path  = 2;
+  optional uint32 mode = 3;
+  optional uint64 expected_size = 4;
+  bytes  data  = 5;
+}
+
+message FsWriteResponse {
+  uint64  bytes_written = 1;
+  FsEntry entry         = 2;
+}
+
+message ListOrgsRequest {}
+
+message ListOrgsResponse {
+  repeated OrgSummary orgs = 1;
+  reserved 2;
+  string default_org_id = 3;
+}
+
+message OrgSummary {
+  string id       = 1;
+  string name     = 2;
+  bool   is_admin = 3;
+  string slug     = 4;
+}
+
+message GetOrgMachineDefaultsRequest {
+  string org_id = 1;
+}
+
+message GetOrgMachineDefaultsResponse {
+  bool   set                  = 1;
+  uint32 vcpu                 = 2;
+  uint64 memory_bytes         = 3;
+  uint32 ceiling_vcpu         = 4;
+  uint64 ceiling_memory_bytes = 5;
+  repeated GrantedMachineSize granted_sizes = 6;
+  string region = 7;
+}
+
+message GrantedMachineSize {
+  uint32 vcpu         = 1;
+  uint64 memory_bytes = 2;
+}
+
+message GetOrgMachineLimitRequest {
+  string org_id = 1;
+}
+
+message GetOrgMachineLimitResponse {
+  string org_id   = 1;
+  string org_name = 2;
+  uint32 max_vms  = 3;
+  uint32 vm_count = 4;
+  bool   is_owner = 5;
+  int64  requested_at      = 6;
+  uint32 requested_max_vms = 7;
+}
+
+message ListRegionsRequest {
+  string org_id = 1;
+}
+
+message Region {
+  string id               = 1;
+  string name             = 2;
+  string zone             = 3;
+  string api_endpoint     = 4;
+  string console_endpoint = 5;
+  double latitude         = 6;
+  double longitude        = 7;
+  bool   home             = 8;
+  string org_state        = 9;
+}
+
+message ListRegionsResponse {
+  repeated Region regions = 1;
+  string org_id           = 2;
+  string this_region      = 3;
+}
+
+message RegionCount {
+  string region = 1;
+  uint64 count  = 2;
+}

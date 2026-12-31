@@ -666,7 +666,7 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return 0, provider.Reject(provider.FaultTerminal, name, "get", "%w", err)
 	}
-	resp, err := a.http.Stream(ctx, httpx.Req{Method: "GET", Path: "/v1/machines/" + url.PathEscape(ref.ID) + "/files/content", Query: url.Values{"path": {path}}, NotAfter: ref.NotAfter})
+	resp, err := a.http.Stream(ctx, httpx.Req{Method: "GET", Path: "/v1/machines/" + url.PathEscape(ref.ID) + "/files/content", Query: url.Values{"path": {path}}, Replay: true, NotAfter: ref.NotAfter})
 	if err != nil {
 		f := fault("get", err)
 		if f.Kind == provider.FaultGone && slices.Contains([]string{"not_found", "not_a_file"}, f.Code) {

@@ -28,9 +28,11 @@ go test -race -count=1 ./...
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | After each change                        | `go test -race -count=1 ./...`                                                                          |
 | Before you say that it is done           | `gofmt -l .`, `go vet ./...`, `go vet -tags live ./...`, `go test -race -count=1 ./...`                 |
+| You changed an experimental Adapter      | `go vet -tags experimental_adapters ./...`, `go test -race -count=1 -tags experimental_adapters ./internal/app ./cmd/...` |
 | Cross-OS check                           | `GOOS=linux GOARCH=amd64 go vet ./...` and `GOOS=linux GOARCH=arm64 go vet ./...`                       |
 | Dependency check                         | `test "$(go list -m all \| wc -l)" -eq 1`                                                               |
 | You changed `internal/patch`             | `go test -fuzz=FuzzInspect -fuzztime=30s ./internal/patch`                                              |
+| You changed `internal/provider/boxd`     | `go test -run xxx -fuzz=FuzzParse -fuzztime=30s ./internal/provider/boxd`, and the same with `FuzzReply` |
 | You changed a provider Adapter (paid)    | `make live BURST_LIVE_CONFIG=FILE` (against a disposable test account only)                             |
 
 ## Rules

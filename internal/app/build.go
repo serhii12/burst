@@ -29,6 +29,7 @@ type part struct {
 	agent     string
 	size      provider.Size
 	maxSource int64
+	baseURL   string // of a cluster that somebody runs themselves
 	options   json.RawMessage
 
 	// Tests point an Adapter at a simulated cloud. Production leaves these empty.
@@ -82,12 +83,15 @@ type agent37Options struct {
 	UploadParallel int      `json:"upload_parallel"`
 }
 
-// buildProvider is the only place that knows the clouds by name.
+// buildProvider knows the clouds by name. An experimental one is only in a build that asks for it.
 func buildProvider(p part) (provider.Provider, guestOptions, error) {
 	key := p.key.Reveal
 	raw := p.options
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
+	}
+	if p.baseURL != "" && p.account.Provider != "boxd" {
+		return nil, guestOptions{}, errors.New("base_url is only for a self-hosted boxd cluster")
 	}
 	switch p.account.Provider {
 	case "heaven":
@@ -130,7 +134,7 @@ func buildProvider(p part) (provider.Provider, guestOptions, error) {
 			AllowAutoTopUp: o.AllowAutoTopUp, Parallel: o.UploadParallel})
 		return a, o.guestOptions, err
 	}
-	return nil, guestOptions{}, fmt.Errorf("provider %q is unknown, want heaven, boat, instabox or agent37", p.account.Provider)
+	return experimental(p, raw)
 }
 
 // secrets are the loaded keys: one per account, and the reap keyring.
@@ -212,7 +216,7 @@ func (c config) profiles(s secrets, size provider.Size, agent string, build buil
 		}
 		p, guest, err := build(part{
 			account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: pacers[pc.Account],
-			agent: agent, size: size, maxSource: pc.MaxSourceBytes, options: pc.Options,
+			agent: agent, size: size, maxSource: pc.MaxSourceBytes, options: pc.Options, baseURL: ac.BaseURL,
 		})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("profile %s: %w", name, err))
@@ -254,7 +258,7 @@ func (c config) reapers(s secrets, agent string, build builder) ([]engine.Profil
 		if ac.Provider == "boat" && strings.HasPrefix(ac.AccountID, "team_") {
 			options = fmt.Sprintf(`{"org":%q}`, ac.AccountID)
 		}
-		p, _, err := build(part{account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: ac.pacer(), agent: agent, options: json.RawMessage(options)})
+		p, _, err := build(part{account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: ac.pacer(), agent: agent, options: json.RawMessage(options), baseURL: ac.BaseURL})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("account %s: %w", name, err))
 			continue

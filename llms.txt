@@ -28,7 +28,7 @@ burst run --json -- go test ./...  # paid: ask the user first
 - `internal/app/`: CLI dispatch, config loading, optional `/etc/burst/policy.json` guard, and setup helpers
 - `internal/engine/`: wave orchestration, run/recovery lifecycle, admission gate, deletion settlement, and reaper reconciliation
 - `internal/lease/`: durable atomic JSON + OS `flock` leases, account quota tracking, and deletion receipts
-- `internal/provider/`: 9-method `Provider` Seam, HMAC owner-proof keyring, typed faults, and 4 cloud Adapters (`boat`, `heaven`, `instabox`, `agent37`) + `fake` + `providertest`
+- `internal/provider/`: 9-method `Provider` Seam, HMAC owner-proof keyring, typed faults, 4 cloud Adapters (`boat`, `heaven`, `instabox`, `agent37`) and an experimental one (`boxd`, only with `-tags experimental_adapters`) + `fake` + `providertest`
 - `internal/guest/`: POSIX detached-job scripts, byte-offset log polling, and patch export
 - `internal/source/`: isolated Git index export and streaming secret scanner
 - `internal/patch/`: stage-1 grammar validator, throwaway-index inspection, policy checks, and manual apply

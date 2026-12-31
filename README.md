@@ -1,6 +1,6 @@
 # burst
 
-Run a job in a throwaway cloud sandbox and always clean up. `burst` sends your working tree to a fresh VM, runs one command (or a parallel wave of jobs), brings back logs and a quarantined patch, and deletes the machine. It knows four clouds: **Heaven**, **Boat**, **InstaBox**, and **Agent37 VMs**.
+Run a job in a throwaway cloud sandbox and always clean up. `burst` sends your working tree to a fresh VM, runs one command (or a parallel wave of jobs), brings back logs and a quarantined patch, and deletes the machine. It knows four clouds: **Heaven**, **Boat**, **InstaBox**, and **Agent37 VMs**. A fifth one, **boxd**, is [experimental](docs/providers.md#boxd-experimental) and not in an ordinary build.
 
 One static Go binary. No daemon, no open port, no vendor CLI, and zero third-party Go packages.
 
@@ -77,7 +77,7 @@ Use a dedicated project or workspace that does nothing except burst jobs, with a
 | **Boat** | `team_...` ID (and same `org` in options; personal accounts omit `org`) | `from` requires $100 plan; network rules require $500 plan | Stops and erases the disk |
 | **Agent37** | Any stable name (same on every host) | `type`, `region`, and automatic top-up turned off (network closed by default) | Sleeps after 5 idle minutes, deletes about an hour later |
 
-Set `"policy": { "require_native_delete": true }` in `config.json` to allow only clouds that delete machines by themselves (today, InstaBox).
+Set `"policy": { "require_native_delete": true }` in `config.json` to allow only clouds that delete machines by themselves (today, InstaBox and the experimental boxd).
 
 Set `patch_dir` if you want an extra copy of every returned patch saved outside `~/.local/state/burst/leases/`.
 
@@ -188,6 +188,7 @@ make          # gofmt, go vet, race test suite + archtest
 make fuzz     # 60s fuzz run on internal/patch
 make dist     # static binaries for darwin/arm64, linux/amd64, linux/arm64
 make live BURST_LIVE_CONFIG=~/.config/burst/config.json   # paid live check (1 VM/profile)
+make live LIVE_TAGS=live,experimental_adapters BURST_LIVE_CONFIG=FILE   # the same with boxd
 ```
 
 Read [AGENTS.md](AGENTS.md) before changing code. `internal/archtest` mechanically enforces the import DAG, zero third-party deps, strict typing, zero globals/`init()`, context propagation, and comment hygiene.
@@ -196,6 +197,7 @@ Read [AGENTS.md](AGENTS.md) before changing code. `internal/archtest` mechanical
 |---|---|
 | `internal/provider` | The single 9-method `Provider` Seam, fault taxonomy, and HMAC owner proof |
 | `internal/provider/{heaven,boat,instabox,agent37}` | One Adapter per cloud with all wire-format quirks |
+| `internal/provider/boxd` | The experimental Adapter for boxd: its messages, reply grammar and regions. Only `-tags experimental_adapters` builds it in |
 | `internal/provider/execfs` | Chunked file transfer over an exec channel |
 | `internal/guest` | Detached POSIX job scripts and strict output parsers |
 | `internal/source` | Isolated Git export and streaming secret scanner |

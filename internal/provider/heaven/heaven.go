@@ -624,7 +624,7 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 	if limit > directMax {
 		return a.download(ctx, ref, path, w, limit)
 	}
-	resp, err := a.http.Stream(ctx, httpx.Req{Method: "GET", Path: box(ref.ID) + "/files", Query: a.query("path", path), NotAfter: ref.NotAfter})
+	resp, err := a.http.Stream(ctx, httpx.Req{Method: "GET", Path: box(ref.ID) + "/files", Query: a.query("path", path), Replay: true, NotAfter: ref.NotAfter})
 	if err != nil {
 		return 0, fault("get", err)
 	}

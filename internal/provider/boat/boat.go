@@ -952,7 +952,7 @@ func (a *Adapter) getSigned(ctx context.Context, ref provider.Ref, path string, 
 	if err != nil {
 		return 0, err
 	}
-	resp, err := a.http.Stream(ctx, httpx.Req{Method: "GET", Path: link, NoAuth: true, NotAfter: ref.NotAfter})
+	resp, err := a.http.Stream(ctx, httpx.Req{Method: "GET", Path: link, Replay: true, NoAuth: true, NotAfter: ref.NotAfter})
 	if err != nil {
 		return 0, fault("get", err)
 	}

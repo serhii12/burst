@@ -183,7 +183,7 @@ func (h *host) runCtx(ctx context.Context, live *output, args ...string) (int, s
 	var errs output
 	env := map[string]string{"HOME": h.home}
 	code := Main(ctx, Env{Args: args, Stdin: strings.NewReader(h.stdin), Stdout: live, Stderr: &errs, getenv: func(k string) string { return env[k] }, policyPath: h.policy, policyUID: uint32(os.Geteuid()), build: h.build,
-		date: func(context.Context, string) (time.Time, error) { return time.Now().Add(h.skew), nil }}) // no test talks to a real cloud
+		date: func(context.Context, string, string) (time.Time, error) { return time.Now().Add(h.skew), nil }}) // no test talks to a real cloud
 	return code, live.String(), errs.String()
 }
 
@@ -1405,7 +1405,7 @@ func binaryGrammar(t *testing.T) cliGrammar {
 			build: func(part) (provider.Provider, guestOptions, error) {
 				return nil, guestOptions{}, errors.New("no cloud here")
 			},
-			date: func(context.Context, string) (time.Time, error) { return time.Time{}, errors.New("no clock here") },
+			date: func(context.Context, string, string) (time.Time, error) { return time.Time{}, errors.New("no clock here") },
 		})
 		if code != want {
 			t.Errorf("burst %v: exit %d, want %d\n%s", args, code, want, errs.String())
