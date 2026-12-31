@@ -396,7 +396,7 @@ func (s *sweep) drop(ctx context.Context, sb provider.Sandbox, held *lease.Held,
 		r.slip, r.last = true, old.Asked
 		r.ref.DeleteOp = cmp.Or(r.ref.DeleteOp, old.DeleteOp)
 	}
-	r.taken = r.ref.DeleteOp != ""
+	r.enter(delDue)
 	s.queue = append(s.queue, r)
 }
 
@@ -428,11 +428,13 @@ func (s *sweep) follow(ctx context.Context) {
 		case seen && owner != r.Lease:
 			s.astray(r.Lease, r.RemoteID, owner)
 		default:
-			s.queue = append(s.queue, &removal{
+			next := &removal{
 				ref: provider.Ref{ID: r.RemoteID, DeleteOp: r.DeleteOp}, lease: r.Lease, reason: "finish_delete", done: "delete",
-				slip: true, stray: true, taken: r.DeleteOp != "", brief: r.DeleteOp != "", asked: r.Asked, last: latest(r.Asked, r.Looked),
+				slip: true, unlisted: true, brief: r.DeleteOp != "", asked: r.Asked, last: latest(r.Asked, r.Looked),
 				frozen: unproven || s.bad[r.Lease], // the scan has just refused to touch it, or a twin of it
-			})
+			}
+			next.enter(delHidden)
+			s.queue = append(s.queue, next)
 		}
 	}
 }
@@ -558,13 +560,13 @@ func (s *sweep) close(ctx context.Context, held *lease.Held) bool {
 		}
 		s.judge(ctx, held.Apply(lease.NothingCreated{Work: closing(l, "never_created")}), "close", "never_created", l.RemoteID, l.ID)
 	default:
-		r := &removal{lease: l.ID, reason: "finish_delete", done: "delete", stray: true}
+		r := &removal{lease: l.ID, reason: "finish_delete", done: "delete", unlisted: true}
 		r.hold(held)
 		if old, known := s.receipt(l.RemoteID, l.ID); known {
 			r.slip = true
 			r.ref.DeleteOp = cmp.Or(r.ref.DeleteOp, old.DeleteOp)
 		}
-		r.taken = r.ref.DeleteOp != ""
+		r.enter(delHidden)
 		s.queue = append(s.queue, r)
 		return true
 	}
