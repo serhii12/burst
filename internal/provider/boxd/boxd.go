@@ -250,8 +250,8 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 		name: s.Owner.Name(), org: a.c.Account.AccountID, size: size, labels: labels, egress: a.c.Egress,
 		deleteAfter: uint64(provider.CeilSeconds(s.TTL+5*time.Minute, 60, 86400)),
 	}.encode()}, decodeCreated)
-	if f := provider.AsFault(err); f != nil && f.Kind == provider.FaultTerminal && f.Status == http.StatusConflict {
-		return a.adopt(ctx, e, l, s.Owner, size)
+	if f := provider.AsFault(err); f != nil && (f.Kind == provider.FaultTerminal && f.Status == http.StatusConflict || f.Kind == provider.FaultConfig && f.Code == "failed_precondition") {
+		return a.adopt(ctx, e, l, s.Owner, size, err)
 	}
 	if err != nil {
 		return none, err
@@ -271,10 +271,13 @@ func unsent(err error) error {
 
 // adopt looks at the machine that has the name of o. It is ours only when it was born with
 // exactly our labels. Else another one has the name, or the look proves nothing.
-func (a *Adapter) adopt(ctx context.Context, e errand, l lane, o provider.Owner, size string) (provider.Observation, error) {
+func (a *Adapter) adopt(ctx context.Context, e errand, l lane, o provider.Owner, size string, cause error) (provider.Observation, error) {
 	taken := &provider.Fault{Kind: provider.FaultRetryable, Provider: name, Op: e.op, Status: http.StatusConflict, Code: "name_taken", Err: errors.New("the name of the sandbox is taken")}
 	m, err := unary(ctx, a, call{errand: e, method: getVM, lane: l, message: encodeName(o.Name()), replay: true}, decodeOneMachine)
 	if err != nil {
+		if provider.AsFault(cause).Status != http.StatusConflict && provider.AsFault(err).Kind == provider.FaultGone {
+			return provider.Observation{}, cause
+		}
 		if provider.AsFault(err).Kind == provider.FaultCanceled {
 			taken.Kind, taken.Code = provider.FaultCanceled, "" // the conflict stays an answer, so this is no outage
 		}

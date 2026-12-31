@@ -607,6 +607,18 @@ func TestNameIsTheIdempotencyKey(t *testing.T) {
 	if f := provider.AsFault(err); f == nil || f.Kind != provider.FaultCanceled || f.Effect != provider.EffectUncertain || f.Status != http.StatusConflict || f.Outage() {
 		t.Errorf("a cancel in between: %+v", f)
 	}
+	// Live boxd returns FAILED_PRECONDITION on duplicate names; adopt ours and preserve real errors when absent.
+	c2 := newCluster(t, "fra", "nyc")
+	a2 := c2.adapter(nil)
+	o2, ref2 := booted(t, a2)
+	c2.over["CreateVm"] = func(request) *answer { return c2.refuse(9, "name already in use", "") }
+	if obs, err := a2.Create(t.Context(), specOf(o2)); err != nil || obs.Ref.ID != ref2.ID || obs.Phase != provider.PhasePending {
+		t.Errorf("failed_precondition replay: %+v %v", obs, err)
+	}
+	c2.over["GetVm"] = func(request) *answer { return c2.refuse(5, "not found", "") }
+	if _, err := a2.Create(t.Context(), specOf(o2)); provider.AsFault(err) == nil || provider.AsFault(err).Kind != provider.FaultConfig || provider.AsFault(err).Code != "failed_precondition" {
+		t.Errorf("failed_precondition absent: %v", err)
+	}
 }
 
 func TestInspect(t *testing.T) {
