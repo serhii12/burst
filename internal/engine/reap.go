@@ -246,7 +246,7 @@ func (s *sweep) remote(ctx context.Context) {
 		case sb.Phase != provider.PhaseGone:
 			s.distrust(sb.ID, sb.RawLabels[provider.LabelLease], "unverified", rowUnproven)
 		case sb.RawLabels[provider.LabelLease] != "": // provider.Find counts it as a sandbox of the lease too
-			s.seen.witness(sb.RawLabels[provider.LabelLease], sb.ID)
+			s.seen.hint(sb.RawLabels[provider.LabelLease], sb.ID)
 		}
 	}
 	for _, id := range s.seen.order {
@@ -298,7 +298,7 @@ func (s *sweep) idle(l lease.Lease) bool { return time.Since(l.Updated) > s.o.Or
 func (s *sweep) decide(ctx context.Context, sb provider.Sandbox) {
 	id := sb.Owner.Lease
 	f := rowFacts{
-		copied: s.twin(id, sb.ID), removing: sb.Phase == provider.PhaseRemoving, unhealthy: sb.Unhealthy,
+		copied: s.twin(id, sb.ID) || s.seen.isHinted(id), removing: sb.Phase == provider.PhaseRemoving, unhealthy: sb.Unhealthy,
 		expired: time.Now().After(sb.Owner.Expires.Add(s.o.Skew)), stateless: s.o.Stateless,
 	}
 	action, reason := f.verdict()
@@ -320,9 +320,6 @@ func (s *sweep) decide(ctx context.Context, sb provider.Sandbox) {
 			s.error(err)
 		}
 	}
-	if f.removing {
-		s.remember(sb)
-	}
 	switch action {
 	case actDelete:
 		s.drop(ctx, sb, held, reason)
@@ -332,16 +329,19 @@ func (s *sweep) decide(ctx context.Context, sb provider.Sandbox) {
 	default:
 		s.note(action, reason, sb.ID, id)
 	}
+	if f.removing { // after the verdict, because a copy has tainted the lease by now
+		s.remember(sb)
+	}
 	s.release(ctx, held)
 }
 
 // remember keeps a receipt of a deletion that somebody else began. The cloud may hide
-// the sandbox long before it is gone. Only an open lease with its ID is as good.
+// the sandbox long before it is gone. An open lease with its ID is as good, but not a tainted one.
 func (s *sweep) remember(sb provider.Sandbox) {
 	id := sb.Owner.Lease
 	_, known := s.receipt(sb.ID, id) // one line for one deletion
 	l, err := s.e.store.Get(id)
-	told := !s.o.Stateless && err == nil && !l.Phase.Terminal() && l.RemoteID == sb.ID
+	told := !s.o.Stateless && s.seen.leases[id] != scanTainted && err == nil && !l.Phase.Terminal() && l.RemoteID == sb.ID
 	if known || told || s.o.DryRun {
 		return
 	}

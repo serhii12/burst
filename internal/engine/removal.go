@@ -321,7 +321,10 @@ func (s *sweep) intend(r *removal) error {
 // the operation, both must forget it, or the next sweep finds it again.
 func (s *sweep) write(r *removal, at deletionStep, cause error) error {
 	var err error
-	if r.held != nil {
+	if r.held != nil && at.note != noteNothing && r.held.Lease().RemoteID == "" && r.ref.ID != "" { // only the scan knew it
+		err = r.held.Apply(lease.RemoteNamed{ID: r.ref.ID})
+	}
+	if r.held != nil && err == nil {
 		err = record(r.held, at, r.ref.DeleteOp, cause, closing(r.held.Lease(), r.reason))
 	}
 	if at.note == noteRuns && r.held == nil || at.note == noteForget && r.slip {

@@ -1683,6 +1683,70 @@ func TestADeletedLeaseRemembersItsSandbox(t *testing.T) {
 	})
 }
 
+// TestALeaseLearnsItsSandboxFromABadEnd: only the scan knows the sandbox of the lease, and only a
+// receipt the operation. The operation doesn't end well, and the lease must remember both.
+func TestALeaseLearnsItsSandboxFromABadEnd(t *testing.T) {
+	const id = "vm0001"
+	stalled := &provider.Fault{Effect: provider.EffectAccepted, Op: "delete", Code: "deletion_blocked"}
+	for name, tt := range map[string]struct {
+		answer func(ref provider.Ref) (provider.Observation, error) // about the operation
+		want   string
+		op     string // that the next sweep asks about
+	}{
+		"ignored": {nil, "pending:abandoned_create", ""},
+		"given up": {func(ref provider.Ref) (provider.Observation, error) {
+			return provider.Observation{Ref: ref, Phase: provider.PhaseFailed}, stalled
+		}, "failed:abandoned_create", ""},
+		"blocked": {func(ref provider.Ref) (provider.Observation, error) {
+			return provider.Observation{Ref: ref}, stalled
+		}, "failed:abandoned_create", "op1"},
+		"disputed": {func(provider.Ref) (provider.Observation, error) {
+			return provider.Observation{Ref: provider.Ref{ID: "other"}, Phase: provider.PhaseReady}, nil
+		}, "alert:unverified", "op1"},
+	} {
+		for _, at := range []lease.Phase{lease.Reserved, lease.Creating} {
+			t.Run(name+"/"+string(at), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := &operated{foggy: newFoggy(), answer: tt.answer}
+					l := newLab(t, profile("one", f))
+					dead := l.halt(at)
+					if at == lease.Reserved {
+						owner, err := providertest.TestKeyring(t).Sign(provider.Owner{Provider: f.Key.Provider, AccountID: f.Key.AccountID, Pool: l.pool, Lease: dead.ID, Expires: dead.Expires})
+						if err != nil {
+							t.Fatal(err)
+						}
+						f.Add(provider.Sandbox{ID: id, Phase: provider.PhaseReady, RawLabels: owner.Labels(), Owner: owner})
+					}
+					l.keep(f.Key, id, dead.ID, "op1")
+					rep := l.sweep(f, false)
+					if a := rep.Accounts[0]; rep.ExitCode() != ExitDebt || len(f.asks) != 0 || !slices.Equal(reasons(rep), []string{tt.want}) || strings.Contains(strings.Join(a.Errors, " "), lease.ErrTransition.Error()) || strings.Contains(strings.Join(a.Errors, " "), "not on the disk") {
+						t.Errorf("exit %d, requests %v, %+v", rep.ExitCode(), f.asks, a)
+					}
+					if ls := l.stored(dead.ID); ls.Phase != lease.Deleting || ls.RemoteID != id || ls.Cleanup != lease.CleanupBlocked || ls.Validate() != nil {
+						t.Errorf("%+v", ls)
+					}
+					if open, err := l.store.Receipts(); err != nil || len(open) != 1 || open[0].DeleteOp != tt.op {
+						t.Errorf("open %+v %v", open, err)
+					}
+				})
+			})
+		}
+	}
+}
+
+// operated answers each question about an operation in its own way.
+type operated struct {
+	*foggy
+	answer func(ref provider.Ref) (provider.Observation, error)
+}
+
+func (o *operated) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
+	if ref.DeleteOp != "" && o.answer != nil {
+		return o.answer(ref)
+	}
+	return o.foggy.Inspect(ctx, ref)
+}
+
 // TestADeletionOfOthersLeavesTheLeaseAsItIs: somebody else began to delete the sandbox of a
 // fresh lease, and it came back. Nobody here has asked for anything, so a collect may come.
 func TestADeletionOfOthersLeavesTheLeaseAsItIs(t *testing.T) {
@@ -1775,6 +1839,47 @@ func TestARemovalNextToATwinKeepsItsReceipt(t *testing.T) {
 	}
 }
 
+// TestATwinHidesNoRemovalFromTheNextSweep: this machine has the lease of a sandbox that somebody
+// else removes. A twin makes the sweep leave that lease alone, and a stateless one settles none.
+func TestATwinHidesNoRemovalFromTheNextSweep(t *testing.T) {
+	for name, twin := range map[string]func(l *lab, f *foggy, dead lease.Lease){
+		"a row without a proof": func(l *lab, f *foggy, dead lease.Lease) {
+			f.Add(provider.Sandbox{ID: "twin", Phase: provider.PhaseReady, RawLabels: map[string]string{provider.LabelPool: l.pool, provider.LabelLease: dead.ID}})
+		},
+		"a receipt": func(l *lab, f *foggy, dead lease.Lease) { l.keep(f.Key, "twin", dead.ID, "") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFoggy()
+				l := newLab(t, profile("one", f))
+				dead := l.halt(lease.Running)
+				f.Edit(dead.RemoteID, func(sb *provider.Sandbox) { sb.Phase = provider.PhaseRemoving })
+				twin(l, f, dead)
+				check := func(when string, stateless bool) {
+					t.Helper()
+					rep := l.sweep(f, stateless)
+					open, err := l.store.Receipts()
+					kept := slices.ContainsFunc(open, func(r lease.Receipt) bool { return r.RemoteID == dead.RemoteID && r.Lease == dead.ID })
+					if err != nil || !kept || rep.ExitCode() != ExitDebt || len(f.asks) != 0 || l.only().Phase != lease.Running {
+						t.Errorf("%s: exit %d, requests %v, open %+v, %+v %v", when, rep.ExitCode(), f.asks, open, rep.Accounts, err)
+					}
+				}
+				check("listed", false)
+				f.hidden[dead.RemoteID] = true
+				check("only the twin is listed", false)
+				f.Vanish("twin")
+				check("both hidden", true)
+				check("both hidden, once more", true)
+				f.Vanish(dead.RemoteID)
+				rep := l.sweep(f, false)
+				if open, err := l.store.Receipts(); err != nil || rep.ExitCode() != ExitOK || len(open) != 0 || l.only().Phase != lease.Deleted {
+					t.Errorf("gone: exit %d, open %+v, lease %s, %+v %v", rep.ExitCode(), open, l.only().Phase, rep.Accounts, err)
+				}
+			})
+		})
+	}
+}
+
 // TestAGoneTwinWithoutAProofCountsToo: a row names the lease of a due sandbox, has no proof, and
 // its own sandbox is gone. provider.Find refuses such a pair, so the reaper must too.
 func TestAGoneTwinWithoutAProofCountsToo(t *testing.T) {
@@ -1797,6 +1902,72 @@ func TestAGoneTwinWithoutAProofCountsToo(t *testing.T) {
 							}
 						}
 						f.Vanish(id)
+						if rep := l.sweep(f, stateless); rep.ExitCode() != ExitOK || len(f.IDs()) != 0 {
+							t.Errorf("alone again: exit %d, left %v, %+v", rep.ExitCode(), f.IDs(), rep.Accounts)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// echoing lists one more row, which may have the ID of another one.
+type echoing struct {
+	*foggy
+	row   provider.Sandbox
+	first bool // before all others
+}
+
+func (e *echoing) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
+	return func(yield func(provider.Sandbox, error) bool) {
+		if e.first && !yield(e.row, nil) {
+			return
+		}
+		for sb, err := range e.foggy.List(ctx, pool) {
+			if !yield(sb, err) {
+				return
+			}
+		}
+		if !e.first {
+			yield(e.row, nil)
+		}
+	}
+}
+
+// TestAGoneRowWithTheSameIDIsNoEcho: a due sandbox has two rows, and the one without a proof says
+// that it is gone. provider.Find refuses that pair, although both have the same ID.
+func TestAGoneRowWithTheSameIDIsNoEcho(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		for _, stateless := range []bool{false, true} {
+			for _, removing := range []bool{false, true} {
+				t.Run(fmt.Sprintf("first=%v/stateless=%v/removing=%v", first, stateless, removing), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						f := newFoggy()
+						l := newLab(t, profile("one", f))
+						dead := l.halt(lease.Running)
+						if removing {
+							f.Edit(dead.RemoteID, func(sb *provider.Sandbox) { sb.Phase = provider.PhaseRemoving })
+						}
+						both := &echoing{foggy: f, first: first, row: provider.Sandbox{
+							ID: dead.RemoteID, Phase: provider.PhaseGone, RawLabels: map[string]string{provider.LabelPool: l.pool, provider.LabelLease: dead.ID},
+						}}
+						if _, _, err := provider.Find(t.Context(), both, l.pool, dead.ID); err == nil {
+							t.Fatal("provider.Find accepts the pair")
+						}
+						time.Sleep(48 * time.Minute)
+						for range 2 {
+							rep := l.sweep(both, stateless)
+							if a := rep.Accounts[0]; len(f.asks) != 0 || rep.ExitCode() != ExitDebt || a.Alerts != 1 || !slices.Contains(reasons(rep), "alert:duplicate_lease") || l.only().Phase != lease.Running {
+								t.Errorf("exit %d, requests %v, lease %s, %+v", rep.ExitCode(), f.asks, l.only().Phase, a)
+							}
+							if open, err := l.store.Receipts(); err != nil || (len(open) == 1) != removing {
+								t.Errorf("open %+v %v", open, err)
+							}
+						}
+						if removing {
+							return
+						}
 						if rep := l.sweep(f, stateless); rep.ExitCode() != ExitOK || len(f.IDs()) != 0 {
 							t.Errorf("alone again: exit %d, left %v, %+v", rep.ExitCode(), f.IDs(), rep.Accounts)
 						}

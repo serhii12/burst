@@ -63,6 +63,7 @@ type lane struct {
 	again    time.Time // when to ask next, in laneCooldown and laneReask
 	silent   int       // refusals since it was open that named no time
 	refusals int       // since it was open, of any kind, because a debt must end each wait
+	worn     bool      // dead with its account, but tired before, so a debt may have closed it first
 }
 
 // after returns the lane as it stands after ev.
@@ -116,6 +117,9 @@ func (l lane) refused(ev gateEvent) lane {
 // tired reports whether the cloud has refused so often that an old debt explains it.
 func (l lane) tired() bool { return l.state == laneCooldown && l.refusals >= maxRechecks }
 
+// blameless reports whether it is open that a debt keeps the profile shut.
+func (l lane) blameless() bool { return l.state != laneDead || l.worn || crowded(l.err) }
+
 // due reports whether the cloud should be asked now.
 func (l lane) due(now time.Time) bool {
 	switch l.state {
@@ -134,7 +138,7 @@ func (l lane) hopeless(b lease.Backlog) bool {
 }
 
 // tenancy is one account with the lanes that share it. A dead one keeps only the lanes that a
-// debt has closed, so none of them can be open.
+// debt has closed or may have closed, so none of them can be open.
 type tenancy struct {
 	state   accountState
 	err     error // why it is dead
@@ -169,7 +173,7 @@ func (t tenancy) after(profile string, ev gateEvent) (next tenancy, cool time.Ti
 			t.strikes++
 		case provider.FaultAuth, provider.FaultFunds:
 			if t.state == accountAlive {
-				t.state, t.err, t.lanes = accountDead, ev.err, owing(t.lanes)
+				t.state, t.err, t.lanes = accountDead, ev.err, owing(t.lanes, ev.err)
 			}
 		}
 	}
@@ -184,13 +188,16 @@ func (t tenancy) after(profile string, ev gateEvent) (next tenancy, cool time.Ti
 	return t, cool
 }
 
-// owing returns the lanes that an old debt has closed for good, or is about to. Those close
-// with their own refusal, so that the gate can still tell the debt behind it.
-func owing(lanes map[string]lane) map[string]lane {
+// owing returns the lanes that an old debt has closed for good, or was about to. Only the gate can
+// tell whether there is one, so the second kind dies with the cause of its account.
+func owing(lanes map[string]lane, cause error) map[string]lane {
 	out := map[string]lane{}
 	for profile, l := range lanes {
-		if l.tired() || l.state == laneDead && errors.Is(l.err, errStuck) {
-			out[profile] = lane{state: laneDead, err: l.err}
+		switch {
+		case l.state == laneDead && errors.Is(l.err, errStuck):
+			out[profile] = l
+		case l.tired():
+			out[profile] = lane{state: laneDead, err: cause, worn: true}
 		}
 	}
 	return out

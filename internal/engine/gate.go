@@ -195,15 +195,12 @@ func (g *gate) owed(ctx context.Context, profiles []Profile, draft lease.Lease) 
 		t := p.Provider.Traits()
 		draft.Account, draft.Profile, draft.AwakeMiB = t.Account, p.Name, t.AwakeMiB
 		b, err := g.store.Backlog(ctx, draft, g.limits(p))
-		if err == nil && (b.Blocked || b.Debt && blameless(g.cause(p))) {
+		if err == nil && (b.Blocked || b.Debt && g.lane(p).blameless()) {
 			return true
 		}
 	}
 	return false
 }
-
-// blameless reports whether cause leaves it open that a debt keeps the profile shut.
-func blameless(cause error) bool { return cause == nil || crowded(cause) }
 
 // crowded reports a refusal for lack of room, which an old sandbox can cause.
 func crowded(err error) bool {

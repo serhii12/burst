@@ -250,3 +250,32 @@ func TestADeadAccountKeepsTheDebtOfALane(t *testing.T) {
 		}
 	}
 }
+
+// TestOnlyADebtOutlivesTheAccount: the cloud is full for a while, and then it refuses the key. No
+// old sandbox explains the first refusals, so the last one is why the wave ends.
+func TestOnlyADebtOutlivesTheAccount(t *testing.T) {
+	for _, kind := range []provider.FaultKind{provider.FaultAuth, provider.FaultFunds} {
+		t.Run(kind.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := providertest.NewFake("a")
+				f.Fail = func(op string, n int) error {
+					switch {
+					case op != "preflight":
+						return nil
+					case n <= maxRechecks:
+						return refusal(provider.FaultCapacity, time.Minute)
+					}
+					return refusal(kind, 0)
+				}
+				l := newLab(t, profile("one", f))
+				res := l.wave(t.Context(), 1, nil)
+				if got := provider.AsFault(res[0].Err).Kind; got != kind || crowded(res[0].Err) || errors.Is(res[0].Err, errStuck) || ExitCode(res, false) != ExitInfra {
+					t.Errorf("exit %d, %s: %v", ExitCode(res, false), got, res[0].Err)
+				}
+				if f.Calls("preflight") != maxRechecks+1 || f.Calls("create") != 0 {
+					t.Errorf("%d preflights, %d creates", f.Calls("preflight"), f.Calls("create"))
+				}
+			})
+		})
+	}
+}

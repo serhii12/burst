@@ -111,10 +111,11 @@ type census struct {
 	owner    map[string]string             // remote ID of each unique row to the lease in its labels
 	banned   map[string]struct{}           // remote IDs that nobody may touch
 	carriers map[string][]string           // remote IDs that ever counted for a lease, by lease: rows, receipts and answers
+	hinted   map[string]struct{}           // leases that a row without a proof names, whose sandbox is gone
 }
 
 func newCensus() census {
-	return census{leases: map[string]scanState{}, signed: map[string][]provider.Sandbox{}, owner: map[string]string{}, banned: map[string]struct{}{}, carriers: map[string][]string{}}
+	return census{leases: map[string]scanState{}, signed: map[string][]provider.Sandbox{}, owner: map[string]string{}, banned: map[string]struct{}{}, carriers: map[string][]string{}, hinted: map[string]struct{}{}}
 }
 
 // see takes one row whose labels carry a valid proof.
@@ -152,6 +153,18 @@ func (c *census) witness(leaseID, id string) {
 	}
 }
 
+// hint notes a row that names a lease without a proof, and whose sandbox is gone. Alone it may be the
+// end of that sandbox. Next to a proven row it is a second one, even with the same remote ID.
+func (c *census) hint(leaseID, id string) {
+	c.hinted[leaseID] = struct{}{}
+	c.witness(leaseID, id)
+}
+
+func (c *census) isHinted(leaseID string) bool {
+	_, hinted := c.hinted[leaseID]
+	return hinted
+}
+
 // rival reports whether another sandbox of the lease is known than this one. One of the two is
 // a copy, and nobody can say which. l is the lease on this machine, if there is one.
 func (c *census) rival(l lease.Lease, leaseID, id string) bool {
@@ -174,7 +187,7 @@ const (
 
 // rowFacts is all that counts for the sandbox of a unique row.
 type rowFacts struct {
-	copied    bool // another sandbox of the lease is known, which the scan hides
+	copied    bool // another sandbox of the lease is known, or another row without a proof
 	removing  bool
 	unhealthy bool
 	expired   bool
