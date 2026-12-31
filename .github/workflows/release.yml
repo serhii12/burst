@@ -199,6 +199,8 @@ jobs:
     timeout-minutes: 10
     permissions: {}
     environment: homebrew-tap
+    outputs:
+      updated: ${{ steps.check_app.outputs.configured }}
     env:
       TAG: ${{ needs.publish.outputs.tag }}
       FORMULA_SHA256: ${{ needs.publish.outputs.formula_sha256 }}
@@ -214,8 +216,22 @@ jobs:
           echo "$FORMULA_SHA256  burst.rb" | sha256sum --check --strict
           ruby -c burst.rb
 
+      - name: Check tap credentials
+        id: check_app
+        env:
+          TAP_APP_ID: ${{ secrets.TAP_APP_ID }}
+          TAP_APP_PRIVATE_KEY: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$TAP_APP_ID" ] && [ -n "$TAP_APP_PRIVATE_KEY" ]; then
+            echo "configured=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >>"$GITHUB_OUTPUT"
+            echo "homebrew-tap credentials are not configured; skipping tap update"
+          fi
+
       - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: token
+        if: steps.check_app.outputs.configured == 'true'
         with:
           app-id: ${{ secrets.TAP_APP_ID }}
           private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
@@ -224,6 +240,7 @@ jobs:
           permission-contents: write
 
       - name: Update the tap
+        if: steps.check_app.outputs.configured == 'true'
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
         run: |
@@ -303,7 +320,7 @@ jobs:
           test "$(burst version)" = "burst ${TAG#v}"
 
       - name: Install with Homebrew
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && needs.tap.outputs.updated == 'true'
         run: |
           brew install serhii12/tap/burst
           bin=$(brew --prefix)/bin/burst
