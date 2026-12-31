@@ -108,7 +108,7 @@ Use `"command"` instead of `"argv"` for a bash line.
 - **Export:** sends `HEAD` plus staged and unstaged changes to tracked files. Pass `--include PATH` for untracked files.
 - **Per-job env:** `--env-file PATH` sends variables made for that job only. `burst` refuses its own keys and personal login tokens.
 - **Output:** job stdout goes to stdout; status lines go to stderr. Pass `--json` for NDJSON events.
-- **Signals:** first Ctrl-C stops the job, collects results, and deletes the VM. Second Ctrl-C aborts cleanup immediately and exits `3`.
+- **Signals:** first Ctrl-C stops the job, collects results, and deletes the VM. A second Ctrl-C aborts cleanup immediately and exits `3`. It counts only after one second, so a doubled key press or a wrapper that passes the signal on can't abort by accident. When the reader of the output goes away (`burst run ... | head -1`), `burst` stops cleanly too.
 - **Crash recovery:** `burst collect LEASE` finishes the job, fetches logs/patches, and deletes the VM (within the 15-minute orphan window before `reap` claims it). Do not move or delete the local repo before `burst apply`, because patch verification reads unchanged files from its Git objects.
 
 | Exit code | Meaning |
