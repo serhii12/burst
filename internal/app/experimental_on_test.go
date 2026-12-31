@@ -54,9 +54,9 @@ func TestE2BProfiles(t *testing.T) {
 	if _, _, err := buildProvider(part{account: provider.AccountKey{Provider: "aws", AccountID: "a"}}); err == nil || !strings.Contains(err.Error(), "agent37 or e2b") {
 		t.Errorf("%v", err)
 	}
-	for kind, want := range map[provider.FaultKind]string{provider.FaultAuth: "Make a new key: https://e2b.dev/", provider.FaultFunds: "Look at the bill: https://e2b.dev/", provider.FaultConfig: ""} {
-		if got := fix("e2b", &provider.Fault{Kind: kind}); !strings.HasPrefix(got, want) || (got == "") != (want == "") {
-			t.Errorf("%s: %q", kind, got)
+	for kind, want := range map[provider.FaultKind]string{provider.FaultAuth: "Make a new key: https://console.e2b.dev/?tab=keys", provider.FaultFunds: "Look at the bill: https://console.e2b.dev/?tab=billing", provider.FaultConfig: ""} {
+		if got := fix("e2b", &provider.Fault{Kind: kind}); got != want {
+			t.Errorf("%s: %q, want %q", kind, got, want)
 		}
 	}
 	if got := experimentalClockHost("e2b"); got != "https://api.e2b.app" || experimentalClockHost("aws") != "" {
@@ -124,7 +124,7 @@ func TestE2BDoctor(t *testing.T) {
 		providertest.WriteJSON(w, 401, providertest.E2BError(401, ""))
 		return true
 	}
-	if code, out, _ = h.run("doctor"); code != 1 || !strings.Contains(out, "Make a new key: https://e2b.dev/") {
+	if code, out, _ = h.run("doctor"); code != 1 || !strings.Contains(out, "Make a new key: https://console.e2b.dev/?tab=keys") {
 		t.Errorf("a bad key: %d\n%s", code, out)
 	}
 	sim.Hook = nil

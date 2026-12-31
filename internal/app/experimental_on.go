@@ -42,8 +42,10 @@ func experimentalClockHost(cloud string) string {
 // experimentalFixURL names the page where a person repairs an account.
 func experimentalFixURL(cloud string, kind provider.FaultKind) string {
 	switch kind {
-	case provider.FaultAuth, provider.FaultFunds:
-		return map[string]string{"e2b": "https://e2b.dev/dashboard"}[cloud]
+	case provider.FaultAuth:
+		return map[string]string{"e2b": "https://console.e2b.dev/?tab=keys"}[cloud]
+	case provider.FaultFunds:
+		return map[string]string{"e2b": "https://console.e2b.dev/?tab=billing"}[cloud]
 	}
 	return ""
 }

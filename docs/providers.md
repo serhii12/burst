@@ -90,7 +90,8 @@ Nobody has run it against the real E2B yet. It was built from the public E2B doc
 
 | | |
 |---|---|
-| Keys and bill | <https://e2b.dev/dashboard> |
+| Keys | <https://console.e2b.dev/?tab=keys> |
+| Bill and limits | <https://console.e2b.dev/?tab=billing> and <https://console.e2b.dev/?tab=limits> |
 | `account_id` | A name that you choose. Use the same one on every host, because it's part of the proof on each sandbox. `burst` can't compare it with E2B |
 | Mode A and B | One kind of key. It can do everything in the team |
 
