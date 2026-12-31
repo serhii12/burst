@@ -1,9 +1,3 @@
-// Package lease is the Module that remembers every sandbox burst has asked for.
-//
-// Its Interface is a phase machine and a Store. Its Implementation keeps one
-// atomic JSON file and one kernel lock per lease, plus one durable quota file
-// per cloud account. A lease reaches the disk before the side effect that it
-// describes, so a crash at any point leaves enough to clean up.
 package lease
 
 import (
@@ -12,20 +6,16 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// Reasons of this Module that callers test for.
 const (
 	ErrTransition = Error("phase change not allowed")
 	ErrNotFound   = Error("lease not found on this machine")
 	ErrBusy       = Error("lease is held by a running burst process")
 )
 
-// Error is a constant error, so that nobody can replace it at run time.
 type Error string
 
-// Error implements error.
 func (e Error) Error() string { return string(e) }
 
-// Lease is one sandbox and one job. It holds no secret.
 type Lease struct {
 	Version int                 `json:"version"`
 	ID      string              `json:"id"`
@@ -83,12 +73,10 @@ type Lease struct {
 // On some clouds a late one would wake a sandbox that already sleeps.
 const CommandMargin = 30 * time.Second
 
-// Ref returns the remote handle of l.
 func (l Lease) Ref() provider.Ref {
 	return provider.Ref{ID: l.RemoteID, CreateOp: l.CreateOp, DeleteOp: l.DeleteOp, WorkDir: l.WorkDir, NotAfter: l.Expires.Add(-CommandMargin)}
 }
 
-// Debt reports whether a sandbox may still exist because of l.
 func (l Lease) Debt() bool {
 	return !l.Phase.Terminal() && l.Phase != Reserved
 }

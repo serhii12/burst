@@ -10,26 +10,22 @@ import (
 	"time"
 )
 
-// Job is the work of one sandbox. Set either Argv or Command.
 type Job struct {
-	Argv    []string // run without any shell
-	Command string   // run with bash
-	Setup   string   // run with bash before the job
+	Argv    []string
+	Command string
+	Setup   string
 	Env     []EnvVar
 	Timeout time.Duration
 	MaxLog  int64
 }
 
-// EnvVar is one variable of an --env-file.
 type EnvVar struct{ Key, Value string }
 
-// Files are the uploads of one job.
 type Files struct {
 	Script []byte
-	Env    []byte // nil when the job has no variables
+	Env    []byte
 }
 
-// Validate checks j without contacting a guest.
 func (j Job) Validate() error {
 	switch {
 	case (len(j.Argv) == 0) == (j.Command == ""):
@@ -51,8 +47,7 @@ func (j Job) Validate() error {
 	return nil
 }
 
-// JobFiles renders the wrapper script and the env file. The payloads are
-// base64, so no user text is ever parsed as part of the wrapper.
+// The payloads are base64, so no user text is ever parsed as part of the wrapper.
 func (g *Guest) JobFiles(j Job, hasTimeout bool) (Files, error) {
 	var f Files
 	if err := j.Validate(); err != nil {
@@ -83,8 +78,6 @@ func (g *Guest) JobFiles(j Job, hasTimeout bool) (Files, error) {
 	return f, nil
 }
 
-// ParseEnv reads KEY=VALUE lines. It takes a value literally, except for one
-// pair of matching outer quotes. Empty lines and # lines are skipped.
 func ParseEnv(text string) ([]EnvVar, error) {
 	var out []EnvVar
 	seen := map[string]bool{}

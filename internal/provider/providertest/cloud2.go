@@ -15,7 +15,6 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// NewBoat simulates Boat v1. URL2 is the host of the signed file links.
 func NewBoat(t testing.TB) *Cloud {
 	c := newCloud(t, "boat", "/api/v1", true)
 	mux := http.NewServeMux()
@@ -30,7 +29,7 @@ func NewBoat(t testing.TB) *Cloud {
 			}
 		}
 		out := node{"id": vm.id, "state": state, "labels": vm.labels, "createdAt": stamp(vm.born), "archiveAfter": nil, "holdsCreatorLogins": c.HoldsLogins, "health": "ok", "hydrated": false, "name": vm.body["name"]}
-		if state == "degraded" { // running, but its agent is dead
+		if state == "degraded" {
 			out["state"], out["health"] = "ready", "degraded"
 		}
 		if c.LoginsUnknown {
@@ -107,7 +106,7 @@ func NewBoat(t testing.TB) *Cloud {
 			return
 		}
 		op := c.operation("delete", vm.id)
-		c.drop(vm.id) // it leaves the list at once
+		c.drop(vm.id)
 		c.reply(w, r, 202, deletion("sandbox.deleting", op, vm.id, "pending"))
 	})
 	mux.HandleFunc("GET /api/v1/deletion-operations/{op}", func(w http.ResponseWriter, r *http.Request) {
@@ -211,13 +210,11 @@ func NewBoat(t testing.TB) *Cloud {
 	return c
 }
 
-// BoatError is the error envelope of Boat.
 func BoatError(status int, code string) map[string]any {
 	return node{"ok": false, "type": "sandbox.error", "status": status, "code": code, "message": "simulated", "requestId": "r", "error": node{"code": code, "message": "simulated", "status": status}}
 }
 
-// NewAgent37 simulates both planes of Agent37, URL2 is the sandbox plane. There is
-// no OpenAPI document, so the rules of its Markdown pages are checked by hand.
+// Agent37 has no OpenAPI document, so the rules of its Markdown pages are checked by hand.
 func NewAgent37(t testing.TB) *Cloud {
 	c := newCloud(t, "agent37", "", false)
 	c.AutoTopUp = node{"enabled": false, "threshold_usd": 3, "amount_usd": 5}
@@ -295,7 +292,7 @@ func NewAgent37(t testing.TB) *Cloud {
 	box.HandleFunc("POST /v1/instances/{id}/exec", func(w http.ResponseWriter, r *http.Request) {
 		vm := c.vm(r.PathValue("id"))
 		if vm == nil {
-			WriteJSON(w, 404, node{"error": "not_found"}) // flat, unlike the control plane
+			WriteJSON(w, 404, node{"error": "not_found"})
 			return
 		}
 		var q struct{ Command, Name string }

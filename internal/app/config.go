@@ -18,10 +18,8 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// duration is a JSON string such as "45m".
 type duration time.Duration
 
-// UnmarshalJSON implements json.Unmarshaler.
 func (d *duration) UnmarshalJSON(b []byte) error {
 	var s string
 	if err := json.Unmarshal(b, &s); err != nil {
@@ -32,7 +30,6 @@ func (d *duration) UnmarshalJSON(b []byte) error {
 	return err
 }
 
-// parseDuration adds days to time.ParseDuration and refuses a negative value.
 func parseDuration(s string) (time.Duration, error) {
 	unit := time.Duration(1)
 	text := s
@@ -94,14 +91,14 @@ type config struct {
 		Warn          []string `json:"warn"`
 	} `json:"patch"`
 
-	dir string // where the file lives, base of the secret paths
+	dir string
 }
 
 type accountConfig struct {
 	Provider        string `json:"provider"`
 	AccountID       string `json:"account_id"`
 	KeyFile         string `json:"key_file"`
-	BaseURL         string `json:"base_url,omitempty"` // of a self-hosted boxd cluster
+	BaseURL         string `json:"base_url,omitempty"`
 	MaxLive         int    `json:"max_live"`
 	StartsPerMin    int    `json:"starts_per_min"`
 	StartsPerHour   int    `json:"starts_per_hour"`
@@ -119,7 +116,6 @@ type profileConfig struct {
 	Options        json.RawMessage `json:"options"`
 }
 
-// strict decodes exactly one JSON value and refuses unknown fields.
 func strict[T any](raw []byte, into *T) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -145,16 +141,14 @@ func defaults() config {
 	return c
 }
 
-// use says what a command does with the config.
 type use uint8
 
 const (
-	runsJobs   use = iota // every account needs a profile, or nothing would clean it up
-	reaperOnly            // a host that only deletes: accounts are enough
+	runsJobs use = iota
+	reaperOnly
 )
 
-// loadConfig reads and checks the config file. The file and its directory must
-// be private, because the file decides where keys come from.
+// The file decides where keys come from, so it and its directory must be private.
 func loadConfig(path string, u use) (config, error) {
 	c := defaults()
 	raw, err := fsx.ReadPrivate(filepath.Dir(path), filepath.Base(path), 1<<20)

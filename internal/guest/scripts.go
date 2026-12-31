@@ -79,7 +79,6 @@ to=0; ! timeout -k 1 5 true >/dev/null 2>&1 || to=1
 printf 'P1 %s %s %s %s %s %s\n' "$W" "$U" "$(uname -m)" "$free" "$ss" "$to"
 `
 
-// asUser runs $BODY as $U, or as the current user when $U is empty.
 const asUser = `if [ -z "$U" ]; then sh -c "$BODY"
 elif command -v runuser >/dev/null 2>&1; then runuser -u "$U" -- sh -c "$BODY"
 else su -s /bin/sh "$U" -c "$BODY"; fi

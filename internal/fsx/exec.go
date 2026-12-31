@@ -11,13 +11,10 @@ import (
 	"syscall"
 )
 
-// Error is a reason that a caller can compare with errors.Is.
 type Error string
 
-// Error implements error.
 func (e Error) Error() string { return string(e) }
 
-// ErrBusy means that another process is replacing the same executable.
 const ErrBusy = Error("another process is replacing this file")
 
 const (
@@ -25,16 +22,14 @@ const (
 	mayWrite       = 2 // W_OK of access(2)
 )
 
-// Executable is one file that this user can replace safely. It stays open until Close, because
-// the kernel could give the inode number of a deleted file to another one.
+// The file stays open, because the kernel could give the inode number of a deleted file to another
+// one.
 type Executable struct {
-	Path string // absolute, and free of symlinks
+	Path string
 	file *os.File
 	was  fs.FileInfo
 }
 
-// OpenExecutable accepts path only when nobody else could change what a replacement does:
-// its directory, its owner, its links and its file system all have to fit.
 func OpenExecutable(path string) (*Executable, error) {
 	f, real, err := openTarget(path)
 	if err != nil {
@@ -48,7 +43,6 @@ func OpenExecutable(path string) (*Executable, error) {
 	return &Executable{Path: real, file: f, was: was}, nil
 }
 
-// Close forgets the file. It changes nothing on the disk.
 func (e *Executable) Close() error { return e.file.Close() }
 
 func openTarget(path string) (*os.File, string, error) {
@@ -81,7 +75,6 @@ func openTarget(path string) (*os.File, string, error) {
 	return f, real, nil
 }
 
-// checkProgramDir allows others to read the directory, unlike CheckPrivateDir.
 func checkProgramDir(dir string) error {
 	d, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
@@ -140,8 +133,8 @@ func owner(f *os.File, name string) (fs.FileInfo, *syscall.Stat_t, error) {
 	return info, st, nil
 }
 
-// Replace puts exactly wantBytes from r in the place of the file that was opened, never of another.
-// Before the rename every error changes nothing. After it, committed is true and only durabilityErr can be set.
+// Before the rename every error changes nothing. After it, committed is true and only durabilityErr
+// can be set.
 func (e *Executable) Replace(ctx context.Context, r io.Reader, wantBytes int64) (committed bool, durabilityErr, err error) {
 	old, real, err := openTarget(e.Path)
 	if err != nil {
@@ -173,7 +166,6 @@ func (e *Executable) Replace(ctx context.Context, r io.Reader, wantBytes int64) 
 	return true, SyncDir(dir), nil
 }
 
-// stageProgram writes a complete and flushed executable to tmp, or leaves nothing.
 func stageProgram(ctx context.Context, tmp string, r io.Reader, wantBytes int64) (err error) {
 	f, err := CreateExclusive(tmp, 0o600)
 	if err != nil {
@@ -204,7 +196,6 @@ func stageProgram(ctx context.Context, tmp string, r io.Reader, wantBytes int64)
 	return nil
 }
 
-// swap is one rename in one directory, and only while real is still the file that was opened.
 func swap(ctx context.Context, tmp, real string, was fs.FileInfo) error {
 	if err := ctx.Err(); err != nil {
 		return err

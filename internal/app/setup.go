@@ -48,7 +48,7 @@ func (a *app) init(ctx context.Context, args []string) (int, error) {
 		}
 	}
 	key := make([]byte, 32)
-	rand.Read(key) // never fails since Go 1.24
+	rand.Read(key)
 	first := fmt.Sprintf(`{
   "version": 1,
   "pool": %q,
@@ -80,7 +80,7 @@ func (a *app) init(ctx context.Context, args []string) (int, error) {
 }
 
 func (a *app) print(ctx context.Context, args []string) (int, error) {
-	a.json = wantsJSON(nil, args) // it has no flags, but its error can still be a record
+	a.json = wantsJSON(nil, args)
 	if len(args) != 1 {
 		return 0, badUsage("want: burst print cron|cron-reaper|launchd|systemd|config-example|reaper-config")
 	}
@@ -187,8 +187,6 @@ const exampleConfig = `{
 }
 `
 
-// reaperConfig is the whole config of a host that only deletes. It needs no
-// profile, because nothing is ever created there.
 const reaperConfig = `{
   "version": 1,
   "pool": "p3f9a1c2e4b5d6f70",
@@ -205,7 +203,6 @@ const reaperConfig = `{
 }
 `
 
-// visit is one run of the doctor.
 type visit struct {
 	a   *app
 	bad bool
@@ -215,7 +212,6 @@ func (v *visit) say(level, name, format string, args ...any) {
 	v.advise(level, name, "", format, args...)
 }
 
-// advise also names the command that helps. The text for a person says so already.
 func (v *visit) advise(level, name, next, format string, args ...any) {
 	v.bad = v.bad || level == "fail"
 	c := check{Name: name, Level: level, Detail: v.a.hide(engine.Printable(fmt.Sprintf(format, args...))), Next: next}
@@ -284,14 +280,12 @@ func (a *app) doctor(ctx context.Context, args []string) (int, error) {
 	return engine.ExitOK, nil
 }
 
-// startDefault builds the engine for the size that an ordinary run would take, so
-// that the plan of each account is compared with it.
 func (a *app) startDefault(ctx context.Context, u use) (ready, error) {
 	c, store, err := a.load(ctx, u)
 	if err != nil {
 		return ready{}, err
 	}
-	size, _ := provider.ParseSize(c.Defaults.Size) // load has checked it
+	size, _ := provider.ParseSize(c.Defaults.Size)
 	return a.assemble(c, store, size, u)
 }
 
@@ -320,7 +314,6 @@ func (v *visit) state(dir string) {
 	}
 }
 
-// accounts asks each profile, because two of one account can differ.
 func (v *visit) accounts(ctx context.Context, rd ready) {
 	for _, r := range rd.engine.Preflight(ctx, nil) {
 		name := fmt.Sprintf("profile %s on %s", r.Profile, r.Account)
@@ -338,7 +331,6 @@ func (v *visit) accounts(ctx context.Context, rd ready) {
 	}
 }
 
-// fix says where a person repairs an account, unless err already does.
 func fix(cloud string, err error) string {
 	text, page := "", map[string]string{}
 	switch provider.AsFault(err).Kind {
@@ -359,8 +351,8 @@ func fix(cloud string, err error) string {
 	return text + where
 }
 
-// sweeps proves that each key of a reaper can list. A scan that deletes nothing
-// needs no other permission, so a preflight for jobs would only mislead.
+// A scan that deletes nothing needs no other permission, so a preflight for jobs would only
+// mislead.
 func (v *visit) sweeps(ctx context.Context, rd ready) {
 	rep, err := rd.engine.Reap(ctx, engine.ReapOptions{Stateless: true, DryRun: true, Skew: time.Duration(rd.c.Reap.Skew), PerAccount: time.Duration(rd.c.Reap.PerAccount)})
 	if err != nil || rep.Busy {
@@ -435,8 +427,7 @@ func (v *visit) leases(s *lease.Store) {
 	v.judge("leases", err, "%d known, none is overdue", len(leases))
 }
 
-// clocks compares this clock with the one of each cloud. A wrong clock would sign
-// a wrong expiry, and a reaper on another host would act on it.
+// A wrong clock would sign a wrong expiry, and a reaper on another host would act on it.
 func (v *visit) clocks(ctx context.Context, rd ready) {
 	own := map[provider.AccountKey]string{}
 	for _, a := range rd.c.Accounts {
@@ -464,8 +455,6 @@ func (v *visit) clocks(ctx context.Context, rd ready) {
 	}
 }
 
-// cloudDate reads the Date header of the public site of a cloud, or of the cluster at baseURL.
-// It sends no key.
 func cloudDate(ctx context.Context, cloud, baseURL string) (time.Time, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -479,7 +468,7 @@ func cloudDate(ctx context.Context, cloud, baseURL string) (time.Time, error) {
 	var h http.Header
 	resp, err := httpx.New(httpx.Options{UserAgent: userAgent()}).Stream(ctx, httpx.Req{Method: http.MethodHead, Path: host + "/", Replay: true, NoAuth: true})
 	if se, ok := errors.AsType[*httpx.StatusError](err); ok {
-		h = se.Header // each answer has a date
+		h = se.Header
 	} else if err != nil {
 		return time.Time{}, err
 	} else {

@@ -17,17 +17,16 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// ScriptedGuest answers the guest protocol from memory. It has no process and
-// no socket, so it works inside a synctest bubble.
+// No process and no socket, so it works inside a synctest bubble.
 type ScriptedGuest struct {
 	Exit     int
 	Log      string
-	Dropped  int64         // bytes above the log limit
-	Duration time.Duration // how long the job runs
+	Dropped  int64
+	Duration time.Duration
 	Patch    []byte
-	Skipped  string // NUL-separated
+	Skipped  string
 	Taint    string
-	Steps    func(step string) error // sees each step, may fail it
+	Steps    func(step string) error
 
 	mu      sync.Mutex
 	files   map[string][]byte
@@ -38,17 +37,14 @@ type ScriptedGuest struct {
 
 const scriptedWork = "/work/burst"
 
-// WorkDir returns a fixed path.
 func (*ScriptedGuest) WorkDir() string { return scriptedWork }
 
-// Starts returns how many times the job really started.
 func (g *ScriptedGuest) Starts() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.starts
 }
 
-// Exec answers one control script by its marker line.
 func (g *ScriptedGuest) Exec(ctx context.Context, c provider.Command) (provider.ExecResult, error) {
 	if err := ctx.Err(); err != nil {
 		return provider.ExecResult{}, provider.AsFault(err)
@@ -108,7 +104,6 @@ func (g *ScriptedGuest) Exec(ctx context.Context, c provider.Command) (provider.
 	return provider.ExecResult{Completed: true, Exit: 127}, nil
 }
 
-// Put stores a file.
 func (g *ScriptedGuest) Put(path string, r io.ReaderAt, size int64) error {
 	b, err := io.ReadAll(io.NewSectionReader(r, 0, size))
 	g.mu.Lock()
@@ -120,14 +115,12 @@ func (g *ScriptedGuest) Put(path string, r io.ReaderAt, size int64) error {
 	return err
 }
 
-// File returns an uploaded file.
 func (g *ScriptedGuest) File(name string) []byte {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.files[scriptedWork+"/"+name]
 }
 
-// Get returns the patch or an uploaded file.
 func (g *ScriptedGuest) Get(path string, w io.Writer, limit int64) (int64, error) {
 	g.mu.Lock()
 	data := g.files[path]

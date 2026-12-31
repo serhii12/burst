@@ -24,7 +24,6 @@ const (
 	maxExpanded = 67 << 20
 )
 
-// targets lists the platforms of a release in the order of SHA256SUMS.
 func targets() []string {
 	return []string{"darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64"}
 }
@@ -36,8 +35,8 @@ func digest(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// digestOf returns the digest of asset. It wants the exact 4 rows, so that a damaged or a foreign
-// file can't pass because one row happens to fit.
+// All 4 rows must be exact, so that a damaged or foreign file can't pass because one row happens to
+// fit.
 func digestOf(sums []byte, tag, asset string) (string, error) {
 	rest, want := string(sums), ""
 	for _, target := range targets() {
@@ -58,8 +57,6 @@ func digestOf(sums []byte, tag, asset string) (string, error) {
 	return want, nil
 }
 
-// unpack returns the binary of an archive once all of it was read: each member, the padding,
-// the checksum of gzip, and the end of the file.
 func unpack(ctx context.Context, raw []byte) ([]byte, error) {
 	binary, err := members(ctx, raw)
 	if err == nil {
@@ -108,8 +105,6 @@ func members(ctx context.Context, raw []byte) ([]byte, error) {
 	return binary, nil
 }
 
-// member reads the next file, which must be a plain one with this name. Its mode, its owner and
-// its times mean nothing here.
 func member(tr *tar.Reader, name string, least, most int64) ([]byte, error) {
 	h, err := tr.Next()
 	switch {
@@ -132,13 +127,11 @@ func member(tr *tar.Reader, name string, least, most int64) ([]byte, error) {
 	return raw, nil
 }
 
-// meter fails when more comes out of an archive than any release holds.
 type meter struct {
 	r    io.Reader
 	left int64
 }
 
-// Read implements io.Reader.
 func (m *meter) Read(p []byte) (int, error) {
 	n, err := m.r.Read(p)
 	if m.left -= int64(n); m.left < 0 {

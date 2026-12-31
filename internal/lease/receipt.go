@@ -16,18 +16,15 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// Receipt is a deletion that has begun. It is on the disk before the request leaves, until the
-// sandbox is gone. If the labels of a sandbox change, each lease has a receipt of its own.
 type Receipt struct {
 	Account  provider.AccountKey `json:"account"`
 	RemoteID string              `json:"remote_id"`
-	DeleteOp string              `json:"delete_op,omitempty"` // empty while no request is known to run
+	DeleteOp string              `json:"delete_op,omitempty"`
 	Lease    string              `json:"lease,omitempty"`
-	Asked    time.Time           `json:"asked"`           // of the last request
-	Looked   time.Time           `json:"looked,omitzero"` // of the last question about a hidden sandbox
+	Asked    time.Time           `json:"asked"`
+	Looked   time.Time           `json:"looked,omitzero"`
 }
 
-// Ref returns the handle that asks about the deletion.
 func (r Receipt) Ref() provider.Ref { return provider.Ref{ID: r.RemoteID, DeleteOp: r.DeleteOp} }
 
 func (s *Store) receiptDir() string { return filepath.Join(s.dir, "deletions") }
@@ -39,14 +36,12 @@ func (s *Store) receiptFile(r Receipt) string {
 	return filepath.Join(s.receiptDir(), hex.EncodeToString(sum[:16])+".json")
 }
 
-// rivalFile is where r goes while another lease has the first file. Its name seals the lease too.
 func (s *Store) rivalFile(r Receipt) string {
 	sum := sha256.Sum256(fmt.Appendf(nil, "%q %q %q %q", r.Account.Provider, r.Account.AccountID, r.RemoteID, r.Lease))
 	return filepath.Join(s.receiptDir(), hex.EncodeToString(sum[:16])+".json")
 }
 
-// mine reports whether the first file of the sandbox is free for r, or already its own. One
-// that nobody can read may be the word of another lease.
+// A file that nobody can read may be the word of another lease.
 func (s *Store) mine(r Receipt) (bool, error) {
 	old, err := s.readReceipt(s.receiptFile(r))
 	switch {
@@ -58,8 +53,6 @@ func (s *Store) mine(r Receipt) (bool, error) {
 	return old.Lease == r.Lease || old.Lease == "", nil
 }
 
-// KeepReceipt stores r in place of the last one for its sandbox and its lease. It survives a
-// crash and a power cut.
 func (s *Store) KeepReceipt(r Receipt) error {
 	raw, err := json.Marshal(r)
 	if err != nil {
@@ -74,8 +67,6 @@ func (s *Store) KeepReceipt(r Receipt) error {
 	return s.disk.WriteAtomic(file, append(raw, '\n'), 0o600, true)
 }
 
-// DropReceipt removes the receipt of a sandbox that is surely gone. The one of another lease
-// for the same sandbox stays.
 func (s *Store) DropReceipt(r Receipt) error {
 	mine, err := s.mine(r)
 	if mine {
@@ -96,8 +87,6 @@ func (s *Store) readReceipt(file string) (Receipt, error) {
 	return r, err
 }
 
-// Owes reports whether a deletion is open for a sandbox of the lease. With an error,
-// a damaged receipt may be the one.
 func (s *Store) Owes(id string) (bool, error) {
 	open, err := s.Receipts()
 	return slices.ContainsFunc(open, func(r Receipt) bool { return r.Lease == id }), err

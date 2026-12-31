@@ -7,7 +7,6 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// reapAction is the word of the report for one decision.
 type reapAction string
 
 const (
@@ -20,25 +19,22 @@ const (
 	actClose       reapAction = "close"
 )
 
-// sweepStage is one part of the sweep of an account. No stage takes the time of the one
-// before it, and every look that can find a copy comes before the next request.
 type sweepStage uint8
 
 const (
-	sweepScan        sweepStage = iota // list everything and decide about each row
-	sweepRecall                        // only learn which sandboxes the leases tell of
-	sweepLocal                         // decide about the leases that no row has shown
-	sweepFollow                        // go on with the receipts that no row has shown
-	sweepGlance                        // one short look at all hidden sandboxes at once
-	sweepAsk                           // send the requests that are due
-	sweepSearch                        // look at the hidden sandboxes one by one
-	sweepGlanceAgain                   // at those without a turn
-	sweepAskAgain                      // for those that the search has proven
-	sweepProve                         // wait for the ends, and leave the rest to the next sweep
+	sweepScan sweepStage = iota
+	sweepRecall
+	sweepLocal
+	sweepFollow
+	sweepGlance
+	sweepAsk
+	sweepSearch
+	sweepGlanceAgain
+	sweepAskAgain
+	sweepProve
 	sweepDone
 )
 
-// after gives the order. A broken scan says nothing about a lease, but the receipts go on.
 func (s sweepStage) after(complete, stateless bool) sweepStage {
 	switch s {
 	case sweepScan:
@@ -67,23 +63,22 @@ func (s sweepStage) after(complete, stateless bool) sweepStage {
 	return sweepDone
 }
 
-// scanState is what the rows of one scan say about a lease.
 type scanState uint8
 
 const (
-	scanAbsent  scanState = iota // no row names it, which proves nothing
-	scanEnded                    // one proven row, whose sandbox is gone
-	scanUnique                   // one proven row
-	scanTainted                  // nobody can say which sandbox is its own. There is no way back
+	scanAbsent scanState = iota
+	scanEnded
+	scanUnique
+	scanTainted // nobody can say which sandbox is its own. There is no way back
 )
 
 type scanEvent uint8
 
 const (
 	rowProven scanEvent = iota
-	rowEnded            // proven, and gone
+	rowEnded
 	rowUnproven
-	copyKnown // from a lease, a receipt or an answer
+	copyKnown
 )
 
 type scanKey struct {
@@ -103,22 +98,20 @@ func (s scanState) after(ev scanEvent) scanState {
 	return scanTainted
 }
 
-// census is everything that one sweep knows about who has which sandbox.
 type census struct {
 	leases   map[string]scanState
-	signed   map[string][]provider.Sandbox // the proven rows, by lease
-	order    []string                      // of the leases in signed
-	owner    map[string]string             // remote ID of each unique row to the lease in its labels
-	banned   map[string]struct{}           // remote IDs that nobody may touch
-	carriers map[string][]string           // remote IDs that ever counted for a lease, by lease: rows, receipts and answers
-	hinted   map[string]struct{}           // leases that a row without a proof names, whose sandbox is gone
+	signed   map[string][]provider.Sandbox
+	order    []string
+	owner    map[string]string
+	banned   map[string]struct{}
+	carriers map[string][]string
+	hinted   map[string]struct{}
 }
 
 func newCensus() census {
 	return census{leases: map[string]scanState{}, signed: map[string][]provider.Sandbox{}, owner: map[string]string{}, banned: map[string]struct{}{}, carriers: map[string][]string{}, hinted: map[string]struct{}{}}
 }
 
-// see takes one row whose labels carry a valid proof.
 func (c *census) see(sb provider.Sandbox) {
 	id, ev := sb.Owner.Lease, rowProven
 	if sb.Phase == provider.PhaseGone {
@@ -132,7 +125,6 @@ func (c *census) see(sb provider.Sandbox) {
 	c.witness(id, sb.ID)
 }
 
-// distrust taints a lease because of a sandbox, which may have no ID.
 func (c *census) distrust(id, leaseID string, ev scanEvent) {
 	c.leases[leaseID] = c.leases[leaseID].after(ev)
 	if id != "" {
@@ -145,8 +137,6 @@ func (c *census) isBanned(id string) bool {
 	return banned
 }
 
-// witness notes a sandbox that has carried the proof of a lease, in whatever phase, or that
-// only named it and is gone.
 func (c *census) witness(leaseID, id string) {
 	if !slices.Contains(c.carriers[leaseID], id) {
 		c.carriers[leaseID] = append(c.carriers[leaseID], id)
@@ -174,31 +164,27 @@ func (c *census) rival(l lease.Lease, leaseID, id string) bool {
 	return slices.ContainsFunc(c.carriers[leaseID], func(other string) bool { return other != id })
 }
 
-// leaseView is what the reaper finds when it tries to take the lease of a row.
 type leaseView uint8
 
 const (
 	leaseUnasked leaseView = iota
-	leaseMissing           // another host has it
+	leaseMissing
 	leaseUnreadable
-	leaseBusy // a living process holds it
+	leaseBusy
 	leaseTaken
 )
 
-// rowFacts is all that counts for the sandbox of a unique row.
 type rowFacts struct {
-	copied    bool // another sandbox of the lease is known, or another row without a proof
+	copied    bool
 	removing  bool
 	unhealthy bool
 	expired   bool
 	stateless bool
 	view      leaseView
-	phase     lease.Phase // of a taken lease
-	idle      bool        // it was left alone for longer than a collect may take
+	phase     lease.Phase
+	idle      bool
 }
 
-// verdict decides about one row. The first reason that holds wins. No action means that the
-// answer depends on the lease.
 func (f rowFacts) verdict() (reapAction, string) {
 	switch {
 	case f.copied:
@@ -228,8 +214,6 @@ func (f rowFacts) verdict() (reapAction, string) {
 	return actKeep, "collect_grace"
 }
 
-// fate says why the sandbox of a lease without a process must go, or "" while a
-// collect may still come.
 func fate(p lease.Phase, expired, idle bool) string {
 	switch {
 	case expired:
@@ -244,28 +228,27 @@ func fate(p lease.Phase, expired, idle bool) string {
 	return ""
 }
 
-// localVerdict is what happens to a lease that no row has shown.
 type localVerdict uint8
 
 const (
-	localSkip    localVerdict = iota
-	localAstray               // its sandbox belongs to another lease by now
-	localAbandon              // it never had one
-	localQueue                // the cloud must say what became of its sandbox
+	localSkip localVerdict = iota
+	localAstray
+	localAbandon
+	localQueue
 )
 
 type localFacts struct {
 	phase     lease.Phase
-	named     bool // it knows its sandbox
-	elsewhere bool // a row shows that sandbox with the labels of another lease
+	named     bool
+	elsewhere bool
 	dry       bool
 	damaged   bool // some receipt can't be read, and it may be the one of this lease
-	young     bool // a create request may still turn into a sandbox
+	young     bool
 }
 
 func (f localFacts) verdict() localVerdict {
 	switch {
-	case f.phase.Terminal(): // it ended since the listing
+	case f.phase.Terminal():
 		return localSkip
 	case f.named && f.elsewhere:
 		return localAstray

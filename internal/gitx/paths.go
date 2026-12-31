@@ -6,8 +6,6 @@ import (
 	"unicode"
 )
 
-// SecretPaths lists the tracked paths that never leave the machine and never
-// come back in a patch. Both ends share it, so they can't drift apart.
 func SecretPaths() []string {
 	return []string{
 		".env", ".env.*", "!.env.example", "!.env.sample", "!.env.template", ".envrc",
@@ -19,11 +17,8 @@ func SecretPaths() []string {
 	}
 }
 
-// Rules matches repo paths and ignores case, like a macOS file system. Without a
-// slash a pattern means the last element, ** any number, and ! an exception.
 type Rules struct{ deny, allow []string }
 
-// NewRules compiles patterns.
 func NewRules(patterns ...string) Rules {
 	var r Rules
 	for _, p := range patterns {
@@ -36,7 +31,6 @@ func NewRules(patterns ...string) Rules {
 	return r
 }
 
-// Match returns the first pattern that covers name.
 func (r Rules) Match(name string) (string, bool) {
 	name = FoldCase(name)
 	excepted := false
@@ -84,7 +78,6 @@ func matchParts(pat, name []string) bool {
 	return len(name) == 0
 }
 
-// ValidPattern reports whether p can be compiled.
 func ValidPattern(p string) bool {
 	p = strings.TrimPrefix(p, "!")
 	if p == "" || strings.HasPrefix(p, "/") {
@@ -98,7 +91,6 @@ func ValidPattern(p string) bool {
 	return true
 }
 
-// FoldCase maps every letter to one representative of its case group.
 func FoldCase(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r < 0x80 {

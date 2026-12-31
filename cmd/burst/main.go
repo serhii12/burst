@@ -1,4 +1,3 @@
-// Command burst runs jobs in throwaway cloud sandboxes.
 package main
 
 import (
@@ -15,8 +14,6 @@ import (
 
 func main() { os.Exit(run()) }
 
-// run turns the first signal into a clean stop, and a later one into an abort of the
-// cleanup too. A reader that goes away only ever asks for the clean stop.
 func run() int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

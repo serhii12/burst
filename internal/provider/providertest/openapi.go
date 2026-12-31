@@ -18,10 +18,8 @@ var specs embed.FS
 
 type node = map[string]any
 
-// Spec is the slice of a vendor OpenAPI document that burst uses.
 type Spec struct{ doc node }
 
-// LoadSpec reads testdata/openapi/<name>.json.
 func LoadSpec(t testing.TB, name string) *Spec {
 	t.Helper()
 	raw, err := specs.ReadFile("testdata/openapi/" + name + ".json")
@@ -51,7 +49,6 @@ func (a *Spec) resolve(n node) node {
 	}
 }
 
-// operation finds the entry for a concrete path.
 func (a *Spec) operation(method, path string) (op node, params []node, vars map[string]string) {
 	best := ""
 	for tmpl := range obj(a.doc["paths"]) {
@@ -81,7 +78,6 @@ func (a *Spec) operation(method, path string) (op node, params []node, vars map[
 	return op, params, vars
 }
 
-// CheckRequest returns every way in which a request breaks the document.
 func (a *Spec) CheckRequest(r *http.Request, path string, body []byte) []string {
 	op, params, vars := a.operation(r.Method, path)
 	if op == nil {
@@ -131,7 +127,6 @@ func (a *Spec) CheckRequest(r *http.Request, path string, body []byte) []string 
 	return bad
 }
 
-// checkText checks a query, header or path value.
 func (a *Spec) checkText(name, v string, s node) []string {
 	if s["type"] == "integer" {
 		var n float64
@@ -146,8 +141,6 @@ func (a *Spec) checkText(name, v string, s node) []string {
 	return nil
 }
 
-// CheckReply returns the fields and types of a simulated reply that the
-// document doesn't know. Missing fields are fine: a test sends what it needs.
 func (a *Spec) CheckReply(method, path string, status int, body any) []string {
 	op, _, _ := a.operation(method, path)
 	replies := obj(op["responses"])
@@ -156,7 +149,7 @@ func (a *Spec) CheckReply(method, path string, status int, body any) []string {
 		rep = obj(replies["default"])
 	}
 	if rep == nil {
-		return nil // the client must cope with an undocumented status too
+		return nil
 	}
 	schema := obj(obj(obj(a.resolve(rep)["content"])["application/json"])["schema"])
 	if schema == nil {
@@ -168,8 +161,6 @@ func (a *Spec) CheckReply(method, path string, status int, body any) []string {
 	return a.check("reply", v, schema, false)
 }
 
-// fields collects the properties of s and of everything it is composed of. open
-// is true when s takes any other property.
 func (a *Spec) fields(s node, into node) (open bool) {
 	s = a.resolve(s)
 	maps.Copy(into, obj(s["properties"]))
@@ -207,7 +198,6 @@ func kindOf(v any) string {
 	return "object"
 }
 
-// check validates v. strict also wants the required properties.
 func (a *Spec) check(at string, v any, s node, strict bool) []string {
 	bad := a.checkOne(at, v, s, strict)
 	if m, ok := v.(node); ok {
@@ -319,7 +309,6 @@ func (a *Spec) checkOne(at string, v any, s node, strict bool) []string {
 	return bad
 }
 
-// Recorded is one request that a simulated cloud received.
 type Recorded struct {
 	Method, Path string
 	Query        url.Values
@@ -327,7 +316,6 @@ type Recorded struct {
 	Body         []byte
 }
 
-// JSON decodes the body.
 func (r Recorded) JSON() map[string]any {
 	var v map[string]any
 	json.Unmarshal(r.Body, &v)

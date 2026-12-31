@@ -10,56 +10,52 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// deletionState is how far one sandbox is on its way out. A run and a reap go by the same
-// states, whether a lease or a receipt remembers the sandbox.
 type deletionState uint8
 
 const (
-	delHidden   deletionState = iota // no scan shows it, so the cloud must say whose it is first
-	delDue                           // proven to be ours, and nobody has asked for its deletion
-	delFailing                       // each request so far has failed
-	delRunning                       // the cloud works on our request, only the proof is missing
-	delAwake                         // the cloud should work on it, but the last look showed it alive
-	delObserved                      // the cloud removes it, and no request of ours is known
+	delHidden deletionState = iota
+	delDue
+	delFailing
+	delRunning
+	delAwake
+	delObserved
 
-	delGone     // the first of the states that end a pass
-	delGivenUp  // the cloud has given our request up, so the next pass sends a new one
-	delIgnored  // it stayed alive until the end of the pass, so the next one asks again too
-	delBlocked  // the cloud neither goes on nor gives it up
-	delRefused  // no request was taken
-	delPending  // the cloud still works on it, or nobody knows
+	delGone
+	delGivenUp
+	delIgnored
+	delBlocked
+	delRefused
+	delPending
 	delDisputed // an answer named another sandbox, so nobody touches either of them
-	delUntried  // its turn never came
+	delUntried
 )
 
 func (s deletionState) ended() bool { return s >= delGone }
 
-// deletionEvent is what one request, one look or the clock says about a deletion.
 type deletionEvent uint8
 
 const (
-	evProven  deletionEvent = iota // it's ours, and there is a reason to delete it
-	evAskGone                      // the evAsk events answer a request
+	evProven deletionEvent = iota
+	evAskGone
 	evAskTaken
 	evAskFailed
-	evLookGone // the evLook events answer a question
+	evLookGone
 	evLookRunning
 	evLookAwake
-	evLookSilent  // nothing that helps now, maybe later
-	evLookFailed  // the operation will never finish
-	evLookRefused // any other error
-	evForeign     // an answer about another sandbox
+	evLookSilent
+	evLookFailed
+	evLookRefused
+	evForeign
 	evTimeUp
 )
 
-// deletionNote is what has to be on the disk after a step.
 type deletionNote uint8
 
 const (
 	noteNothing deletionNote = iota
 	noteRuns
-	noteForget  // drop the operation, or each pass would ask about it again
-	noteStalled // keep it
+	noteForget // drop the operation, or each pass would ask about it again
+	noteStalled
 	noteRefused
 	noteGone
 )
@@ -72,16 +68,15 @@ type deletionKey struct {
 type deletionStep struct {
 	next  deletionState
 	note  deletionNote
-	proof lease.Evidence // of delGone
+	proof lease.Evidence
 }
 
-// after is the whole life of a deletion. A pair that isn't here changes nothing, so a doubt
-// never counts as a proof.
+// A pair that isn't here changes nothing, so a doubt never counts as a proof.
 func (s deletionState) after(ev deletionEvent) deletionStep {
 	switch (deletionKey{s, ev}) {
 	case deletionKey{delHidden, evProven}:
 		return deletionStep{next: delDue}
-	case deletionKey{delHidden, evLookGone}, // nobody here has asked for that
+	case deletionKey{delHidden, evLookGone},
 		deletionKey{delDue, evLookGone},
 		deletionKey{delObserved, evLookGone}:
 		return deletionStep{next: delGone, note: noteGone, proof: lease.EvidenceNotFound}
@@ -145,7 +140,6 @@ func (s deletionState) after(ev deletionEvent) deletionStep {
 	return deletionStep{next: s}
 }
 
-// askEvent reads the answer to a delete request.
 func askEvent(obs provider.Observation, err error) deletionEvent {
 	switch {
 	case errors.Is(err, errForeign):
@@ -158,8 +152,6 @@ func askEvent(obs provider.Observation, err error) deletionEvent {
 	return evAskTaken
 }
 
-// lookEvent reads the answer to a question about a deletion. late says that the question ran
-// out of time. Only the state knows whether a request of burst is behind the deletion.
 func lookEvent(obs provider.Observation, err error, late bool) deletionEvent {
 	switch {
 	case err == nil && obs.Phase == provider.PhaseGone:
@@ -178,15 +170,13 @@ func lookEvent(obs provider.Observation, err error, late bool) deletionEvent {
 	return evLookAwake
 }
 
-// intend puts a deletion on the disk before the cloud hears of it.
+// The disk must know of the deletion before the cloud does.
 func (e *Engine) intend(h *lease.Held, work lease.Work) error {
 	err := h.Apply(lease.DeletionBegins{Work: work})
 	e.emit("deleting", h.Lease(), "")
 	return err
 }
 
-// record writes a step into the lease of the sandbox. It adds the begin of the deletion if the
-// disk has refused that, or if only a receipt knew of the request.
 func record(h *lease.Held, at deletionStep, op string, cause error, work lease.Work) error {
 	if at.note == noteNothing {
 		return nil
@@ -207,13 +197,12 @@ func record(h *lease.Held, at deletionStep, op string, cause error, work lease.W
 	return h.Apply(lease.DeletionProven{Evidence: at.proof, Work: work})
 }
 
-// remove deletes the sandbox of a held lease and waits for the proof, all within
-// ctx. A local disk error never stops the delete, a missing claim does.
+// A local disk error never stops the delete, a missing claim does.
 func (e *Engine) remove(ctx context.Context, h *lease.Held, p provider.Provider, c claim, work lease.Work) error {
 	if c == unproven {
 		return errForeign
 	}
-	_ = e.intend(h, work) // record repeats it
+	_ = e.intend(h, work)
 	if c == absent {
 		return record(h, delDue.after(evLookGone), "", nil, work)
 	}
@@ -228,7 +217,7 @@ func (e *Engine) remove(ctx context.Context, h *lease.Held, p provider.Provider,
 	}
 	diskErr := record(h, at, obs.Ref.DeleteOp, err, work)
 	if at.next == delRunning {
-		if at, err = confirm(ctx, p, obs.Ref, confirmLimit); at.note != noteNothing { // it repeats all that the disk may lack
+		if at, err = confirm(ctx, p, obs.Ref, confirmLimit); at.note != noteNothing {
 			diskErr = record(h, at, "", err, work)
 		}
 	}
@@ -238,8 +227,6 @@ func (e *Engine) remove(ctx context.Context, h *lease.Held, p provider.Provider,
 	return errors.Join(err, diskErr)
 }
 
-// deleteOnce asks for the deletion of one sandbox, with some patience for a cloud
-// that is away. After the end of ctx it sends nothing.
 func deleteOnce(ctx context.Context, p provider.Provider, ref provider.Ref, key string) (provider.Observation, error) {
 	ctx, cancel := context.WithTimeout(ctx, cleanupLimit)
 	defer cancel()
@@ -257,12 +244,10 @@ func deleteOnce(ctx context.Context, p provider.Provider, ref provider.Ref, key 
 	}
 }
 
-// confirm waits for the proof of a deletion that runs. Without it the answer is errRemoving,
-// which is a debt and no success.
 func confirm(ctx context.Context, p provider.Provider, ref provider.Ref, patience time.Duration) (deletionStep, error) {
 	ctx, cancel := context.WithTimeout(ctx, patience)
 	defer cancel()
-	state, pause := delRunning, time.Duration(0) // that the cloud asked for, never cut short
+	state, pause := delRunning, time.Duration(0)
 	for wait := 250 * time.Millisecond; ; wait = min(wait*2, 3*time.Second) {
 		if sleep(ctx, max(wait, pause)) != nil {
 			return state.after(evTimeUp), errRemoving

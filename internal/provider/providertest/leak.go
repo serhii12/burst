@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-// Main runs the tests of one package and fails when a goroutine of this module
-// is still alive after them.
 func Main(m *testing.M) {
 	code := m.Run()
 	if code == 0 {

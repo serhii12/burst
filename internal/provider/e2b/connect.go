@@ -17,39 +17,36 @@ import (
 )
 
 const (
-	frameMax   = 1 << 20  // of one message, more than envd puts into one
-	trailerMax = 64 << 10 // of the last frame
-	streamMax  = 16 << 20 // of the whole reply
-	maxFrames  = 65536    // with the ones that only keep the connection open
+	frameMax   = 1 << 20
+	trailerMax = 64 << 10
+	streamMax  = 16 << 20
+	maxFrames  = 65536
 
 	headSize    = 5 // one byte of flags and the length
 	flagMessage = 0x00
 	flagTrailer = 0x02
 
-	codeUnknown     = "unknown_connect_error" // for each code that the protocol doesn't have
+	codeUnknown     = "unknown_connect_error"
 	codeTimedOut    = "timed_out"
 	codeUnavailable = "unavailable" // a word of the protocol, sent when the guest is out of reach
 )
 
-// execStage is how far the reply to one command has come.
 type execStage uint8
 
 const (
-	stOpen     execStage = iota // nothing has started
-	stRunning                   // the process has a number
-	stEnded                     // it has ended, the trailer is missing
-	stSealed                    // the trailer says that all is well, the end of the reply is missing
-	stDone                      // the only stage with an exit code
-	stFailed                    // the trailer has an error
-	stOverflow                  // more output than a command may have
-	stBroken                    // the reply broke off
-	stBad                       // the reply breaks the protocol
+	stOpen execStage = iota
+	stRunning
+	stEnded
+	stSealed
+	stDone
+	stFailed
+	stOverflow
+	stBroken
+	stBad
 )
 
-// terminal is false for a number that is no stage, so that after can turn it into stBad.
 func (s execStage) terminal() bool { return s >= stDone && s <= stBad }
 
-// execEvent is what one frame, or the end of the reply, says.
 type execEvent uint8
 
 const (
@@ -70,8 +67,7 @@ type execKey struct {
 	event execEvent
 }
 
-// after is the whole protocol. Only start, end, a good trailer and a clean end of the reply,
-// in this order, lead to stDone. A pair that isn't here breaks the protocol.
+// Only start, end, a good trailer and a clean end of the reply, in this order, lead to stDone.
 func (s execStage) after(ev execEvent) execStage {
 	if s.terminal() {
 		return s
@@ -110,18 +106,16 @@ func (s execStage) after(ev execEvent) execStage {
 	}
 }
 
-// execMachine is one reply with all that it has said so far.
 type execMachine struct {
 	stage  execStage
 	stdout []byte
-	stderr []byte // the tail alone
-	exited bool   // false for a process that a signal ended
+	stderr []byte
+	exited bool
 	code   int32
-	failed string // the code in the trailer, one of knownCode
-	early  bool   // the trailer came before any process
+	failed string
+	early  bool
 }
 
-// readExecStream reads the reply to one command. size is its declared length, or -1.
 func readExecStream(r io.Reader, size int64) (provider.ExecResult, error) {
 	in, m := frames{r: r, size: size}, execMachine{}
 	for !m.stage.terminal() {
@@ -129,7 +123,7 @@ func readExecStream(r io.Reader, size int64) (provider.ExecResult, error) {
 		if payload != nil {
 			ev = m.read(flags, payload)
 		}
-		if ev == evTrailerErr && m.stage == stOpen { // it may prove that nothing ran
+		if ev == evTrailerErr && m.stage == stOpen {
 			ev = in.last(ev)
 		}
 		m.stage = m.stage.after(ev)
@@ -137,7 +131,6 @@ func readExecStream(r io.Reader, size int64) (provider.ExecResult, error) {
 	return m.verdict()
 }
 
-// frames cuts a reply into its frames and counts what it has cost.
 type frames struct {
 	r     io.Reader
 	size  int64
@@ -145,8 +138,7 @@ type frames struct {
 	count int
 }
 
-// next returns the payload of a frame, or nil and what came instead of one. It judges the
-// head before it makes room for the rest.
+// The head is judged before there is room for the rest.
 func (f *frames) next() (flags byte, payload []byte, ev execEvent) {
 	var head [headSize]byte
 	switch n, err := fill(f.r, head[:]); {
@@ -173,8 +165,6 @@ func (f *frames) next() (flags byte, payload []byte, ev execEvent) {
 	return flags, payload, 0
 }
 
-// last returns ev, the event of the frame before, when the reply ends cleanly right after it.
-// Else it returns what broke the end.
 func (f *frames) last(ev execEvent) execEvent {
 	switch _, payload, rest := f.next(); {
 	case payload != nil:
@@ -194,12 +184,11 @@ func fill(r io.Reader, buf []byte) (n int, err error) {
 		n += got
 	}
 	if n == len(buf) && errors.Is(err, io.EOF) {
-		err = nil // the next read finds the end again
+		err = nil
 	}
 	return n, err
 }
 
-// decode reads one JSON object that has no field but the ones of into.
 func decode[T any](raw []byte, into *T) bool {
 	if !bytes.HasPrefix(bytes.TrimLeft(raw, " \t\r\n"), []byte("{")) {
 		return false
@@ -209,12 +198,10 @@ func decode[T any](raw []byte, into *T) bool {
 	return dec.Decode(into) == nil
 }
 
-// sent tells a field that is there, also as null, from one that is missing.
 func sent(raw json.RawMessage) bool { return len(raw) > 0 }
 
 func null(raw json.RawMessage) bool { return string(raw) == "null" }
 
-// read takes one frame and says what it was.
 func (m *execMachine) read(flags byte, payload []byte) execEvent {
 	if !utf8.Valid(payload) || httpx.Unambiguous(payload) != nil {
 		return evMalformed
@@ -257,8 +244,6 @@ func (m *execMachine) read(flags byte, payload []byte) execEvent {
 	return evKeepalive
 }
 
-// data takes one piece of output. A terminal has a field of its own, which no command of
-// burst can fill.
 func (m *execMachine) data(raw json.RawMessage) execEvent {
 	var d struct {
 		Stdout json.RawMessage `json:"stdout"`
@@ -306,8 +291,7 @@ func (m *execMachine) end(raw json.RawMessage) execEvent {
 	return evEnd
 }
 
-// trailer takes the last frame. The text of an error can quote anything, and so can a code
-// that the protocol doesn't have. Only a known code is kept.
+// The text of an error can quote anything, and so can an unknown code. Only a known code is kept.
 func (m *execMachine) trailer(payload []byte) execEvent {
 	var t struct {
 		Error    json.RawMessage `json:"error"`
@@ -331,7 +315,6 @@ func (m *execMachine) trailer(payload []byte) execEvent {
 	return evTrailerErr
 }
 
-// knownCode returns a code of the Connect protocol as it is, and one fixed word for the rest.
 func knownCode(code string) string {
 	switch code {
 	case "canceled", "unknown", "invalid_argument", "deadline_exceeded", "not_found", "already_exists", "permission_denied", "resource_exhausted",
@@ -341,8 +324,6 @@ func knownCode(code string) string {
 	return codeUnknown
 }
 
-// verdict turns the last stage into the result of the command. The cloud did answer, so its
-// status stays in each fault, and none of them counts as an outage.
 func (m *execMachine) verdict() (provider.ExecResult, error) {
 	f := &provider.Fault{Kind: provider.FaultRetryable, Effect: provider.EffectUncertain, Provider: name, Op: "exec", Status: http.StatusOK}
 	switch m.stage {
@@ -363,7 +344,6 @@ func (m *execMachine) verdict() (provider.ExecResult, error) {
 	return provider.ExecResult{}, f
 }
 
-// refused reads the code of a trailer. Before any process, some codes prove that none ran.
 func (m *execMachine) refused(f *provider.Fault) {
 	f.Code = m.failed
 	switch {
@@ -381,7 +361,6 @@ func (m *execMachine) refused(f *provider.Fault) {
 	}
 }
 
-// startFrame is the request for one command. It brings no variable and no input along.
 func startFrame(script string) ([]byte, error) {
 	type process struct {
 		Cmd  string   `json:"cmd"`

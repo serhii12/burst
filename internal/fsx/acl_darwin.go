@@ -27,8 +27,7 @@ const (
 	filesecNoACL         = 0xffffffff
 )
 
-// checkACL refuses f when it carries an access control entry. It fails closed:
-// an answer it can't read counts as an ACL.
+// It fails closed: an answer it can't read counts as an ACL.
 func checkACL(f *os.File, name string) error {
 	list := attrList{bitmapCount: attrBitMapCount, common: attrExtendedSecurity}
 	buf := make([]byte, 16<<10)
@@ -60,7 +59,6 @@ func checkACL(f *os.File, name string) error {
 	return nil
 }
 
-// FileSystem returns the file system name of path and whether it is local.
 func FileSystem(path string) (string, bool, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {

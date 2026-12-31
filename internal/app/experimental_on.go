@@ -31,8 +31,7 @@ type e2bOptions struct {
 	DNS        []string `json:"dns"`
 }
 
-// experimental builds an Adapter behind -tags experimental_adapters. Options reject duplicate
-// keys so a second value can't quietly reopen a closed network.
+// Options reject duplicate keys, so a second value can't quietly reopen a closed network.
 func experimental(p part, raw json.RawMessage) (provider.Provider, guestOptions, error) {
 	switch p.account.Provider {
 	case "boxd":
@@ -67,7 +66,6 @@ func experimental(p part, raw json.RawMessage) (provider.Provider, guestOptions,
 	return nil, guestOptions{}, fmt.Errorf("provider %q is unknown, want heaven, boat, instabox, agent37, boxd or e2b", p.account.Provider)
 }
 
-// experimentalFix names the page on which a person repairs an account.
 func experimentalFix(cloud string, kind provider.FaultKind) (text, page string) {
 	switch cloud {
 	case "boxd":
@@ -100,7 +98,7 @@ func experimentalClockHost(cloud, baseURL string) string {
 		if err != nil {
 			return ""
 		}
-		return "https://" + net.JoinHostPort(host, cmp.Or(port, "9443")) // where its calls live too
+		return "https://" + net.JoinHostPort(host, cmp.Or(port, "9443"))
 	case "e2b":
 		return "https://api.e2b.app"
 	}

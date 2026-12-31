@@ -5,7 +5,6 @@ import (
 	"fmt"
 )
 
-// Phase is the local state of a lease. The empty value is unknown.
 type Phase string
 
 const (
@@ -19,10 +18,8 @@ const (
 	Abandoned  Phase = "abandoned"
 )
 
-// Terminal reports whether nothing remote can remain.
 func (p Phase) Terminal() bool { return p == Deleted || p == Abandoned }
 
-// Outcome is how the work ended. It says nothing about cleanup.
 type Outcome string
 
 const (
@@ -37,7 +34,6 @@ const (
 	OutcomePatchRejected Outcome = "patch_rejected"
 )
 
-// Cleanup is how the deletion stands. It says nothing about the work.
 type Cleanup string
 
 const (
@@ -48,7 +44,6 @@ const (
 	CleanupBlocked   Cleanup = "blocked"
 )
 
-// Evidence says why cleanup counts as confirmed.
 type Evidence string
 
 const (
@@ -58,7 +53,6 @@ const (
 	EvidenceNeverExists Evidence = "abandoned_uncreated"
 )
 
-// Next reports whether a lease may go from one phase to another.
 func Next(from, to Phase) error {
 	ok := false
 	switch from {
@@ -81,7 +75,6 @@ func Next(from, to Phase) error {
 	return nil
 }
 
-// enter changes the phase and what always goes with it.
 func (l Lease) enter(to Phase) (Lease, error) {
 	if err := Next(l.Phase, to); err != nil {
 		return l, err
@@ -98,13 +91,10 @@ func (l Lease) enter(to Phase) (Lease, error) {
 	return l, nil
 }
 
-// Event is one thing that happens to a lease. The types below are all of them.
 type Event interface {
 	step(l Lease) (Lease, error)
 }
 
-// Step returns l as it stands after ev. It refuses an event that doesn't fit the phase, and
-// one that would leave a state behind which Validate refuses.
 func Step(l Lease, ev Event) (Lease, error) {
 	next, err := ev.step(l)
 	if err == nil {
@@ -120,17 +110,13 @@ func misfit(l Lease, format string, args ...any) error {
 	return fmt.Errorf("%w: in phase %q, %s", ErrTransition, l.Phase, fmt.Sprintf(format, args...))
 }
 
-// Work is how a job ended. Without an Outcome it says nothing, and changes nothing.
 type Work struct {
-	Outcome Outcome
-	Exit    *int
-	Detail  string
-	// Unreviewed says that Outcome refuses good work, only because no review of its patch has
-	// ended yet.
+	Outcome    Outcome
+	Exit       *int
+	Detail     string
 	Unreviewed bool
 }
 
-// Work returns how the job of l ended.
 func (l Lease) Work() Work { return Work{l.Outcome, l.Exit, l.Detail, l.Unreviewed} }
 
 func (l Lease) with(w Work) Lease {
@@ -149,7 +135,6 @@ func (l Lease) guarded() Lease {
 	return l
 }
 
-// CreateBegins comes before the create request.
 type CreateBegins struct {
 	Attempt int
 	Key     string
@@ -161,11 +146,10 @@ func (e CreateBegins) step(l Lease) (Lease, error) {
 	return l, err
 }
 
-// RemoteNamed stores what the cloud calls the sandbox. A lease never changes its sandbox,
-// because it would forget the first one.
+// A lease never changes its sandbox, because it would forget the first one.
 type RemoteNamed struct {
 	ID       string
-	CreateOp string // of a create that still runs
+	CreateOp string
 }
 
 func (e RemoteNamed) step(l Lease) (Lease, error) {
@@ -186,7 +170,6 @@ func (e RemoteNamed) step(l Lease) (Lease, error) {
 	return l, nil
 }
 
-// BootEnds says that the sandbox is up and proven to be ours.
 type BootEnds struct{ WorkDir string }
 
 func (e BootEnds) step(l Lease) (Lease, error) {
@@ -195,7 +178,6 @@ func (e BootEnds) step(l Lease) (Lease, error) {
 	return l, err
 }
 
-// JobBegins comes before the job. From here on it may have run.
 type JobBegins struct{ MaxLog int64 }
 
 func (e JobBegins) step(l Lease) (Lease, error) {
@@ -204,7 +186,6 @@ func (e JobBegins) step(l Lease) (Lease, error) {
 	return l, err
 }
 
-// JobEnds comes before the collection, so that a crash can't forget how the work ended.
 type JobEnds struct{ Work Work }
 
 func (e JobEnds) step(l Lease) (Lease, error) {
@@ -215,8 +196,8 @@ func (e JobEnds) step(l Lease) (Lease, error) {
 	return l.with(e.Work), err
 }
 
-// PatchReceived says that the patch file is here and complete. The verdict on another patch
-// says nothing about this one, and without a verdict good work isn't ok yet.
+// The verdict on another patch says nothing about this one, and without a verdict good work isn't
+// ok yet.
 type PatchReceived struct {
 	SHA256 string
 	Bytes  int64
@@ -234,8 +215,6 @@ func (e PatchReceived) step(l Lease) (Lease, error) {
 	return l.with(e.Work).guarded(), nil
 }
 
-// OutcomeKnown stores the end of the work without any other step. A finished lease takes
-// an outcome only once, and after that only a review can change it.
 type OutcomeKnown struct{ Work Work }
 
 func (e OutcomeKnown) step(l Lease) (Lease, error) {
@@ -245,8 +224,6 @@ func (e OutcomeKnown) step(l Lease) (Lease, error) {
 	return l.with(e.Work), nil
 }
 
-// ReviewEnds stores the verdict on the patch. Without one, Unreviewed says that only the
-// review broke, after work that went well.
 type ReviewEnds struct {
 	Verdict    string
 	Outcome    Outcome
@@ -262,7 +239,6 @@ func (e ReviewEnds) step(l Lease) (Lease, error) {
 	return l, nil
 }
 
-// DeletionBegins comes before the delete request. Doing it twice is fine.
 type DeletionBegins struct{ Work Work }
 
 func (e DeletionBegins) step(l Lease) (Lease, error) {
@@ -276,7 +252,6 @@ func (e DeletionBegins) step(l Lease) (Lease, error) {
 	return l.with(e.Work), err
 }
 
-// DeletionRuns says that the cloud works on the deletion. Some clouds name an operation.
 type DeletionRuns struct{ Op string }
 
 func (e DeletionRuns) step(l Lease) (Lease, error) {
@@ -287,10 +262,9 @@ func (e DeletionRuns) step(l Lease) (Lease, error) {
 	return l, nil
 }
 
-// DeletionBlocked says that the deletion doesn't go on. Forget drops an operation that will
-// never finish, so that the next pass sends a new request.
+// Forget drops an operation that will never finish, so that the next pass sends a new request.
 type DeletionBlocked struct {
-	Detail string // empty leaves the old one
+	Detail string
 	Forget bool
 }
 
@@ -308,7 +282,6 @@ func (e DeletionBlocked) step(l Lease) (Lease, error) {
 	return l, nil
 }
 
-// DeletionProven ends a lease whose sandbox is surely gone.
 type DeletionProven struct {
 	Evidence Evidence
 	Work     Work
@@ -323,7 +296,6 @@ func (e DeletionProven) step(l Lease) (Lease, error) {
 	return l.with(e.Work), err
 }
 
-// NothingCreated ends a lease that never had a sandbox.
 type NothingCreated struct{ Work Work }
 
 func (e NothingCreated) step(l Lease) (Lease, error) {
@@ -331,9 +303,8 @@ func (e NothingCreated) step(l Lease) (Lease, error) {
 	return l.with(e.Work), err
 }
 
-// Validate reports why no lease can be in the state of l, whatever has happened to it.
 func (l Lease) Validate() error {
-	var cleanup, sandbox, proof bool // whether each of them fits the phase
+	var cleanup, sandbox, proof bool
 	switch l.Phase {
 	case Reserved:
 		cleanup, sandbox, proof = l.Cleanup == CleanupNone, l.RemoteID == "", l.Evidence == ""

@@ -7,8 +7,6 @@ import (
 	"strings"
 )
 
-// Origin reads "https://host" or "https://host:port" and nothing looser, because a key goes
-// to that host. The host comes back in lower case and without brackets, a missing port as "".
 func Origin(s string) (host, port string, err error) {
 	bad := errors.New(`want "https://host" or "https://host:port" and nothing else`)
 	rest, ok := strings.CutPrefix(s, "https://")
@@ -35,7 +33,6 @@ func Origin(s string) (host, port string, err error) {
 	return host, port, nil
 }
 
-// cutPort splits at the last colon that isn't inside of brackets.
 func cutPort(s string) (host, port string, found bool) {
 	if i := strings.LastIndexByte(s, ':'); i > strings.LastIndexByte(s, ']') {
 		return s[:i], s[i+1:], true
@@ -43,8 +40,7 @@ func cutPort(s string) (host, port string, found bool) {
 	return s, "", false
 }
 
-// hostName accepts a DNS name or an IPv4 address. A name that ends in a number is neither,
-// although some resolvers read it as an address.
+// A name that ends in a number is refused, because some resolvers read it as an address.
 func hostName(s string) bool {
 	labels := strings.Split(s, ".")
 	for _, l := range labels {

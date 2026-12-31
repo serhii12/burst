@@ -18,8 +18,7 @@ type Cursor struct {
 	sent bool
 }
 
-// UnmarshalJSON implements json.Unmarshaler. An empty string is no cursor and no
-// clear end either.
+// An empty string is no cursor and no clear end either.
 func (c *Cursor) UnmarshalJSON(b []byte) error {
 	*c = Cursor{sent: true}
 	if string(b) == "null" {
@@ -34,15 +33,11 @@ func (c *Cursor) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// Pages follows the cursors of one list and refuses to call it complete without
-// a clear word of the cloud.
 type Pages struct {
 	Provider string
 	seen     map[string]bool
 }
 
-// After judges a page. rows says whether the reply had its list of sandboxes. It
-// returns the next cursor, or "" after the last page.
 func (p *Pages) After(c Cursor, rows bool) (string, error) {
 	switch {
 	case !rows || !c.sent:
@@ -63,7 +58,6 @@ func (p *Pages) After(c Cursor, rows bool) (string, error) {
 // lets the last of two equal names win, so a second one hides the first.
 type Keys map[string]bool
 
-// Add takes the next name and refuses one that is there already.
 func (k Keys) Add(name string) error { return k.exact(fold(name)) }
 
 func (k Keys) exact(name string) error {
@@ -86,10 +80,8 @@ func fold(name string) string {
 	}, name)
 }
 
-const maxDepth = 64 // of nested values, far more than any reply needs
+const maxDepth = 64
 
-// Unambiguous accepts raw only when it is one JSON value and no object in it, at
-// any depth, has the same name twice.
 func Unambiguous(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber() // a huge number is no reason to refuse a reply
@@ -102,7 +94,7 @@ func Unambiguous(raw []byte) error {
 	return nil
 }
 
-// distinct reads one value. In labels of the user, "Env" and "env" are two names.
+// In labels of the user, "Env" and "env" are two names.
 func distinct(dec *json.Decoder, labels bool, depth int) error {
 	tok, err := dec.Token()
 	if err != nil {
@@ -123,7 +115,7 @@ func distinct(dec *json.Decoder, labels bool, depth int) error {
 			if err != nil {
 				return err
 			}
-			name, _ = key.(string) // the decoder gives nothing else here
+			name, _ = key.(string)
 			add := names.Add
 			if labels {
 				add = names.exact
@@ -136,11 +128,10 @@ func distinct(dec *json.Decoder, labels bool, depth int) error {
 			return err
 		}
 	}
-	_, err = dec.Token() // the end of the object or the list
+	_, err = dec.Token()
 	return err
 }
 
-// Broken builds the fault for a list that may miss a sandbox.
 func (p *Pages) Broken(code, text string) error {
 	return &provider.Fault{Provider: p.Provider, Op: "list", Code: code, Err: errors.New(text)}
 }

@@ -10,7 +10,6 @@ import (
 	"unsafe"
 )
 
-// checkACL refuses f when it carries a POSIX ACL.
 func checkACL(f *os.File, name string) error {
 	buf := make([]byte, 64<<10)
 	// SAFETY: buf outlives the call, and the kernel writes at most len(buf) bytes.
@@ -31,7 +30,6 @@ func checkACL(f *os.File, name string) error {
 	return nil
 }
 
-// FileSystem returns the file system name of path and whether it is local.
 func FileSystem(path string) (string, bool, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {

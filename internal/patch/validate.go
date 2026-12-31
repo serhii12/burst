@@ -14,14 +14,11 @@ import (
 
 const maxLine = 128 << 10
 
-// refusal is a patch that stage 1 stops before Git sees it.
 type refusal struct{ rule, detail string }
 
-// Error implements error.
 func (r *refusal) Error() string { return r.rule + ": " + r.detail }
 
-// validate accepts exactly what the guest Export writes. It checks every size
-// that binary data declares, so nothing can inflate by surprise later.
+// Every size that binary data declares is checked, so nothing can inflate by surprise later.
 func validate(r io.Reader, pol Policy) error {
 	v := &validator{in: bufio.NewReaderSize(r, maxLine+1), pol: pol}
 	for {
@@ -38,7 +35,6 @@ func validate(r io.Reader, pol Policy) error {
 	}
 }
 
-// parseState is what the validator has just read of a file in the patch.
 type parseState uint8
 
 const (
@@ -51,7 +47,6 @@ const (
 	parseDone
 )
 
-// lineToken is the kind of a line between two bodies. The end of the patch is one too.
 type lineToken uint8
 
 const (
@@ -71,8 +66,6 @@ type parseKey struct {
 	token lineToken
 }
 
-// nextParse is the whole grammar of a patch. What isn't here is refused, so a file has either
-// hunks below both of its paths, or one binary body, or nothing but its header.
 func nextParse(from parseState, tok lineToken) (parseState, bool) {
 	switch (parseKey{from, tok}) {
 	case parseKey{parseStart, tokDiffGit},
@@ -152,7 +145,6 @@ func (v *validator) next() ([]byte, error) {
 	return line[:len(line)-1], nil
 }
 
-// enter follows the grammar by one token, or says why it can't.
 func (v *validator) enter(tok lineToken) error {
 	next, ok := nextParse(v.state, tok)
 	if ok {
@@ -177,7 +169,6 @@ func (v *validator) enter(tok lineToken) error {
 	return v.refuse("malformed_patch", "unexpected header")
 }
 
-// header reads one line between two bodies, and the body that it announces.
 func (v *validator) header(line []byte) error {
 	tok := tokenOf(line)
 	if err := v.enter(tok); err != nil {
@@ -199,7 +190,6 @@ func (v *validator) header(line []byte) error {
 	return nil
 }
 
-// hunk consumes exactly the lines that the hunk header announces.
 func (v *validator) hunk(line []byte) error {
 	head, _, ok := strings.Cut(strings.TrimPrefix(string(line), "@@ -"), " @@")
 	from, to, ok2 := strings.Cut(head, " +")
@@ -255,7 +245,6 @@ func count(s string) (int, bool) {
 	return int(c), err == nil
 }
 
-// binary checks the forward block and the optional reverse block.
 func (v *validator) binary() error {
 	for block := range 2 {
 		if block == 1 {
@@ -343,7 +332,6 @@ func (v *validator) block(delta bool) error {
 	return v.grow(int64(target))
 }
 
-// base85 decodes one line of a Git binary patch.
 func base85(line []byte) ([]byte, bool) {
 	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
 	var n int

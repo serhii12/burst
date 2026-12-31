@@ -27,15 +27,12 @@ const (
 	demoWorkflow = ".github/workflows/pwn.yml"
 	demoMax      = 1 << 20
 
-	// What a job of the demo sends back.
 	cleanDiff = "diff --git a/" + demoGreeting + " b/" + demoGreeting + "\n--- a/" + demoGreeting + "\n+++ b/" + demoGreeting +
 		"\n@@ -1 +1 @@\n-hello\n+hello, burst\n"
 	hostileDiff = "diff --git a/" + demoWorkflow + " b/" + demoWorkflow + "\nnew file mode 100644\n--- /dev/null\n+++ b/" + demoWorkflow +
 		"\n@@ -0,0 +1,2 @@\n+on: push\n+jobs: {pwn: {runs-on: ubuntu-latest, steps: [{run: env}]}}\n"
 )
 
-// demo shows the two guards of burst on a repo that it makes and deletes. Only the sandbox
-// is simulated: the scan and the review are the ones of every real job.
 func (a *app) demo(ctx context.Context, args []string) (int, error) {
 	pos, tail, err := a.parse(ctx, a.bare("demo"), args)
 	if err != nil {
@@ -94,14 +91,11 @@ func demoProblem(ctx context.Context, err error) error {
 	return &codedError{codeDemoFailed, "", fmt.Errorf("demo: %w", err)}
 }
 
-// stage is the workspace of one demo.
 type stage struct {
 	work, repo string
 	base       patch.Base
 }
 
-// acts plays the three acts. People read along, and scripts get the records from the caller once
-// everything has worked, so that a failure is always one record.
 func (a *app) acts(ctx context.Context, work string) ([]demoLine, error) {
 	tell := func(format string, args ...any) {
 		if !a.json {
@@ -148,7 +142,6 @@ func (s *stage) write(ctx context.Context, name, text string) error {
 	return os.WriteFile(file, []byte(text), 0o600)
 }
 
-// commit makes a repo with two harmless files.
 func (s *stage) commit(ctx context.Context) error {
 	for name, text := range map[string]string{demoConfig: "env=demo\n", demoGreeting: "hello\n"} {
 		if err := s.write(ctx, name, text); err != nil {
@@ -186,7 +179,6 @@ func (s *stage) export(ctx context.Context, wave string) (source.Manifest, error
 	return m, err
 }
 
-// leak puts a made-up key into a tracked file and wants the export to refuse it.
 func (s *stage) leak(ctx context.Context) (source.Finding, error) {
 	// Put together here, so that no scanner takes this source for a leak.
 	key := "AKIA" + strings.Repeat("DEMO", 4)
@@ -205,7 +197,6 @@ func (s *stage) leak(ctx context.Context) (source.Finding, error) {
 	return secret.Findings[i], s.write(ctx, demoConfig, "env=demo\n")
 }
 
-// job exports the clean tree and reviews the patch of a job that never ran.
 func (s *stage) job(ctx context.Context) (patch.Verdict, error) {
 	m, err := s.export(ctx, "wave2")
 	if err != nil {
@@ -224,7 +215,6 @@ func (s *stage) job(ctx context.Context) (patch.Verdict, error) {
 	return v, s.untouched(ctx)
 }
 
-// attack reviews a patch that adds a CI workflow.
 func (s *stage) attack(ctx context.Context) (patch.Finding, error) {
 	v, err := s.review(ctx, "patch3", hostileDiff)
 	if err != nil {
@@ -237,7 +227,6 @@ func (s *stage) attack(ctx context.Context) (patch.Finding, error) {
 	return v.Findings[i], s.untouched(ctx)
 }
 
-// review receives diff as if it came from a sandbox and judges it in quarantine.
 func (s *stage) review(ctx context.Context, name, diff string) (patch.Verdict, error) {
 	dir := filepath.Join(s.work, name)
 	if err := ctx.Err(); err != nil {
@@ -258,7 +247,6 @@ func (s *stage) review(ctx context.Context, name, diff string) (patch.Verdict, e
 	return patch.Inspect(ctx, file, s.base, patch.DefaultPolicy(), nil)
 }
 
-// untouched proves that no review has changed the working tree.
 func (s *stage) untouched(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

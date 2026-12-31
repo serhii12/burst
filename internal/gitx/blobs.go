@@ -9,8 +9,6 @@ import (
 	"strings"
 )
 
-// EachBlob streams blobs through one git process, in order. visit reads exactly
-// the content of blob i. The process has ended when EachBlob returns.
 func (g *Git) EachBlob(ctx context.Context, oids []string, visit func(i int, size int64, r io.Reader) error) (err error) {
 	if len(oids) == 0 {
 		return nil

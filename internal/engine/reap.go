@@ -17,50 +17,44 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// ReapOptions tunes one sweep.
 type ReapOptions struct {
-	// Stateless settles no local lease. A host that never ran a job uses it. A lease that is
-	// there anyway still tells which sandbox it has, so that a copy never passes for it.
+	// Stateless settles no local lease. A lease that is there anyway still tells which sandbox it has,
+	// so that a copy never passes for it.
 	Stateless   bool
 	DryRun      bool
-	Skew        time.Duration // tolerance for a wrong clock
-	OrphanGrace time.Duration // time to run "burst collect" after a crash
-	CreateGrace time.Duration // time before a reserved lease counts as dead
-	PerAccount  time.Duration // limit for one account
+	Skew        time.Duration
+	OrphanGrace time.Duration
+	CreateGrace time.Duration
+	PerAccount  time.Duration
 }
 
-// ReapItem is one decision about one sandbox or lease.
 type ReapItem struct {
-	Action string `json:"action"` // keep, delete, would_delete, pending, failed, alert or close
+	Action string `json:"action"`
 	Reason string `json:"reason"`
 	ID     string `json:"id,omitempty"`
 	Lease  string `json:"lease,omitempty"`
 }
 
-// ReapAccount is the sweep of one account.
 type ReapAccount struct {
 	Account string     `json:"account"`
 	Seen    int        `json:"seen"`
 	Kept    int        `json:"kept"`
-	Deleted int        `json:"deleted"` // confirmed by the cloud
-	Pending int        `json:"pending"` // asked for or due, but not confirmed
+	Deleted int        `json:"deleted"`
+	Pending int        `json:"pending"`
 	Failed  int        `json:"failed"`
 	Alerts  int        `json:"alerts"`
-	Debt    int        `json:"debt,omitempty"` // open leases and deletions that only an alert tells of
+	Debt    int        `json:"debt,omitempty"`
 	ListOK  bool       `json:"list_ok"`
 	Errors  []string   `json:"errors,omitempty"`
 	Items   []ReapItem `json:"items,omitempty"`
 }
 
-// ReapReport is the whole sweep.
 type ReapReport struct {
 	Time     time.Time     `json:"time"`
-	Busy     bool          `json:"busy,omitempty"` // another sweep is running
+	Busy     bool          `json:"busy,omitempty"`
 	Accounts []ReapAccount `json:"accounts"`
 }
 
-// ExitCode is 3 while a sandbox may still exist: a deletion is open, or a list is
-// broken, so nobody knows. It is 1 after an alert or another error, else 0.
 func (r ReapReport) ExitCode() int {
 	code := ExitOK
 	for _, a := range r.Accounts {
@@ -82,16 +76,14 @@ type sweep struct {
 	out  ReapAccount
 	seen census
 
-	receipts []lease.Receipt // every open deletion at the start of the sweep, of all accounts
-	damaged  bool            // there are receipts that nobody can read
-	open     []lease.Receipt // deletions of earlier sweeps that nobody has asked about yet
+	receipts []lease.Receipt
+	damaged  bool
+	open     []lease.Receipt
 	queue    []*removal
-	leased   []string      // hidden sandboxes of leases that this sweep leaves alone
-	patience time.Duration // for an account lock that another process holds
+	leased   []string
+	patience time.Duration
 }
 
-// Reap deletes what is past its expiry, unhealthy or without an owner process. A
-// row that it can't prove, or a lease that appears twice, is only an alert.
 func (e *Engine) Reap(ctx context.Context, o ReapOptions) (ReapReport, error) {
 	rep := ReapReport{Time: time.Now().UTC().Round(time.Second), Accounts: []ReapAccount{}}
 	lock, ok, err := e.store.Disk().TryLock(filepath.Join(e.store.Dir(), "reap.lock"))
@@ -139,8 +131,6 @@ func (e *Engine) Reap(ctx context.Context, o ReapOptions) (ReapReport, error) {
 	return rep, e.record(rep)
 }
 
-// unreachable reports the debts that no sweep could follow: their account isn't in
-// the config any more, or their file can't be read. They never look clean.
 func (e *Engine) unreachable(ctx context.Context, o ReapOptions, sweeps []*sweep, receipts []lease.Receipt, damage error) []ReapAccount {
 	var strangers []*sweep
 	reached := func(k provider.AccountKey) bool {
@@ -160,7 +150,7 @@ func (e *Engine) unreachable(ctx context.Context, o ReapOptions, sweeps []*sweep
 		}
 	}
 	if !o.Stateless {
-		leases, _ := e.store.List() // each sweep has reported the damaged ones
+		leases, _ := e.store.List()
 		for _, l := range leases {
 			if reached(l.Account) || !l.Debt() {
 				continue
@@ -226,8 +216,7 @@ func (s *sweep) note(action reapAction, reason, id, leaseID string) {
 
 func (s *sweep) error(err error) { s.out.Errors = append(s.out.Errors, clip(Printable(err.Error()))) }
 
-// remote is pass A: one full scan, then one decision per sandbox. After a broken
-// scan there is no decision, because the missing part may hold a duplicate.
+// After a broken scan there is no decision, because the missing part may hold a duplicate.
 func (s *sweep) remote(ctx context.Context) {
 	s.out.ListOK = true
 	for sb, err := range s.p.List(ctx, s.e.pool) {
@@ -245,7 +234,7 @@ func (s *sweep) remote(ctx context.Context) {
 			s.seen.see(sb)
 		case sb.Phase != provider.PhaseGone:
 			s.distrust(sb.ID, sb.RawLabels[provider.LabelLease], "unverified", rowUnproven)
-		case sb.RawLabels[provider.LabelLease] != "": // provider.Find counts it as a sandbox of the lease too
+		case sb.RawLabels[provider.LabelLease] != "":
 			s.seen.hint(sb.RawLabels[provider.LabelLease], sb.ID)
 		}
 	}
@@ -253,7 +242,7 @@ func (s *sweep) remote(ctx context.Context) {
 		rows := s.seen.signed[id]
 		switch s.seen.leases[id] {
 		case scanUnique:
-			if rows[0].ID == "" { // nobody can ask about it or delete it
+			if rows[0].ID == "" {
 				s.distrust("", id, "unverified", rowUnproven)
 				continue
 			}
@@ -264,7 +253,7 @@ func (s *sweep) remote(ctx context.Context) {
 				if len(rows) > 1 || sb.Phase != provider.PhaseGone {
 					s.distrust(sb.ID, id, "duplicate_lease", copyKnown)
 				}
-				if sb.Phase == provider.PhaseRemoving && sb.ID != "" { // the alert ends with the row, the sandbox may not
+				if sb.Phase == provider.PhaseRemoving && sb.ID != "" {
 					s.remember(sb)
 					s.out.Debt++
 				}
@@ -273,20 +262,16 @@ func (s *sweep) remote(ctx context.Context) {
 	}
 }
 
-// distrust raises an alert for a sandbox. The sweep then deletes neither this one nor
-// another one of the same lease.
 func (s *sweep) distrust(id, leaseID, reason string, ev scanEvent) {
 	s.seen.distrust(id, leaseID, ev)
 	s.note(actAlert, reason, id, leaseID)
 }
 
-// twin asks the lease on this machine, and everything that this sweep has seen.
 func (s *sweep) twin(leaseID, id string) bool {
-	l, _ := s.e.store.Get(leaseID) // without a lease the carriers still tell
+	l, _ := s.e.store.Get(leaseID)
 	return s.seen.rival(l, leaseID, id)
 }
 
-// copied stops everything around a sandbox whose lease has another one too.
 func (s *sweep) copied(id, leaseID string) {
 	s.distrust(id, leaseID, "duplicate_lease", copyKnown)
 	s.out.Debt++
@@ -294,7 +279,6 @@ func (s *sweep) copied(id, leaseID string) {
 
 func (s *sweep) idle(l lease.Lease) bool { return time.Since(l.Updated) > s.o.OrphanGrace }
 
-// decide carries out the verdict on a unique row. It takes the lease only when that matters.
 func (s *sweep) decide(ctx context.Context, sb provider.Sandbox) {
 	id := sb.Owner.Lease
 	f := rowFacts{
@@ -323,7 +307,7 @@ func (s *sweep) decide(ctx context.Context, sb provider.Sandbox) {
 	switch action {
 	case actDelete:
 		s.drop(ctx, sb, held, reason)
-		return // the end of the removal releases the lease
+		return
 	case actAlert:
 		s.copied(sb.ID, id)
 	default:
@@ -338,11 +322,11 @@ func (s *sweep) decide(ctx context.Context, sb provider.Sandbox) {
 	s.release(ctx, held)
 }
 
-// remember keeps a receipt of a deletion that somebody else began. The cloud may hide
-// the sandbox long before it is gone. An open lease with its ID is as good, but not a tainted one.
+// The cloud may hide the sandbox long before it is gone. An untainted open lease with its ID is as
+// good as a receipt.
 func (s *sweep) remember(sb provider.Sandbox) {
 	id := sb.Owner.Lease
-	_, known := s.receipt(sb.ID, id) // one line for one deletion
+	_, known := s.receipt(sb.ID, id)
 	l, err := s.e.store.Get(id)
 	told := !s.o.Stateless && s.seen.leases[id] != scanTainted && err == nil && !l.Phase.Terminal() && l.RemoteID == sb.ID
 	if known || told || s.o.DryRun {
@@ -353,8 +337,6 @@ func (s *sweep) remember(sb provider.Sandbox) {
 	}
 }
 
-// drop queues the deletion of a sandbox that the scan has proven, through its
-// lease when this process holds one that can still tell the story.
 func (s *sweep) drop(ctx context.Context, sb provider.Sandbox, held *lease.Held, reason string) {
 	id := sb.Owner.Lease
 	r := &removal{ref: provider.Ref{ID: sb.ID}, lease: id, reason: reason, done: actDelete}
@@ -378,8 +360,6 @@ func (s *sweep) drop(ctx context.Context, sb provider.Sandbox, held *lease.Held,
 	s.queue = append(s.queue, r)
 }
 
-// created corrects a lease that says that no create has left yet, although its sandbox is
-// there. Else it would end as one that never had any.
 func (s *sweep) created(held *lease.Held) bool {
 	l := held.Lease()
 	if l.Phase != lease.Reserved {
@@ -392,10 +372,8 @@ func (s *sweep) created(held *lease.Held) bool {
 	return true
 }
 
-// receipt takes the open deletion of a sandbox out of the list, the newest if there are several.
-// One of another lease is left there: that lease may have no other memory of the sandbox.
 func (s *sweep) receipt(id, leaseID string) (last lease.Receipt, known bool) {
-	s.open = slices.DeleteFunc(s.open, func(r lease.Receipt) bool { // the oldest comes first
+	s.open = slices.DeleteFunc(s.open, func(r lease.Receipt) bool {
 		mine := r.RemoteID == id && (r.Lease == leaseID || r.Lease == "")
 		if mine {
 			last, known = r, true
@@ -405,8 +383,7 @@ func (s *sweep) receipt(id, leaseID string) (last lease.Receipt, known bool) {
 	return last, known
 }
 
-// follow queues each open deletion that the scan didn't meet. A sandbox that is off
-// the list isn't gone before the cloud says so.
+// A sandbox that is off the list isn't gone before the cloud says so.
 func (s *sweep) follow(ctx context.Context) {
 	for _, r := range s.open {
 		owner, seen := s.seen.owner[r.RemoteID]
@@ -431,8 +408,6 @@ func (s *sweep) follow(ctx context.Context) {
 	}
 }
 
-// astray reports a debt whose sandbox now proves to belong to another lease. The
-// scan has judged that sandbox already, so it gets no second line.
 func (s *sweep) astray(leaseID, id, owner string) {
 	s.out.Debt++
 	s.out.Alerts++
@@ -452,14 +427,13 @@ func (s *sweep) release(ctx context.Context, held *lease.Held) {
 	switch {
 	case err == nil:
 	case provider.AsFault(err).Kind == provider.FaultCanceled:
-		s.patience = 0 // from here on one try each
+		s.patience = 0
 		s.note(actPending, "account_locked", l.RemoteID, l.ID)
 	default:
 		s.error(err)
 	}
 }
 
-// judge books the end of one deletion. Only a proof counts as done.
 func (s *sweep) judge(ctx context.Context, err error, done reapAction, reason, id, leaseID string) {
 	switch {
 	case err == nil:
@@ -474,7 +448,6 @@ func (s *sweep) judge(ctx context.Context, err error, done reapAction, reason, i
 	}
 }
 
-// closing is the outcome for a lease that has none yet.
 func closing(l lease.Lease, reason string) lease.Work {
 	switch {
 	case l.Outcome != lease.OutcomeNone:
@@ -489,8 +462,7 @@ func closing(l lease.Lease, reason string) lease.Work {
 	return lease.Work{Outcome: lease.OutcomeInfraFailed, Detail: "reaped: " + reason}
 }
 
-// local is pass B: it looks for the leases that the scan of pass A didn't show. A
-// row that is missing there is a reason to ask, and no proof of anything.
+// A row that is missing in the scan is a reason to ask, and no proof of anything.
 func (s *sweep) local(ctx context.Context) {
 	leases, err := s.e.store.List()
 	if err != nil {
@@ -503,7 +475,6 @@ func (s *sweep) local(ctx context.Context) {
 	}
 }
 
-// settles takes a lease that no row has shown. It reports whether the queue has it now.
 func (s *sweep) settles(ctx context.Context, l lease.Lease) bool {
 	if row := s.seen.leases[l.ID]; row == scanUnique || row == scanTainted || s.seen.isBanned(l.RemoteID) {
 		return false // a banned sandbox is still there, whatever its labels say
@@ -522,9 +493,8 @@ func (s *sweep) settles(ctx context.Context, l lease.Lease) bool {
 	return false
 }
 
-// recall mentions what the leases on this machine tell of. A stateless sweep settles none.
 func (s *sweep) recall() {
-	leases, _ := s.e.store.List() // one that can't be read tells nothing
+	leases, _ := s.e.store.List()
 	for _, l := range leases {
 		if l.Account == s.key && !l.Phase.Terminal() {
 			s.mention(l)
@@ -532,19 +502,15 @@ func (s *sweep) recall() {
 	}
 }
 
-// mention notes the hidden sandbox of a lease that this sweep leaves alone. It may carry the
-// labels of a due one, so the sweep has to ask whose it is before the first request.
 func (s *sweep) mention(l lease.Lease) {
 	if _, listed := s.seen.owner[l.RemoteID]; l.RemoteID != "" && !listed && !s.seen.isBanned(l.RemoteID) {
 		s.leased = append(s.leased, l.RemoteID)
 	}
 }
 
-// close ends a lease that never had a sandbox, and queues one that has. It reports
-// whether the queue keeps the lease.
 func (s *sweep) close(ctx context.Context, held *lease.Held) bool {
 	if l := held.Lease(); l.RemoteID == "" && s.owes(l.ID) && !s.adopt(held) {
-		return false // whatever the scan says, it had a sandbox
+		return false
 	}
 	l := held.Lease()
 	owner, elsewhere := s.seen.owner[l.RemoteID]
@@ -554,7 +520,7 @@ func (s *sweep) close(ctx context.Context, held *lease.Held) bool {
 	}
 	switch f.verdict() {
 	case localAstray:
-		s.receipt(l.RemoteID, l.ID) // the same debt, which needs no second line
+		s.receipt(l.RemoteID, l.ID)
 		s.astray(l.ID, l.RemoteID, owner)
 	case localAbandon:
 		if open, err := s.e.store.Owes(l.ID); open || err != nil {
@@ -575,13 +541,10 @@ func (s *sweep) close(ctx context.Context, held *lease.Held) bool {
 	return false
 }
 
-// owes reports whether a deletion for this lease is open, on whatever account.
 func (s *sweep) owes(leaseID string) bool {
 	return slices.ContainsFunc(s.receipts, func(r lease.Receipt) bool { return r.Lease == leaseID })
 }
 
-// adopt gives a lease that never learned its sandbox the one that an open receipt
-// names. With several of them, each receipt goes its own way and the lease waits.
 func (s *sweep) adopt(held *lease.Held) bool {
 	id, n := "", 0
 	for _, r := range s.open {
@@ -604,7 +567,6 @@ const (
 	lockPatience = 2 * time.Second
 )
 
-// record writes the status file and one log line per real action.
 func (e *Engine) record(rep ReapReport) error {
 	raw, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
@@ -642,7 +604,6 @@ func (e *Engine) record(rep ReapReport) error {
 	return e.store.Disk().WriteAtomic(name, next, 0o600, false)
 }
 
-// ReadReapStatus returns the last sweep of this machine.
 func ReadReapStatus(s *lease.Store) (ReapReport, error) {
 	var r ReapReport
 	raw, err := s.Disk().ReadFile(filepath.Join(s.Dir(), "reap.status"))

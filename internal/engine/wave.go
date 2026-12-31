@@ -15,24 +15,21 @@ import (
 
 const uploadsAtOnce = 4
 
-// WaveSpec is a set of tasks on one source.
 type WaveSpec struct {
 	Source          Source
 	Tasks           []Task
-	Profiles        []string // names in order, empty means all
+	Profiles        []string
 	Size            provider.Size
 	TTL             time.Duration
 	Parallel        int
 	MaxAttempts     int
 	RetryAfterStart bool
-	SkipOnCancel    bool            // no collection after a cancel
-	Abort           <-chan struct{} // closed by the second signal
+	SkipOnCancel    bool
+	Abort           <-chan struct{}
 }
 
 type ticket struct{ index, attempt int }
 
-// Wave runs every task and returns one Result per task, in order. The end of ctx
-// stops, collects and deletes what runs. Wave returns after its last worker.
 func (e *Engine) Wave(ctx context.Context, w WaveSpec) ([]Result, error) {
 	if len(w.Tasks) == 0 {
 		return nil, errors.New("the wave has no task")
@@ -96,13 +93,11 @@ func (e *Engine) attempt(ctx context.Context, w WaveSpec, profiles []Profile, t 
 	r.abort, r.upload, r.noSave = w.Abort, upload, w.SkipOnCancel
 	res := r.job(ctx, task, w.Size, w.TTL, t.attempt)
 	if !res.started && crowded(res.Err) && e.gate.owed(ctx, []Profile{p}, draft) {
-		res.Err = errors.Join(res.Err, errStuck) // old sandboxes may fill the account
+		res.Err = errors.Join(res.Err, errStuck)
 	}
 	return res
 }
 
-// Collect finishes a lease whose process is gone, also when src has no manifest
-// any more. wait keeps trying while another process still holds the lease.
 func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, src Source, wait bool) (Result, error) {
 	var held *lease.Held
 	for {
@@ -176,13 +171,12 @@ func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, 
 	return Result{Lease: r.held.Lease(), Err: err}, nil
 }
 
-// resume goes on with a job that may have run, or brings home what is left of it.
 func (r *run) resume(ctx context.Context, l lease.Lease) {
 	r.guest = guest.New(r.exec, l.WorkDir, l.GuestUser)
 	switch {
 	case r.state.stage == stageStarting && r.halted(ctx) != nil:
 		_, why := watch{halted: true}.next()
-		r.stop(ctx, why) // it may run or not, but nothing starts now
+		r.stop(ctx, why)
 	case r.state.stage == stageStarting:
 		r.state = r.state.repeated()
 		err := r.guest.Start(ctx)
@@ -192,7 +186,7 @@ func (r *run) resume(ctx context.Context, l lease.Lease) {
 		if err != nil {
 			r.fail(ctx, err)
 		}
-	case r.state.work.Outcome != lease.OutcomeNone: // the lease remembers how the work ended
+	case r.state.work.Outcome != lease.OutcomeNone:
 	default:
 		if res, err := r.guest.Poll(ctx, l.LogOffset); err != nil || !res.Done {
 			r.end(lease.OutcomeInfraFailed, "the exit code of the job is unknown")

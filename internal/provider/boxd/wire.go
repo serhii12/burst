@@ -26,33 +26,28 @@ const (
 	maxRows    = 20_000
 	maxID      = 128
 	maxText    = 64 << 10
-	maxNumber  = 1<<29 - 1 // of a field
+	maxNumber  = 1<<29 - 1
 )
 
-// wireError names the rule that a message breaks. It never quotes the message.
 type wireError string
 
-// Error implements error.
 func (e wireError) Error() string { return "the message " + string(e) }
 
 func sizeNumber(v uint64) int64 { return int64(bits.Len64(v|1)+6) / 7 }
 
-// sizeBytes is the length of a field below 16 that holds n bytes.
 func sizeBytes(n int64) int64 { return 1 + sizeNumber(uint64(n)) + n }
 
 func appendTag(b []byte, field, kind uint64) []byte { return binary.AppendUvarint(b, field<<3|kind) }
 
-// appendNumber writes v also when it is zero, because a zero that is there differs from none.
+// A zero that is there differs from none, so it is written too.
 func appendNumber(b []byte, field, v uint64) []byte {
 	return binary.AppendUvarint(appendTag(b, field, kindNumber), v)
 }
 
-// appendMessage writes m also when it is empty.
 func appendMessage(b []byte, field uint64, m []byte) []byte {
 	return append(binary.AppendUvarint(appendTag(b, field, kindBytes), uint64(len(m))), m...)
 }
 
-// appendText leaves out an empty text, which means the same as none.
 func appendText(b []byte, field uint64, s string) []byte {
 	if s == "" {
 		return b
@@ -60,7 +55,6 @@ func appendText(b []byte, field uint64, s string) []byte {
 	return appendMessage(b, field, []byte(s))
 }
 
-// appendLabels sorts by key, so that one request always has the same bytes.
 func appendLabels(b []byte, field uint64, labels map[string]string) []byte {
 	for _, k := range slices.Sorted(maps.Keys(labels)) {
 		b = appendMessage(b, field, appendText(appendText(nil, 1, k), 2, labels[k]))
@@ -68,13 +62,11 @@ func appendLabels(b []byte, field uint64, labels map[string]string) []byte {
 	return b
 }
 
-// createRequest is everything about a machine that burst may choose. encode adds the fixed
-// part, and nothing else can reach the wire.
 type createRequest struct {
 	name, org, size string
 	labels          map[string]string
 	egress          []string
-	deleteAfter     uint64 // seconds
+	deleteAfter     uint64
 }
 
 func (r createRequest) encode() []byte {
@@ -97,7 +89,6 @@ func (r createRequest) encode() []byte {
 	return appendText(b, 18, "linux")
 }
 
-// encodeName is a request that holds one name in its first field: of an org or a machine.
 func encodeName(id string) []byte { return appendText(nil, 1, id) }
 
 func encodeVarsRequest(org, kind string) []byte { return appendText(encodeName(org), 2, kind) }
@@ -108,23 +99,21 @@ func encodeCommand(id, script string) []byte { return appendText(appendText(nil,
 
 func encodeReadRequest(id, path string) []byte { return appendText(encodeName(id), 2, path) }
 
-// encodeWriteHead is the first message of an upload. It has no data.
 func encodeWriteHead(id, path string, size int64) []byte {
 	return appendNumber(appendNumber(encodeReadRequest(id, path), 3, 0o600), 4, uint64(size))
 }
 
-// field is one field as it comes from the wire.
 type field struct {
 	number uint64
 	kind   uint64
 	depth  int
-	again  bool   // the message has had this field before
-	value  uint64 // of a number
-	data   []byte // of everything with a length
+	again  bool
+	value  uint64
+	data   []byte
 }
 
-// parse hands each field of b to each. An encoder may order fields freely, but one that
-// breaks any other rule can't be trusted about the rest.
+// An encoder may order fields freely, but one that breaks any other rule can't be trusted about the
+// rest.
 func parse(b []byte, depth int, each func(f field) error) error {
 	if depth > maxDepth {
 		return wireError("is nested too deep")
@@ -178,8 +167,7 @@ func (f field) is(kind uint64) error {
 	return nil
 }
 
-// once wants a field that a message has at most one time. A decoder that takes the last of
-// two values would let a reply say two things.
+// A decoder that takes the last of two values would let a reply say two things.
 func (f field) once(kind uint64) error {
 	if f.again {
 		return wireError("has one field twice")
@@ -251,19 +239,16 @@ func (f field) bool(into *bool) error {
 	return f.once(kindNumber)
 }
 
-// there notes that the message has this field, and keeps nothing of it.
 func (f field) there(into *bool) error {
 	*into = true
 	return f.once(kindBytes)
 }
 
-// tally counts the entries of a field, and keeps nothing of them.
 func (f field) tally(into *int) error {
 	*into++
 	return f.is(kindBytes)
 }
 
-// tallyText is tally for texts.
 func (f field) tallyText(into *int) error {
 	if !utf8.Valid(f.data) {
 		return wireError("has a text that is not UTF-8")
@@ -292,7 +277,7 @@ func more[T any](f field, into *[]T, most int, decode func(b []byte, depth int) 
 	return err
 }
 
-// label adds one entry to a table of labels. A key that comes twice would hide a value.
+// A key that comes twice would hide a value.
 func (f field) label(into *map[string]string) error {
 	if err := f.is(kindBytes); err != nil {
 		return err
@@ -348,7 +333,7 @@ func decodeOrg(b []byte, depth int) (orgRow, error) {
 
 type orgsReply struct {
 	orgs     []orgRow
-	fallback string // the org that a call without one means
+	fallback string
 }
 
 func decodeOrgs(b []byte) (orgsReply, error) {
@@ -422,7 +407,7 @@ func decodeRegions(b []byte) (regionsReply, error) {
 
 type machineSize struct {
 	cpus   uint32
-	memory uint64 // bytes
+	memory uint64
 }
 
 func decodeSize(b []byte, depth int) (machineSize, error) {
@@ -441,7 +426,7 @@ func decodeSize(b []byte, depth int) (machineSize, error) {
 
 type sizesReply struct {
 	usual, ceiling machineSize
-	granted        []machineSize // on top of the ceiling
+	granted        []machineSize
 }
 
 func decodeSizes(b []byte) (sizesReply, error) {
@@ -488,8 +473,6 @@ func decodeLimit(b []byte) (limitReply, error) {
 	return r, err
 }
 
-// machineSpec is what somebody asked for. Of variables, secrets and logins it only keeps
-// how many there are.
 type machineSpec struct {
 	version  uint32
 	size     string
@@ -542,20 +525,20 @@ func decodeSpec(b []byte, depth int) (machineSpec, error) {
 
 type machine struct {
 	id, name, status string
-	org, payer       string // the org that sees it, and the one that pays for it
+	org, payer       string
 	region, os       string
 	failure          string
 	size             machineSize
-	created          int64 // seconds
+	created          int64
 	deleteAt         int64 // milliseconds, 0 without a timer
 	suspendAfter     uint32
 	hibernateAfter   uint32
 	isolated, noSSH  bool
-	copied           bool // a fork, or made from a snapshot
+	copied           bool
 	networks         int
 	egress           []string
 	labels           map[string]string
-	spec, born       *machineSpec // as it is now, and as it was at the create
+	spec, born       *machineSpec
 }
 
 func decodeMachine(b []byte, depth int) (machine, error) {
@@ -637,7 +620,6 @@ func decodeCreated(b []byte) (createReply, error) {
 	return r, err
 }
 
-// peerCount says how many machines the org has in another region.
 type peerCount struct {
 	region string
 	count  uint64
@@ -674,18 +656,15 @@ func decodeRows(b []byte) (rowsReply, error) {
 		case 3:
 			return more(f, &r.elsewhere, maxRegions, decodePeer)
 		}
-		return f.unknown() // it could say that more rows follow
+		return f.unknown()
 	})
 	return r, err
 }
 
-// decodeNothing wants a message without any field.
 func decodeNothing(b []byte) (struct{}, error) {
 	return struct{}{}, parse(b, 1, field.unknown)
 }
 
-// output is one message of a running command. Only one that says how the command ended, or
-// one without any field at all, can be its end.
 type output struct {
 	data    []byte
 	stderr  bool
@@ -710,7 +689,7 @@ func decodeOutput(b []byte) (output, error) {
 	return o, err
 }
 
-const plainFile = 1 // the type of a regular file
+const plainFile = 1
 
 type fileEntry struct {
 	name, path   []byte
@@ -741,7 +720,6 @@ func decodeEntry(b []byte, depth int) (fileEntry, error) {
 	return e, err
 }
 
-// piece is one message of a download.
 type piece struct {
 	entry *fileEntry
 	data  []byte

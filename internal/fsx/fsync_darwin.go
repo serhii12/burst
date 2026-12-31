@@ -6,8 +6,7 @@ import (
 	"syscall"
 )
 
-// SyncFile flushes f through the drive cache. Plain fsync on Darwin stops at
-// the drive, so a power cut could still lose the bytes.
+// Plain fsync on Darwin stops at the drive, so a power cut could still lose the bytes.
 func SyncFile(f *os.File) error {
 	_, err := flush(f)
 	return err

@@ -9,8 +9,6 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// ToFault turns an error of this Module into a Fault. classify corrects the usual meaning
-// of a status from 400 to 599 with the code in a clear body. Any other body is never read.
 func ToFault(name, op string, err error, classify func(*StatusError, *provider.Fault)) *provider.Fault {
 	var f provider.Fault
 	if se, ok := errors.AsType[*StatusError](err); ok {
@@ -27,7 +25,7 @@ func ToFault(name, op string, err error, classify func(*StatusError, *provider.F
 			f.Code = ""
 		}
 		if f.Kind == provider.FaultGone && (op == "create" || op == "preflight" || op == "list") {
-			f.Kind = provider.FaultConfig // no sandbox was asked about, so the config names nothing
+			f.Kind = provider.FaultConfig
 		}
 		f.Status, f.Code = se.Status, provider.SafeCode(f.Code)
 		f.RetryAfter = ParseRetryAfter(se.Header, time.Now(), f.RetryAfter.Seconds())
@@ -52,8 +50,7 @@ func knownRefusal(code string) bool {
 	return false
 }
 
-// unclear is the fault of an error reply that isn't one JSON value with one value
-// per name. It proves neither a refusal nor a deletion, whatever its status says.
+// It proves neither a refusal nor a deletion, whatever its status says.
 func unclear(status int) provider.Fault {
 	f := provider.Fault{Kind: provider.FaultRetryable, Effect: provider.EffectUncertain, Err: errors.New("the error reply is not JSON with one value per name")}
 	if status == http.StatusTooManyRequests {
@@ -62,8 +59,6 @@ func unclear(status int) provider.Fault {
 	return f
 }
 
-// down reports whether status says that the cloud itself is in trouble. Nothing above 599
-// is a status of HTTP.
 func down(status int) bool { return status >= 500 && status <= 599 }
 
 func byStatus(status int) provider.Fault {
@@ -85,8 +80,6 @@ func byStatus(status int) provider.Fault {
 	return f
 }
 
-// CopyBody copies a raw download of at most limit bytes into w. A body that is
-// larger, ends early or breaks at any byte is an error.
 func CopyBody(w io.Writer, resp *http.Response, limit int64, name string) (int64, error) {
 	tooLarge := &provider.Fault{Kind: provider.FaultTerminal, Provider: name, Op: "get", Code: "too_large"}
 	if resp.ContentLength > limit {

@@ -15,14 +15,12 @@ import (
 )
 
 const (
-	pieceMax    = 1 << 20 // data bytes in one message of an upload
+	pieceMax    = 1 << 20
 	maxFrames   = 1 << 16
-	maxDropped  = 64 << 20 // stderr that nobody will see
+	maxDropped  = 64 << 20
 	unreachable = "agent_unreachable"
 )
 
-// reach finds a machine for a command or a file. A collect comes here without a Preflight, so
-// the question about variables is asked now when nobody has asked it yet.
 func (a *Adapter) reach(ctx context.Context, e errand, ref string) (lane, string, error) {
 	l, id, err := a.find(ctx, e, ref)
 	if err == nil && !a.noVars.Load() {
@@ -34,7 +32,6 @@ func (a *Adapter) reach(ctx context.Context, e errand, ref string) (lane, string
 	return l, id, nil
 }
 
-// Exec implements provider.Provider. Only a command that surely never started is sent again.
 func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 	var none provider.ExecResult
 	e := errand{op: "exec", notAfter: ref.NotAfter}
@@ -66,7 +63,7 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 			return none, f
 		}
 		if err := sleep(limited, waits[try]); err != nil {
-			f.Kind, f.Code, f.Err = provider.FaultCanceled, "", err // and it never started
+			f.Kind, f.Code, f.Err = provider.FaultCanceled, "", err
 			return none, f
 		}
 	}
@@ -83,8 +80,7 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// run sends a command once and reads its output. It has completed only after exactly one
-// message about its exit and a good end. unstarted is true only for the refusal that proves it.
+// unstarted is true only for the refusal that proves it.
 func (a *Adapter) run(ctx context.Context, c call) (res provider.ExecResult, unstarted bool, f *provider.Fault) {
 	var none provider.ExecResult
 	r, err := a.open(ctx, c, false)
@@ -147,18 +143,15 @@ func (a *Adapter) run(ctx context.Context, c call) (res provider.ExecResult, uns
 	return res, false, nil
 }
 
-// upload is the body of FsWrite: one message about the file, then its bytes in pieces. It
-// reads each byte from the file only when the network wants it.
 type upload struct {
 	from  io.ReaderAt
 	size  int64
-	at    int64  // of the next byte in the file
-	left  int64  // bytes that the current piece still needs
-	head  []byte // to be sent before them
+	at    int64
+	left  int64
+	head  []byte
 	short atomic.Bool
 }
 
-// newUpload also returns the exact length of the whole body.
 func newUpload(about []byte, from io.ReaderAt, size int64) (*upload, int64) {
 	length := frameHead + int64(len(about)) + size/pieceMax*(frameHead+sizeBytes(pieceMax))
 	if rest := size % pieceMax; rest > 0 {
@@ -167,7 +160,6 @@ func newUpload(about []byte, from io.ReaderAt, size int64) (*upload, int64) {
 	return &upload{from: from, size: size, head: frame(about)}, length
 }
 
-// Read implements io.Reader.
 func (u *upload) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -197,8 +189,8 @@ func (u *upload) Read(p []byte) (int, error) {
 	return 0, err
 }
 
-// Put implements provider.Provider. The cloud writes through a link that is in the way, so the
-// reply must name the very file that burst meant.
+// The cloud writes through a link that is in the way, so the reply must name the very file that
+// burst meant.
 func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.ReaderAt, size int64) error {
 	e := errand{op: "put", notAfter: ref.NotAfter}
 	if err := provider.JailPath(workDir, path); err != nil {
@@ -235,8 +227,6 @@ func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.R
 	return nil
 }
 
-// Get implements provider.Provider. The first message names the file, so a link and a file
-// over the limit are refused before a byte of them is written.
 func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.Writer, limit int64) (int64, error) {
 	e := errand{op: "get", notAfter: ref.NotAfter}
 	if err := provider.JailPath(workDir, path); err != nil {

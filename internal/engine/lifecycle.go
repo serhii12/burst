@@ -10,16 +10,14 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// runStage is where the controller of one lease stands. A fresh run and a collect after a crash
-// go through the same stages. A run never goes back.
 type runStage uint8
 
 const (
 	stageCreating runStage = iota
 	stagePreparing
-	stageStarting // from here on the job may have run
+	stageStarting
 	stageFollowing
-	stageStopping // from here on a cancel has nothing left to stop
+	stageStopping
 	stageCollecting
 	stageDeleting
 	stageReviewing
@@ -30,8 +28,6 @@ const (
 // not, because the cleanup would stop too.
 func (s runStage) cancelable() bool { return s < stageStopping }
 
-// tries is how often one command is sent. The loop around a running job repeats by itself, and
-// looks for a cancel in between.
 func (s runStage) tries() int {
 	if s == stageFollowing {
 		return 1
@@ -41,8 +37,6 @@ func (s runStage) tries() int {
 
 type stageKey struct{ from, to runStage }
 
-// leads lists each step of a run that works. Any stage may also break off, and then the
-// deletion, the review and the end still come in this order.
 func (s runStage) leads(to runStage) bool {
 	switch (stageKey{s, to}) {
 	case stageKey{stageCreating, stagePreparing},
@@ -58,14 +52,12 @@ func (s runStage) leads(to runStage) bool {
 	return to >= stageDeleting && to > s
 }
 
-// runState is what the controller knows about the work of its lease.
 type runState struct {
 	stage   runStage
-	started bool // the job may have run
+	started bool
 	work    lease.Work
 }
 
-// resumed is the state of a controller that takes over a lease from a dead one.
 func resumed(l lease.Lease) runState {
 	s := runState{stage: stageReviewing, work: l.Work()}
 	switch l.Phase {
@@ -81,7 +73,6 @@ func resumed(l lease.Lease) runState {
 	return s
 }
 
-// stoppedAt says where the controller before this one has stopped, if no job can have run.
 func stoppedAt(p lease.Phase) string {
 	switch p {
 	case lease.Reserved:
@@ -94,7 +85,6 @@ func stoppedAt(p lease.Phase) string {
 	return ""
 }
 
-// enter moves on to a stage. A step that isn't in the list changes nothing.
 func (s runState) enter(to runStage) runState {
 	if s.stage.leads(to) {
 		s.stage = to
@@ -103,8 +93,6 @@ func (s runState) enter(to runStage) runState {
 	return s
 }
 
-// ended stores how the work went. The first failure stays, because all that comes after it is
-// only a consequence. Work that only waits for a review has not failed yet.
 func (s runState) ended(w lease.Work) runState {
 	if w.Exit != nil {
 		s.work.Exit = w.Exit
@@ -116,7 +104,6 @@ func (s runState) ended(w lease.Work) runState {
 	return s
 }
 
-// repeated forgets what the lease said about a job that will be followed again.
 func (s runState) repeated() runState {
 	if s.stage == stageStarting {
 		s.work = lease.Work{}
@@ -124,8 +111,6 @@ func (s runState) repeated() runState {
 	return s
 }
 
-// reviewed adds the verdict on the patch, and returns what the lease must hold. Only work that
-// waits for a review can turn to ok. Without a verdict the review broke, and it still waits.
 func (s runState) reviewed(verdict string) (runState, lease.ReviewEnds) {
 	if s.work.Unreviewed {
 		s.work.Outcome, s.work.Detail, s.work.Unreviewed = lease.OutcomeOK, "", false
@@ -136,57 +121,52 @@ func (s runState) reviewed(verdict string) (runState, lease.ReviewEnds) {
 	return s, lease.ReviewEnds{Verdict: verdict, Outcome: s.work.Outcome, Detail: s.work.Detail, Unreviewed: s.work.Unreviewed}
 }
 
-// collects reports whether there is anything to bring home.
 func (s runState) collects() bool { return s.started && s.work.Outcome != lease.OutcomeLost }
 
-// retryClass says who may ask for another try of a task.
 type retryClass uint8
 
 const (
-	retryNever  retryClass = iota
-	retryFree              // the job has surely not run
-	retryWanted            // it may have run, so only the user can want it
+	retryNever retryClass = iota
+	retryFree
+	retryWanted
 )
 
-// retry is decided once, at the end of a run. While the sandbox may exist, there is none.
 func (s runState) retry(err error, canceled, debt bool) retryClass {
 	switch {
 	case debt:
 	case s.started:
 		if s.work.Outcome == lease.OutcomeLost || s.work.Outcome == lease.OutcomeInfraFailed {
-			return retryWanted // an exit code is a result
+			return retryWanted
 		}
 	case err != nil && !canceled:
 		switch provider.AsFault(err).Kind {
 		case provider.FaultTerminal, provider.FaultGone, provider.FaultInactive:
-		default: // it can go better on this account later, or on another profile now
+		default:
 			return retryFree
 		}
 	}
 	return retryNever
 }
 
-// followAction is the next thing to do about a running job.
 type followAction uint8
 
 const (
-	followPoll  followAction = iota
-	followWait               // the cloud wants no call yet
-	followMore               // more of the log is waiting
-	followPause              // nothing new
-	followStop               // end the job now
-	followEnded              // it has an exit code
-	followLost               // its wrapper is gone
+	followPoll followAction = iota
+	followWait
+	followMore
+	followPause
+	followStop
+	followEnded
+	followLost
 )
 
 const overflow = "the log went over its limit, the rest was cut"
 
-// watch is what the clock and the user say about a running job.
 type watch struct {
 	halted  bool
-	left    time.Duration // until the sandbox expires
-	overdue bool          // its wrapper should have ended it by now
-	quiet   time.Duration // that the cloud still wants
+	left    time.Duration
+	overdue bool
+	quiet   time.Duration
 }
 
 func (w watch) next() (followAction, lease.Work) {
@@ -203,7 +183,6 @@ func (w watch) next() (followAction, lease.Work) {
 	return followPoll, lease.Work{}
 }
 
-// heard reads one answer of the wrapper, when offset bytes of the log are here.
 func heard(res guest.PollResult, offset int64) (followAction, lease.Work) {
 	switch {
 	case res.Lost:
@@ -218,7 +197,6 @@ func heard(res guest.PollResult, offset int64) (followAction, lease.Work) {
 	return followPause, lease.Work{}
 }
 
-// workOf reads the end of a job.
 func workOf(res guest.PollResult) lease.Work {
 	switch {
 	case res.Dropped > 0:

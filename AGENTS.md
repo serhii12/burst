@@ -74,7 +74,8 @@ Most rules below are mechanically enforced by `internal/archtest` on every `go t
   - No symbol name repeats its type. The check reads the type: a variable, parameter, or field may not end in `Map`/`Dict` (a map), `Slice`, `Array`, `List` (a slice or array), `Set` (a map to `bool` or `struct{}`), `Ptr` (a pointer), or `Obj` (a struct or a pointer to one). A type may not be called `IName` or `*Interface` (an interface), `*Struct` (a struct), or `*Impl` (anything). No symbol has "shape" in its name.
   - No loop clones what it builds (`acc = append(slices.Clone(acc), x)`): append in place.
   - No known type gets lost: no concrete value in an `any` variable, no assertion on a value whose type was known, and no function that asks its own `any` parameter for a type. `v, ok` and `// SAFETY:` don't excuse these.
-  - Comments explain *why*, never *what* — keep them short (max 2 lines per block), with zero narration comments, decorative banners, file-header banners, or review-tag comments (`// P0:`, `// P1:`).
+  - Comments are extremely rare. No package, type, function, or method needs one. Write one only for a *why* that the code can't show: an OS or vendor quirk, a security invariant, or a subtle concurrency or lock rationale. Compiler directives (`//go:*`) and `// SAFETY:` stay.
+  - Never write `// Package ...`, `// Command ...`, `// X implements Y`, or a comment that says what the code does. Max 2 lines per block, with zero narration comments, decorative banners, file-header banners, or review-tag comments (`// P0:`, `// P1:`).
   - Any `unsafe` or unchecked type assertion needs an inline `// SAFETY: <reason>` comment.
   - Prefer straight-line early returns, value semantics for pure logic, `errors.AsType` / `errors.Is`, and `omitzero` JSON tags.
 

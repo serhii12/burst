@@ -1,10 +1,3 @@
-// Package patch is the Module that treats a returned patch as hostile.
-//
-// Its Interface is Receive, Inspect and Apply. Its Implementation has two
-// stages. Stage 1 reads the patch as a strict grammar before Git sees it.
-// Stage 2 applies it to a throwaway index and judges the resulting tree, so
-// Git itself says what the patch does. Apply is a separate step that a person
-// or an agent asks for. Nothing here ever stages or commits.
 package patch
 
 import (
@@ -30,7 +23,6 @@ import (
 	"github.com/serhii12/burst/internal/gitx"
 )
 
-// Levels of a verdict, from good to bad.
 const (
 	Clean  = "clean"
 	Warn   = "warn"
@@ -43,32 +35,27 @@ const (
 	maxTreeListing = 512 << 20
 )
 
-// Base is the tree that the guest started from.
 type Base struct {
 	Tree         string
 	ObjectFormat string
-	Objects      string // object directory of the wave
+	Objects      string
 }
 
-// Finding is one reason for a level.
 type Finding struct {
-	Level string `json:"level"`
-	Rule  string `json:"rule"`
-	Path  string `json:"path,omitempty"`
-	// Override says that --allow-path can open this refusal.
-	Override bool `json:"override,omitempty"`
+	Level    string `json:"level"`
+	Rule     string `json:"rule"`
+	Path     string `json:"path,omitempty"`
+	Override bool   `json:"override,omitempty"`
 }
 
-// File is one changed path.
 type File struct {
 	Path   string `json:"path"`
-	Status string `json:"status"` // A, M, D or T
+	Status string `json:"status"`
 	Old    string `json:"old_mode"`
 	Mode   string `json:"mode"`
 	Size   int64  `json:"size"`
 }
 
-// Verdict is the result of Inspect.
 type Verdict struct {
 	Version    int       `json:"version"`
 	SHA256     string    `json:"sha256"`
@@ -88,8 +75,6 @@ func (v *Verdict) add(level, rule, p string, override bool) {
 	}
 }
 
-// Receive streams one patch into dir and returns its path, "<sha256>.patch".
-// It stops at max bytes and never replaces an existing file.
 func Receive(ctx context.Context, get func(ctx context.Context, w io.Writer) (int64, error), dir string, max int64, wantSHA string, wantBytes int64) (string, error) {
 	if wantBytes < 0 || wantBytes > max {
 		return "", fmt.Errorf("patch has %d bytes, limit is %d", wantBytes, max)
@@ -99,7 +84,7 @@ func Receive(ctx context.Context, get func(ctx context.Context, w io.Writer) (in
 	}
 	final := filepath.Join(dir, wantSHA+".patch")
 	if err := verifyFile(ctx, final, wantSHA, wantBytes); err == nil {
-		return final, nil // an earlier try already has it
+		return final, nil
 	}
 	tmp, err := os.CreateTemp(dir, ".patch-*")
 	if err != nil {
@@ -152,7 +137,6 @@ type capped struct {
 	left int64
 }
 
-// Write implements io.Writer.
 func (c *capped) Write(p []byte) (int, error) {
 	if int64(len(p)) > c.left {
 		return 0, errors.New("patch is larger than its limit")
@@ -162,8 +146,7 @@ func (c *capped) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// Inspect judges the patch file. skipped lists what the guest left out. An error
-// means that no judgement was possible, so callers must treat it as a refusal.
+// An error means that no judgement was possible, so callers must treat it as a refusal.
 func Inspect(ctx context.Context, file string, base Base, pol Policy, skipped []string) (Verdict, error) {
 	ctx, cancel := context.WithTimeout(ctx, inspectTimeout)
 	defer cancel()
@@ -205,7 +188,6 @@ func Inspect(ctx context.Context, file string, base Base, pol Policy, skipped []
 	return v, inspectTree(ctx, file, base, pol, &v)
 }
 
-// quarantine makes an empty repo that borrows the objects of the wave.
 func quarantine(ctx context.Context, dir string, base Base) (*gitx.Git, error) {
 	g, err := gitx.New(ctx, dir)
 	if err != nil {
@@ -276,7 +258,6 @@ func inspectTree(ctx context.Context, file string, base Base, pol Policy, v *Ver
 	return nil
 }
 
-// changes asks Git for the real difference between the two trees.
 func changes(ctx context.Context, g *gitx.Git, from, to string) ([]File, []string, error) {
 	raw, err := g.Output(ctx, maxTreeListing, "diff-tree", "-r", "-z", "--no-renames", "--full-index", from, to)
 	if err != nil {
@@ -310,7 +291,7 @@ func judgePaths(files []File, pol Policy, v *Verdict) {
 			if f.Old != "100755" {
 				v.add(Warn, "executable", f.Path, false)
 			}
-		case "120000": // judgeBlobs has read the target
+		case "120000":
 		case "160000":
 			v.add(Reject, "gitlink", f.Path, false)
 		default:
@@ -324,8 +305,6 @@ func judgePaths(files []File, pol Policy, v *Verdict) {
 	}
 }
 
-// judgeBlobs measures the new blobs, then reads them to find symlink targets
-// and characters that hide the meaning of a line.
 func judgeBlobs(ctx context.Context, g *gitx.Git, files []File, oids []string, pol Policy, v *Verdict) error {
 	var ask, read []string
 	var at, readAt []int
@@ -395,8 +374,6 @@ func judgeBlobs(ctx context.Context, g *gitx.Git, files []File, oids []string, p
 	})
 }
 
-// judgeCollisions finds a new path that some file system can't tell apart from
-// another one, at any level. Collisions of the old tree don't count.
 func judgeCollisions(tree []string, files []File, v *Verdict) {
 	added := map[string]bool{}
 	for _, f := range files {
@@ -408,7 +385,7 @@ func judgeCollisions(tree []string, files []File, v *Verdict) {
 		return
 	}
 	fold := newFolder()
-	names := map[string]string{} // folded prefix to real prefix
+	names := map[string]string{}
 	each := func(p string, visit func(prefix string) bool) {
 		for i := range len(p) + 1 {
 			if (i == len(p) || p[i] == '/') && !visit(p[:i]) {
@@ -436,7 +413,6 @@ func judgeCollisions(tree []string, files []File, v *Verdict) {
 	}
 }
 
-// Save writes v next to the patch.
 func (v Verdict) Save(file string) error {
 	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -445,7 +421,6 @@ func (v Verdict) Save(file string) error {
 	return fsx.WriteAtomic(file, append(raw, '\n'), 0o600, true)
 }
 
-// LoadVerdict reads a saved verdict.
 func LoadVerdict(ctx context.Context, file string) (Verdict, error) {
 	var v Verdict
 	if err := ctx.Err(); err != nil {
@@ -461,33 +436,27 @@ func LoadVerdict(ctx context.Context, file string) (Verdict, error) {
 	return v, nil
 }
 
-// ApplyOptions says how to apply a patch to a working tree.
 type ApplyOptions struct {
-	Repo     string // top directory of the working tree
-	File     string // "<sha256>.patch"
+	Repo     string
+	File     string
 	Verdict  Verdict
 	Base     Base
-	Policy   Policy // AllowPath comes from the command line
+	Policy   Policy
 	Skipped  []string
-	Force    bool // accept warnings
-	Check    bool // change nothing
+	Force    bool
+	Check    bool
 	ThreeWay bool
 }
 
-// Reasons why Apply leaves the working tree alone.
 const (
 	ErrRefused    = Error("patch refused")
 	ErrNeedsForce = Error("patch has warnings, read them and use --force")
 )
 
-// Error is a constant error, so that nobody can replace it at run time.
 type Error string
 
-// Error implements error.
 func (e Error) Error() string { return string(e) }
 
-// Apply changes files in the working tree. It never stages and never commits.
-// The returned verdict is the one that decided.
 func Apply(ctx context.Context, o ApplyOptions) (Verdict, error) {
 	v := o.Verdict
 	// The digest in the name proves content and size, also without a verdict.
@@ -538,8 +507,7 @@ func Apply(ctx context.Context, o ApplyOptions) (Verdict, error) {
 	return v, g.Run(ctx, nil, nil, append(args, o.File)...)
 }
 
-// threeWay gives git a copy of the index and its own object directory, because
-// --3way would stage its result otherwise.
+// --3way would stage its result, so git gets a copy of the index and its own object directory.
 func threeWay(ctx context.Context, g *gitx.Git, o ApplyOptions) (*gitx.Git, func(), error) {
 	tmp, err := os.MkdirTemp(filepath.Dir(o.File), ".apply-")
 	if err != nil {
@@ -577,7 +545,6 @@ func threeWay(ctx context.Context, g *gitx.Git, o ApplyOptions) (*gitx.Git, func
 	return g, done, nil
 }
 
-// checkParents refuses to write through a symlink in the user's own tree.
 func checkParents(ctx context.Context, repo string, files []File) error {
 	root, err := os.OpenRoot(repo)
 	if err != nil {
