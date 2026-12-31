@@ -129,8 +129,8 @@ type Meta struct {
 // Adapter reads Body to find the provider code.
 type StatusError struct {
 	Status int
-	Header http.Header
-	Body   []byte // nil when it was over the limit or broke off
+	Header http.Header // Retry-After, Date and, with Req.NoAuth, Location
+	Body   []byte      // nil when it was over the limit or broke off
 	// PriorUncertain is set when an earlier try of the same call may have
 	// reached the provider, so a clean refusal now proves nothing.
 	PriorUncertain bool
@@ -272,10 +272,22 @@ func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Respons
 		if err != nil || int64(len(raw)) > c.maxErr {
 			raw = nil // the first part alone can look like a clear reply
 		}
-		return nil, &StatusError{Status: resp.StatusCode, Header: resp.Header, Body: raw}
+		return nil, &StatusError{Status: resp.StatusCode, Header: useful(resp.Header, r.NoAuth), Body: raw}
 	}
 	resp.Body = &pacedBody{ReadCloser: resp.Body, release: sync.OnceFunc(release)}
 	return resp, nil
+}
+
+// useful keeps the headers of a refusal that a caller acts on. Any other one can echo a
+// credential. Only a request without a credential may learn where a redirect goes.
+func useful(h http.Header, noAuth bool) http.Header {
+	out := http.Header{}
+	for _, name := range []string{"Retry-After", "Date", "Location"} {
+		if v := h[name]; len(v) > 0 && (name != "Location" || noAuth) {
+			out[name] = v
+		}
+	}
+	return out
 }
 
 // turn waits for the Pacer. The check of ctx has the last word, because it may

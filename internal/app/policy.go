@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,9 +13,14 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/serhii12/burst/internal/httpx"
 )
 
-const systemPolicyPath = "/etc/burst/policy.json"
+const (
+	systemPolicyPath = "/etc/burst/policy.json"
+	maxPolicy        = 64 << 10
+)
 
 // hostPolicy is the root-owned guard of a shared machine. It names the users
 // that may not run burst and the directories that burst may not touch.
@@ -57,8 +63,17 @@ func loadPolicy(ctx context.Context, path string, ownerUID uint32) (hostPolicy, 
 	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
 		return bad(errors.New("it changed while it was opened"))
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, 64<<10))
-	if err != nil {
+	raw, err := io.ReadAll(io.LimitReader(f, maxPolicy+1))
+	switch {
+	case err != nil:
+		return bad(err)
+	case len(raw) > maxPolicy:
+		return bad(fmt.Errorf("it is larger than %d bytes", maxPolicy))
+	case !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")): // null would mean "no guard"
+		return bad(errors.New("it is not a JSON object"))
+	}
+	// Of two equal names the decoder takes the last, which can empty the first.
+	if err := httpx.Unambiguous(raw); err != nil {
 		return bad(err)
 	}
 	if err := strict(raw, &p); err != nil {

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,6 +46,22 @@ func TestRedirectNeverLeaksCredentials(t *testing.T) {
 	}
 	if leaked.Load() {
 		t.Fatal("redirect was followed")
+	}
+}
+
+func TestARefusalKeepsOnlySafeHeaders(t *testing.T) {
+	c := client(t, func(w http.ResponseWriter, r *http.Request) {
+		for _, name := range []string{"Retry-After", "Date", "Location", "Www-Authenticate", "X-Request-Key", "Set-Cookie"} {
+			w.Header()[name] = []string{"one", "two"}
+		}
+		w.WriteHeader(302)
+	})
+	for noAuth, want := range map[bool][]string{false: {"Date", "Retry-After"}, true: {"Date", "Location", "Retry-After"}} {
+		_, err := c.Stream(t.Context(), Req{Method: "GET", Path: "/x", NoAuth: noAuth})
+		se, ok := errors.AsType[*StatusError](err)
+		if !ok || !slices.Equal(slices.Sorted(maps.Keys(se.Header)), want) || len(se.Header["Location"]) != 2*len(want[2:]) {
+			t.Errorf("no credential %v: %v", noAuth, err)
+		}
 	}
 }
 
