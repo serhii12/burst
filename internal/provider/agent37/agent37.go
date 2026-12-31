@@ -527,13 +527,15 @@ func cut(err error) error {
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// wrap adds the time limit that the cloud doesn't have. The fallback does the
-// same with bash alone, for an image without GNU timeout.
+// wrap adds the time limit that the cloud doesn't have. The fallback is for an image without GNU
+// timeout. It gives the script a process group, so that its children end with it.
 func wrap(script string, seconds int64) string {
-	return "B=" + quote(script) + "; if timeout -k 1 5 true >/dev/null 2>&1; then exec timeout -k 5 " + strconv.FormatInt(seconds, 10) + ` bash --noprofile --norc -c "$B"; fi
-bash --noprofile --norc -c "$B" & p=$!
-( sleep ` + strconv.FormatInt(seconds, 10) + `; kill -TERM $p; sleep 5; kill -KILL $p ) >/dev/null 2>&1 & w=$!
-wait $p; r=$?; kill $w 2>/dev/null; exit $r`
+	limit := strconv.FormatInt(seconds, 10)
+	return "B=" + quote(script) + "; if timeout -k 1 5 true >/dev/null 2>&1; then exec timeout -k 5 " + limit + ` bash --noprofile --norc -c "$B"; fi
+exec bash --noprofile --norc -c 'set -m
+bash --noprofile --norc -c "$1" </dev/null & p=$!
+( sleep "$2"; kill -TERM -- "-$p"; sleep 5; kill -KILL -- "-$p" ) >/dev/null 2>&1 & w=$!
+wait "$p"; r=$?; kill -- "-$w" 2>/dev/null; exit "$r"' _ "$B" ` + limit
 }
 
 type execRequest struct {

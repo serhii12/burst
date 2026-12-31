@@ -248,6 +248,39 @@ func (c *claim) overflow(ctx context.Context) error {
 	return nil
 }
 
+// deadline wants a command that is over its time to end with all its children, and an honest word
+// about that. A cloud that breaks this breaks it in both tries.
+func (c *claim) deadline(ctx context.Context) error {
+	// In a busy guest the first try can end before the command has started, or in the very moment
+	// in which it makes its child. Some systems then miss the child.
+	again, err := c.overdue(ctx, 1)
+	if again {
+		_, err = c.overdue(ctx, 3)
+	}
+	return err
+}
+
+// overdue runs a command whose child would write a file two seconds after the limit. again says
+// that more time could change the verdict.
+func (c *claim) overdue(ctx context.Context, limit int) (again bool, err error) {
+	started, late := fmt.Sprintf("%s/dl-started-%d", c.ref.WorkDir, limit), fmt.Sprintf("%s/dl-late-%d", c.ref.WorkDir, limit)
+	res, err := c.exec(ctx, fmt.Sprintf(`echo started > '%s' && bash -c 'sleep %d && echo late > "$1"' _ '%s' >/dev/null 2>&1`, started, limit+2, late), time.Duration(limit)*time.Second)
+	if err != nil {
+		f, ok := errors.AsType[*provider.Fault](err)
+		if !ok || f.Effect == provider.EffectRejected || f.Kind != provider.FaultRetryable && (f.Kind != provider.FaultCanceled || ctx.Err() != nil) ||
+			!slices.Contains([]string{"timed_out", "job_cancelled", ""}, f.Code) {
+			return false, fmt.Errorf("an overdue command gives no timeout: %w", err)
+		}
+	} else if !res.Completed || res.Exit == 0 || res.Exit == 127 {
+		return false, fmt.Errorf("an overdue command ended as if nothing was wrong: completed=%v, exit %d", res.Completed, res.Exit)
+	}
+	res, err = c.exec(ctx, fmt.Sprintf("sleep 3; [ -f '%s' ] && [ ! -e '%s' ] && echo stopped", started, late), 15*time.Second)
+	if err != nil || !res.Completed || res.Exit != 0 || string(res.Stdout) != "stopped\n" {
+		return err == nil, errors.Join(fmt.Errorf("an overdue command never started or went on: exit %d, %q", res.Exit, res.Stdout), err)
+	}
+	return false, nil
+}
+
 // Conformance checks the contract of the provider Seam.
 func Conformance(t *testing.T, h Harness) {
 	p, ctx := h.Provider, t.Context()
@@ -382,7 +415,7 @@ nohup $s sh -c "sleep 1; echo alive > $1" </dev/null >/dev/null 2>&1 &' x '` + f
 	for _, claims := range []struct {
 		name string
 		hold func(context.Context) error
-	}{{"ExecOverflow", c.overflow}} {
+	}{{"ExecOverflow", c.overflow}, {"ExecDeadline", c.deadline}} {
 		t.Run(claims.name, func(t *testing.T) {
 			if err := claims.hold(ctx); err != nil {
 				t.Error(err)

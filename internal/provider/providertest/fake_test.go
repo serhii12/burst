@@ -20,6 +20,7 @@ func TestMain(m *testing.M) { Main(m) }
 func TestFakeConforms(t *testing.T) {
 	for name, polls := range map[string]int{"sync delete": 0, "async delete": 3} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			f := NewFake("acct")
 			f.BootPolls, f.DeletePolls = 2, polls
 			f.NewGuest = func(string) Guest { return NewShellGuest(t) }
@@ -66,13 +67,26 @@ func guestClaim(t *testing.T, twist func(f *Fake) func(context.Context, provider
 // tells the one lie it is there for.
 func TestADishonestCloudFailsTheSuite(t *testing.T) {
 	type runs = func(context.Context, provider.Ref, provider.Command) (provider.ExecResult, error)
+	overflow := func(c *claim) func(context.Context) error { return c.overflow }
+	deadline := func(c *claim) func(context.Context) error { return c.deadline }
+	// overdue answers itself for a command with a short limit, and never for the look after it.
+	overdue := func(answer func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error)) func(*Fake) runs {
+		return func(f *Fake) runs {
+			return func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+				if cmd.Timeout > 5*time.Second {
+					return f.Exec(ctx, ref, cmd)
+				}
+				return answer(ctx, f, ref, cmd)
+			}
+		}
+	}
 	for name, tt := range map[string]struct {
 		hold  func(*claim) func(context.Context) error
 		twist func(f *Fake) runs // nil for an honest cloud
 		want  string             // a part of the complaint
 	}{
-		"overflow": {func(c *claim) func(context.Context) error { return c.overflow }, nil, ""},
-		"overflow, clipping": {func(c *claim) func(context.Context) error { return c.overflow }, func(f *Fake) runs {
+		"overflow": {overflow, nil, ""},
+		"overflow, clipping": {overflow, func(f *Fake) runs {
 			return func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 				res, err := f.Exec(ctx, ref, cmd)
 				if overCap(err) { // the cloud keeps quiet about the rest
@@ -81,13 +95,35 @@ func TestADishonestCloudFailsTheSuite(t *testing.T) {
 				return res, err
 			}
 		}, "one byte over the cap"},
-		"overflow, clipping early": {func(c *claim) func(context.Context) error { return c.overflow }, func(f *Fake) runs {
+		"overflow, clipping early": {overflow, func(f *Fake) runs {
 			return func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 				res, err := f.Exec(ctx, ref, cmd)
 				res.Stdout = res.Stdout[:len(res.Stdout)/2]
 				return res, err
 			}
 		}, "at the cap"},
+		"deadline": {deadline, nil, ""},
+		"deadline, patient": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+			cmd.Timeout = 10 * time.Second // the command goes on behind the answer
+			f.Exec(ctx, ref, cmd)
+			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "timed_out"}
+		}), "never started or went on"},
+		"deadline, patient and proud of it": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+			cmd.Timeout = 10 * time.Second
+			return f.Exec(ctx, ref, cmd)
+		}), "as if nothing was wrong"},
+		"deadline, never ran": {deadline, overdue(func(context.Context, *Fake, provider.Ref, provider.Command) (provider.ExecResult, error) {
+			return provider.ExecResult{Completed: true, Exit: 1}, nil
+		}), "never started or went on"},
+		"deadline, no such shell": {deadline, overdue(func(context.Context, *Fake, provider.Ref, provider.Command) (provider.ExecResult, error) {
+			return provider.ExecResult{Completed: true, Exit: 127}, nil
+		}), "as if nothing was wrong"},
+		"deadline, refused": {deadline, overdue(func(context.Context, *Fake, provider.Ref, provider.Command) (provider.ExecResult, error) {
+			return provider.ExecResult{}, provider.Reject(provider.FaultRetryable, "fake", "exec", "too busy")
+		}), "gives no timeout"},
+		"deadline, another reason": {deadline, overdue(func(context.Context, *Fake, provider.Ref, provider.Command) (provider.ExecResult, error) {
+			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "sandbox_busy"}
+		}), "gives no timeout"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
@@ -280,17 +281,42 @@ func TestListIsStreamedAndMustBeComplete(t *testing.T) {
 	}
 }
 
+// TestWatchdogWithoutTimeout runs the wrapper in each plain shell of this machine. dash has no job
+// control without a terminal, so it can't make the process group itself.
 func TestWatchdogWithoutTimeout(t *testing.T) {
-	g := providertest.NewShellGuest(t)
-	g.Shell = []string{"sh", "-c"}
+	shells := []string{"sh"}
+	if _, err := exec.LookPath("dash"); err == nil {
+		shells = append(shells, "dash")
+	}
 	for name, hide := range map[string]string{"timeout": "", "bash only": "timeout() { return 127; }\n"} {
-		began := time.Now()
-		res, err := g.Exec(t.Context(), provider.Command{Script: hide + wrap("echo \"it's up\"; sleep 20", 1), Timeout: 15 * time.Second})
-		if err != nil || res.Exit == 0 || string(res.Stdout) != "it's up\n" || time.Since(began) > 9*time.Second {
-			t.Errorf("%s: %+v %v after %s", name, res, err, time.Since(began))
-		}
-		if res, err := g.Exec(t.Context(), provider.Command{Script: hide + wrap("exit 5", 30), Timeout: 15 * time.Second}); err != nil || res.Exit != 5 {
-			t.Errorf("%s: %+v %v", name, res, err)
+		for _, shell := range shells {
+			t.Run(name+"/"+shell, func(t *testing.T) {
+				t.Parallel()
+				g := providertest.NewShellGuest(t)
+				g.Shell = []string{shell, "-c"}
+				run := func(script string, limit int64) (provider.ExecResult, time.Duration) {
+					t.Helper()
+					began := time.Now()
+					res, err := g.Exec(t.Context(), provider.Command{Script: hide + wrap(script, limit), Timeout: 15 * time.Second})
+					if err != nil {
+						t.Error(err)
+					}
+					return res, time.Since(began)
+				}
+				if res, took := run("echo \"it's up\"; sleep 20", 1); res.Exit == 0 || string(res.Stdout) != "it's up\n" || took > 9*time.Second {
+					t.Errorf("%+v after %s", res, took)
+				}
+				if res, took := run("exit 5", 30); res.Exit != 5 || took > 9*time.Second {
+					t.Errorf("%+v after %s", res, took)
+				}
+				// A child of the script dies with it, although the script itself only waits.
+				if res, took := run(`echo x > started; bash -c "sleep 6 && echo x > late" >/dev/null 2>&1; true`, 3); res.Exit == 0 || took > 11*time.Second {
+					t.Errorf("%+v after %s", res, took)
+				}
+				if res, _ := run("sleep 5; [ -f started ] && [ ! -e late ] && echo stopped", 12); string(res.Stdout) != "stopped\n" {
+					t.Errorf("the child outlived the time limit: %+v", res)
+				}
+			})
 		}
 	}
 }
