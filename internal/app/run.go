@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +20,6 @@ import (
 	"github.com/serhii12/burst/internal/gitx"
 	"github.com/serhii12/burst/internal/guest"
 	"github.com/serhii12/burst/internal/lease"
-	"github.com/serhii12/burst/internal/patch"
 	"github.com/serhii12/burst/internal/provider"
 	"github.com/serhii12/burst/internal/source"
 )
@@ -28,8 +28,6 @@ const (
 	maxJobs    = 10000
 	maxJobLine = 32 << 10
 	setupTime  = 5 * time.Minute // of the TTL, for boot, upload and collection
-
-	codeExport = "export" // the tree is to blame, and no command of burst can repair it
 )
 
 // jobFlags are the flags that run and wave share.
@@ -128,7 +126,7 @@ type jobLine struct {
 func (a *app) readJobs(ctx context.Context, name string, base engine.Task) ([]engine.Task, error) {
 	in := a.Stdin
 	if name != "-" {
-		if err := a.policy.checkPath(ctx, "--jobs", name); err != nil {
+		if err := a.allowed(ctx, "--jobs", name); err != nil {
 			return nil, err
 		}
 		f, err := os.Open(name)
@@ -195,7 +193,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	}
 	all, ttl, err := a.plan(ctx, j, rd, tasks)
 	if err != nil {
-		return 0, &usageError{coded(codeUsage, "", err)}
+		return 0, refuse(codeUsage, "", err)
 	}
 	w := engine.WaveSpec{
 		Tasks: all, Size: size, TTL: ttl, Parallel: cmp.Or(parallel, c.Defaults.Parallel), MaxAttempts: cmp.Or(j.attempts, c.Defaults.MaxAttempts),
@@ -205,14 +203,14 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		w.Profiles = strings.Split(j.profiles, ",")
 	}
 	if err := rd.engine.Check(w.Profiles, ttl, 0); err != nil {
-		return 0, &usageError{err}
+		return 0, refuse(codeConfig, "burst doctor", err)
 	}
 	repo, err := a.repo(ctx, j.repo)
 	if err != nil {
-		return 0, &usageError{coded(codeExport, "", err)}
+		return 0, refuse(codeExport, "", err)
 	}
 	for _, p := range j.include {
-		if err := a.policy.checkPath(ctx, "--include", filepath.Join(repo, p)); err != nil {
+		if err := a.allowed(ctx, "--include", filepath.Join(repo, p)); err != nil {
 			return 0, &usageError{err}
 		}
 	}
@@ -221,11 +219,11 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		if ctx.Err() != nil {
 			return engine.ExitInterrupted, err
 		}
-		return 0, &usageError{coded(codeExport, "", err)}
+		return 0, refuse(codeExport, "", err)
 	}
 	defer unlock()
 	if err := rd.engine.Check(w.Profiles, ttl, src.Manifest.Bytes); err != nil {
-		return 0, &usageError{coded(codeExport, "", err)} // the first check was fine, so it's the size
+		return 0, refuse(codeExport, "", err) // the first check was fine, so it's the size
 	}
 	for _, r := range rd.engine.Preflight(ctx, w.Profiles) {
 		for _, text := range r.Info.Warnings {
@@ -238,11 +236,9 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	w.Source = src
 	results, err := rd.engine.Wave(ctx, w)
 	if err != nil {
-		return 0, &usageError{err}
+		return 0, refuse(codeConfig, "burst doctor", err)
 	}
-	code := engine.ExitCode(results, ctx.Err() != nil)
-	a.summary(src.Wave, results, code)
-	return code, nil
+	return a.summary(ctx, src.Wave, results, engine.ExitCode(results, ctx.Err() != nil), nil), nil
 }
 
 // plan turns the flags into checked tasks.
@@ -256,12 +252,12 @@ func (a *app) plan(ctx context.Context, j jobFlags, rd ready, tasks func(engine.
 		return nil, 0, err
 	}
 	for i, t := range all {
-		if err := a.checkTask(t, ttl, rd.keys); err != nil {
-			name := strconv.Quote(t.Name)
-			if _, hit := source.HoldsToken(t.Name, rd.keys.all()); hit {
-				name = strconv.Itoa(i + 1)
-			}
-			return nil, 0, fmt.Errorf("job %s: %w", name, err)
+		// First, because every later message and record has the name in it.
+		if rule, hit := source.HoldsToken(told(t), rd.keys.all()); hit {
+			return nil, 0, fmt.Errorf("the name, the command line or a report of job %d holds a secret (%s), use --env-file for one that the job needs", i+1, rule)
+		}
+		if err := checkTask(t, ttl); err != nil {
+			return nil, 0, fmt.Errorf("job %q: %w", t.Name, err)
 		}
 	}
 	return all, ttl, nil
@@ -315,8 +311,15 @@ func (a *app) baseTask(ctx context.Context, j jobFlags, rd ready) (engine.Task, 
 	return t, ttl, nil
 }
 
+// told is all of a job that others may read. The name is there twice, because a key with a
+// control character in it is whole again on a terminal.
+func told(t engine.Task) string {
+	parts := []string{t.Name, engine.Printable(t.Name), t.Job.Command, t.Job.Setup}
+	return strings.Join(slices.Concat(parts, t.Job.Argv, t.Reports), "\n")
+}
+
 // checkTask finds every problem that would otherwise cost a sandbox.
-func (a *app) checkTask(t engine.Task, ttl time.Duration, keys secrets) error {
+func checkTask(t engine.Task, ttl time.Duration) error {
 	if err := t.Job.Validate(); err != nil {
 		return err
 	}
@@ -328,17 +331,13 @@ func (a *app) checkTask(t engine.Task, ttl time.Duration, keys secrets) error {
 			return err
 		}
 	}
-	text := strings.Join(append([]string{t.Name, t.Job.Command, t.Job.Setup}, t.Job.Argv...), "\n")
-	if rule, hit := source.HoldsToken(text, keys.all()); hit {
-		return fmt.Errorf("the name or the command line holds a secret (%s), use --env-file", rule)
-	}
 	return nil
 }
 
 // envFile reads job variables. A key made for the job is fine. A provider key
 // of this machine or a personal login token is not.
 func (a *app) envFile(ctx context.Context, name string, keys secrets) ([]guest.EnvVar, error) {
-	if err := a.policy.checkPath(ctx, "--env-file", name); err != nil {
+	if err := a.allowed(ctx, "--env-file", name); err != nil {
 		return nil, err
 	}
 	f, err := os.Open(name)
@@ -379,7 +378,7 @@ func (a *app) repo(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := a.policy.checkPath(ctx, "--repo", abs); err != nil {
+	if err := a.allowed(ctx, "--repo", abs); err != nil {
 		return "", err
 	}
 	top, err := source.TopLevel(ctx, abs)
@@ -395,7 +394,7 @@ func (a *app) repo(ctx context.Context, dir string) (string, error) {
 		return "", err
 	}
 	for what, p := range map[string]string{"repo": top, "Git directory": strings.TrimSuffix(string(common), "\n")} {
-		if err := a.policy.checkPath(ctx, what, p); err != nil {
+		if err := a.allowed(ctx, what, p); err != nil {
 			return "", err
 		}
 	}
@@ -431,79 +430,32 @@ func (a *app) export(ctx context.Context, repo string, j jobFlags, rd ready) (en
 	return src, unlock, nil
 }
 
-// resultLine is the JSON form of one result.
-type resultLine struct {
-	Event   string        `json:"event"`
-	Lease   string        `json:"lease,omitempty"`
-	Task    string        `json:"task,omitempty"`
-	Profile string        `json:"profile,omitempty"`
-	Outcome lease.Outcome `json:"outcome"`
-	Cleanup lease.Cleanup `json:"cleanup"`
-	Exit    *int          `json:"exit,omitempty"`
-	Verdict string        `json:"verdict,omitempty"`
-	Patch   string        `json:"patch,omitempty"`
-	Report  string        `json:"report,omitempty"`
-	Skipped []string      `json:"skipped,omitempty"`
-	Detail  string        `json:"detail,omitempty"`
-	Next    string        `json:"next,omitzero"`
-}
-
-// resultNext returns the command that goes on after r, or "". It is always free, and applies
-// nothing.
-func resultNext(r engine.Result) string {
-	l := r.Lease
-	switch {
-	case r.Debt():
-		return nextReap
-	case l.PatchBytes > 0 && l.Verdict != "" && l.Verdict != patch.Reject && provider.ValidLease(l.ID):
-		return "burst apply " + l.ID + " --check"
-	}
-	return ""
-}
-
-const nextReap = "burst reap"
-
-// doneLine is the last JSON record of a run.
-type doneLine struct {
-	Event string `json:"event"`
-	Wave  string `json:"wave"`
-	Exit  int    `json:"exit"`
-	Next  string `json:"next,omitzero"`
-}
-
-func doneNext(code int) string {
-	if code == engine.ExitDebt {
-		return nextReap
-	}
-	return ""
-}
-
-func (a *app) summary(wave string, results []engine.Result, code int) {
+// summary tells how each job ended and returns the exit code of the process. A problem
+// after the jobs comes before the last record, which has the same exit code.
+func (a *app) summary(ctx context.Context, wave string, results []engine.Result, code int, after error) int {
 	debt := false
 	for _, r := range results {
-		l := r.Lease
+		l := a.shown(r.Lease)
 		debt = debt || r.Debt()
 		if a.json {
-			line(a, resultLine{
-				Event: "result", Lease: l.ID, Task: l.Name, Profile: l.Profile, Outcome: l.Outcome, Cleanup: l.Cleanup, Exit: l.Exit,
-				Verdict: l.Verdict, Patch: l.PatchSHA, Report: reportDir(l), Skipped: l.Skipped, Detail: l.Detail, Next: resultNext(r),
-			})
+			rec := resultOf(l)
+			rec.Next = resultNext(r)
+			line(a, rec)
 			continue
 		}
 		a.errorf("%s", describe(l))
 	}
+	if after != nil {
+		a.problem("collect", code, after)
+	}
+	code = a.settle(ctx, code)
 	if a.json {
-		last(a, doneLine{Event: "done", Wave: wave, Exit: code, Next: doneNext(code)})
+		line(a, doneLine{Event: "done", Wave: a.hide(wave), Exit: code, Next: doneNext(code)})
+		a.summed = true
 	} else if debt {
 		a.errorf("a sandbox may still exist and cost money. Run: burst reap")
 	}
-}
-
-func reportDir(l lease.Lease) string {
-	if l.Report {
-		return "report"
-	}
-	return ""
+	return code
 }
 
 // describe says in one line how a job ended and what to do next.

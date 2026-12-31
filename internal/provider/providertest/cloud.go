@@ -338,7 +338,7 @@ func NewHeaven(t testing.TB) *Cloud {
 	}
 	show := func(vm *simVM, up bool) node {
 		state := vm.state
-		var reason any
+		var reason node
 		if state == "" {
 			if state = "running"; !up {
 				state = "starting"
@@ -347,11 +347,11 @@ func NewHeaven(t testing.TB) *Cloud {
 		if state == "not_responding" {
 			state, reason = "running", node{"code": "not_responding", "message": "x"}
 		}
-		started := null("")
+		var started string
 		if state != "failed" && up {
 			started = stamp(vm.born)
 		}
-		return node{"sandbox": vm.id, "run": "run-" + vm.id, "state": state, "labels": vm.labels, "created_at": stamp(vm.born), "started_at": started, "stop_at": nil, "reason": reason, "size": "small", "name": vm.body["name"]}
+		return node{"sandbox": vm.id, "run": "run-" + vm.id, "state": state, "labels": vm.labels, "created_at": stamp(vm.born), "started_at": null(started), "stop_at": nil, "reason": reason, "size": "small", "name": vm.body["name"]}
 	}
 	c.Actions = []string{"create", "idle", "pause", "status", "exec", "result", "files", "delete", "fork"}
 	mux.HandleFunc("GET /v2/project", func(w http.ResponseWriter, r *http.Request) {
@@ -624,7 +624,8 @@ func NewInstabox(t testing.TB) *Cloud {
 			fail(w, r, 404, "not_found")
 			return
 		}
-		state, problem := "running", null("")
+		state := "running"
+		var problem node
 		if done {
 			state = "succeeded"
 		}

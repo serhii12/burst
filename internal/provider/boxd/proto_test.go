@@ -133,7 +133,7 @@ func (v *vendor) encode(message string, n node) []byte {
 				panic(f.name + " wants a list")
 			}
 		default:
-			out = append(out, v.scalar(f, value)...)
+			out = append(out, v.scalar(f, n)...)
 		}
 	}
 	if known != len(n) {
@@ -142,12 +142,13 @@ func (v *vendor) encode(message string, n node) []byte {
 	return out
 }
 
-func (v *vendor) scalar(f protoField, value any) []byte {
-	varint := func(n uint64) []byte {
-		if n == 0 && !f.optional {
+// scalar writes the field f of n, which holds one value.
+func (v *vendor) scalar(f protoField, n node) []byte {
+	varint := func(x uint64) []byte {
+		if x == 0 && !f.optional {
 			return nil
 		}
-		return slices.Concat(uvarint(f.number<<3), uvarint(n))
+		return slices.Concat(uvarint(f.number<<3), uvarint(x))
 	}
 	text := func(b []byte) []byte {
 		if len(b) == 0 && !f.optional {
@@ -155,7 +156,7 @@ func (v *vendor) scalar(f protoField, value any) []byte {
 		}
 		return delimited(f.number, b)
 	}
-	switch x := value.(type) {
+	switch x := n[f.name].(type) {
 	case string:
 		if f.kind == "string" {
 			return text([]byte(x))
@@ -195,7 +196,7 @@ func (v *vendor) scalar(f protoField, value any) []byte {
 			return delimited(f.number, v.encode(f.kind, x))
 		}
 	}
-	panic(fmt.Sprintf("%s is a %s, not a %T", f.name, f.kind, value))
+	panic(fmt.Sprintf("%s is a %s, not a %T", f.name, f.kind, n[f.name]))
 }
 
 // decode reads one message. strict refuses a field that the vendor doesn't have.

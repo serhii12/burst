@@ -108,10 +108,11 @@ Use `"command"` instead of `"argv"` for a bash line.
 
 - **Export:** sends `HEAD` plus staged and unstaged changes to tracked files. Pass `--include PATH` for untracked files.
 - **Per-job env:** `--env-file PATH` sends variables made for that job only. `burst` refuses its own keys and personal login tokens.
-- **Output:** job stdout goes to stdout; status lines go to stderr.
-- **JSON output:** `--json` prints one object per line. A run ends with a `done` record. A failure before that ends with `{"event":"error","exit":4,"code":"usage","message":"...","next":"burst run -h"}`. `next` names a `burst` command that helps. It's a hint, and no permission to spend money or to apply a patch.
+- **Output:** job stdout goes to stdout; status lines go to stderr. Pass `--json` for one JSON record per line on stdout. [schemas/v1.json](schemas/v1.json) describes every record, and [v1.examples.ndjson](schemas/v1.examples.ndjson) shows them.
+- **Errors for programs:** a run ends with a `done` record. A command that fails prints `{"event":"error","exit":4,"code":"not_found","message":"...","next":"burst status"}`, as its last record or right before `done`. `code` comes from a closed list, and `exit` is the exit code of the process. Don't parse stderr, its text is for people.
+- **Hints:** `next` in a record names a `burst` command that helps. It's a hint, and no permission to spend money or to apply a patch.
 - **Coding agents:** [skills/burst/SKILL.md](skills/burst/SKILL.md) teaches an agent when to ask before it spends money or applies a patch. If you want, `npx skills add serhii12/burst` installs that skill. It doesn't install the `burst` binary.
-- **Signals:** first Ctrl-C stops the job, collects results, and deletes the VM. Second Ctrl-C aborts cleanup immediately and exits `3`.
+- **Signals:** first Ctrl-C stops the job, collects results, and deletes the VM. A second Ctrl-C aborts cleanup immediately and exits `3`. It counts only after one second, so a doubled key press or a wrapper that passes the signal on can't abort by accident. When the reader of the output goes away (`burst run ... | head -1`), `burst` stops cleanly too.
 - **Crash recovery:** `burst collect LEASE` finishes the job, fetches logs/patches, and deletes the VM (within the 15-minute orphan window before `reap` claims it). If `burst` dies after it has fetched the patch, the lease says `patch_rejected` until `burst collect` has reviewed that patch. Do not move or delete the local repo before `burst apply`, because patch verification reads unchanged files from its Git objects.
 
 | Exit code | Meaning |
@@ -189,6 +190,13 @@ make fuzz     # 60s fuzz run on internal/patch
 make dist     # static binaries for darwin/arm64, linux/amd64, linux/arm64
 make live BURST_LIVE_CONFIG=~/.config/burst/config.json   # paid live check (1 VM/profile)
 make live LIVE_TAGS=live,experimental_adapters BURST_LIVE_CONFIG=FILE   # the same with boxd
+```
+
+`sdk/typescript` and `sdk/python` are thin SDKs over the binary. They have no runtime dependency, and their tests run the real `burst` and one with a cloud in memory. Neither is published yet:
+
+```bash
+(cd sdk/typescript && npm ci --ignore-scripts && npm run check && npm test)
+(cd sdk/python && python3 -m unittest discover -s tests)
 ```
 
 Read [AGENTS.md](AGENTS.md) before changing code. `internal/archtest` mechanically enforces the import DAG, zero third-party deps, strict typing, zero globals/`init()`, context propagation, and comment hygiene.

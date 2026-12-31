@@ -42,7 +42,8 @@ The most common defect here is fixing only the one provider, mode, or OS you tes
 - **Provider changes:** when touching the `Provider` Seam, pagination, JSON decoding, fault mapping, or owner labels, check **all four default Adapters** (`boat`, `heaven`, `instabox`, `agent37`), the experimental Adapters (`boxd`, `e2b`), `fake`, `providertest.Conformance`, and `docs/providers.md`.
 - **Reaper & deletion changes:** verify both **Mode A** (local leases + `burst reap`) and **Mode B** (`burst reap --stateless` with write-ahead receipts), plus `burst collect` and `burst doctor`.
 - **Experimental Adapters:** experimental Adapters (`boxd`, `e2b`) stay out of an ordinary build. Their packages carry **no** build tag, so every `go test ./...` covers them. Only `internal/app/experimental_{on,off}.go` and their tests carry `experimental_adapters`, and `experimental_on.go` is the only file that imports them.
-- **CLI & contract changes:** check human output, `--json` NDJSON events, exit codes (`0/1/2/3/4/130`), and `README.md`.
+- **CLI & contract changes:** check human output, `--json` NDJSON records, exit codes (`0/1/2/3/4/130`), and `README.md`. Every record lives in `internal/app/wire.go` and in `schemas/v1.json`. `BURST_UPDATE=1 go test ./internal/app` rewrites what is made from them.
+- **SDK changes:** `sdk/typescript` and `sdk/python` keep one set of limits, rules, and argument checks, so change both. Neither may get a runtime dependency, an install script, or a `SIGKILL`: only a living `burst` deletes its sandboxes.
 - **Cross-OS changes:** check both macOS (`darwin`) and Linux (`linux/amd64`, `linux/arm64`) — especially `flock`, atomic renames, permissions, and POSIX guest scripts.
 
 ## Design Language (Deep Modules)
@@ -69,7 +70,9 @@ Most rules below are mechanically enforced by `internal/archtest` on every `go t
 - **Strict typing** (`internal/archtest`): no `any`, `interface{}`, `map[string]any`, or empty-interface aliases (like `json.Token`) in domain or Adapter code, except tightly scoped printf-style formatters.
 - **Explicit state machines**: every stateful lifecycle (HTTP retries, patch grammar validation, lease lifecycle, admission gate, deletion settlement, reaper reconciliation, run/recovery execution) lives in **one readable file** as an explicit reducer or transition table with clear state and event names. Impossible states must be unrepresentable or rejected at the transition boundary.
 - **Clean Go & comment discipline** (`internal/archtest`):
-  - No shape words in symbol names (`*Map`, `*List`, `*Slice`, `*Array`, `*Dict`, `*Set`, `*Obj`).
+  - No symbol name repeats its type. The check reads the type: a variable, parameter, or field may not end in `Map`/`Dict` (a map), `Slice`, `Array`, `List` (a slice or array), `Set` (a map to `bool` or `struct{}`), `Ptr` (a pointer), or `Obj` (a struct or a pointer to one). A type may not be called `IName` or `*Interface` (an interface), `*Struct` (a struct), or `*Impl` (anything). No symbol has "shape" in its name.
+  - No loop clones what it builds (`acc = append(slices.Clone(acc), x)`): append in place.
+  - No known type gets lost: no concrete value in an `any` variable, no assertion on a value whose type was known, and no function that asks its own `any` parameter for a type. `v, ok` and `// SAFETY:` don't excuse these.
   - Comments explain *why*, never *what* — keep them short (max 2 lines per block), with zero narration comments, decorative banners, file-header banners, or review-tag comments (`// P0:`, `// P1:`).
   - Any `unsafe` or unchecked type assertion needs an inline `// SAFETY: <reason>` comment.
   - Prefer straight-line early returns, value semantics for pure logic, `errors.AsType` / `errors.Is`, and `omitzero` JSON tags.
@@ -112,6 +115,7 @@ done
 
 - Run the four builds again with `-tags experimental_adapters`.
 - When changing `internal/provider/e2b/connect.go`, also run `go test -run '^$' -fuzz=FuzzReadExecStream -fuzztime=30s ./internal/provider/e2b`.
+- When changing `sdk/`, `schemas/`, or a `--json` record, also run `npm ci --ignore-scripts && npm run check && npm test` in `sdk/typescript` and `python3 -m unittest discover -s tests` in `sdk/python`.
 - When changing `internal/patch`, also run `go test -fuzz=FuzzInspect -fuzztime=30s ./internal/patch`.
 - When changing `wire.go` or `frame.go` of `internal/provider/boxd`, also run `FuzzParse` and `FuzzReply` there for 30s each. `testdata/api.proto` is the pinned vendor document. Its codec in `proto_test.go` may never share code with `wire.go`.
 

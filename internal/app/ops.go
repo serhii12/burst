@@ -52,7 +52,7 @@ func pick(s *lease.Store, pos []string, wave string, all bool) ([]lease.Lease, e
 func find(s *lease.Store, id string) (lease.Lease, error) {
 	l, err := s.Get(id)
 	if errors.Is(err, lease.ErrNotFound) {
-		err = &usageError{err}
+		err = refuse(codeNotFound, "burst status", err)
 	}
 	return l, err
 }
@@ -64,7 +64,7 @@ func (a *app) status(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	_, s, err := a.load(ctx, runsJobs)
+	c, s, err := a.load(ctx, runsJobs)
 	if err != nil {
 		return 0, err
 	}
@@ -72,9 +72,17 @@ func (a *app) status(ctx context.Context, args []string) (int, error) {
 	if leases == nil && err != nil {
 		return 0, err
 	}
+	a.remember(c.readable())
+	for i, l := range leases {
+		leases[i] = a.shown(l)
+	}
 	if a.json {
 		for _, l := range leases {
-			last(a, l)
+			if damage := recordable(l); damage != nil {
+				err = errors.Join(err, damage)
+				continue
+			}
+			line(a, statusOf(l))
 		}
 		return engine.ExitOK, err
 	}
@@ -122,7 +130,7 @@ func (a *app) cancel(ctx context.Context, args []string) (int, error) {
 	errs := []error{listErr}
 	for _, w := range waves {
 		if err := s.CancelWave(w); errors.Is(err, lease.ErrNotFound) && len(leases) == 0 {
-			return 0, &usageError{err}
+			return 0, refuse(codeNotFound, "burst status", err)
 		} else if err != nil {
 			errs = append(errs, err)
 			continue
@@ -166,7 +174,7 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	if len(pos) != 1 {
 		return 0, badUsage("want: burst collect LEASE [--wait] [--out DIR]")
 	}
-	if err := a.policy.checkPath(ctx, "--out", *out); err != nil {
+	if err := a.allowed(ctx, "--out", *out); err != nil {
 		return 0, &usageError{err}
 	}
 	rd, err := a.start(ctx, provider.SizeUnset, runsJobs)
@@ -177,6 +185,12 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := recordable(a.shown(l)); a.json && err != nil {
+		if l.Debt() {
+			return engine.ExitDebt, err
+		}
+		return 0, err
+	}
 	// Without its export no patch can come home, but the machine must still go.
 	src, srcErr := waveSource(ctx, rd.store, l)
 	if srcErr != nil {
@@ -184,7 +198,7 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	}
 	res, err := rd.engine.Collect(ctx, a.Abort, l.ID, src, *wait)
 	if errors.Is(err, lease.ErrBusy) {
-		return 0, &usageError{&codedError{code: "busy", next: "burst collect " + l.ID + " --wait", err: fmt.Errorf("%w, use --wait", err)}}
+		return 0, refuse(codeBusy, "burst collect "+l.ID+" --wait", fmt.Errorf("%w, use --wait", err))
 	}
 	if err != nil {
 		if res.Lease.ID != "" && res.Lease.Debt() {
@@ -198,11 +212,10 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	if *out != "" {
 		// The results are home already, so an interrupt must not lose the copy.
 		if copyErr = copyBundle(context.WithoutCancel(ctx), rd.store.Path(l.ID), *out); copyErr != nil {
-			code = max(code, engine.ExitInfra) // before the summary, which tells the exit code
+			code, copyErr = combineExit(code, engine.ExitInfra), &codedError{codeInfra, "burst status " + l.ID, copyErr}
 		}
 	}
-	a.summary(l.Wave, results, code)
-	return code, copyErr
+	return a.summary(ctx, l.Wave, results, code, copyErr), copyErr
 }
 
 // copyBundle copies the results of one lease. It never replaces a file.
@@ -268,14 +281,14 @@ func (a *app) apply(ctx context.Context, args []string) (int, error) {
 		return 0, err
 	}
 	if l.PatchSHA == "" {
-		return 0, &usageError{&codedError{code: "not_found", next: "burst status", err: fmt.Errorf("lease %s has no patch", l.ID)}}
+		return 0, refuse(codeUsage, "burst status "+l.ID, fmt.Errorf("lease %s has no patch", l.ID))
 	}
 	if *repo == "" {
 		*repo = l.Repo
 	}
 	dir, err := a.repo(ctx, *repo)
 	if err != nil {
-		return 0, &usageError{coded(codeExport, "", err)}
+		return 0, refuse(codeUsage, "", err)
 	}
 	src, err := waveSource(ctx, s, l)
 	if err != nil {
@@ -293,7 +306,7 @@ func (a *app) apply(ctx context.Context, args []string) (int, error) {
 		Force: *force, Check: *check, ThreeWay: *threeWay,
 	})
 	if a.json {
-		last(a, verdict)
+		line(a, verdictOf(verdict))
 	} else {
 		for _, x := range verdict.Findings {
 			hint := ""
@@ -324,6 +337,7 @@ func (a *app) reap(ctx context.Context, args []string) (int, error) {
 	} else if len(pos) > 0 {
 		return 0, badUsage("reap takes no argument")
 	}
+	a.mute = a.json // the report has every deletion
 	u := runsJobs
 	if *stateless {
 		u = reaperOnly
@@ -338,7 +352,7 @@ func (a *app) reap(ctx context.Context, args []string) (int, error) {
 	})
 	code := rep.ExitCode()
 	if a.json {
-		last(a, rep)
+		line(a, rep)
 	} else {
 		if rep.Busy && !*quiet {
 			a.errorf("another reap is running")
@@ -358,7 +372,7 @@ func (a *app) reap(ctx context.Context, args []string) (int, error) {
 		}
 	}
 	if err = errors.Join(rd.partial, err); err != nil { // the healthy accounts are clean by now
-		return max(code, engine.ExitJobFailed), err
+		return combineExit(code, engine.ExitJobFailed), err
 	}
 	return code, nil
 }

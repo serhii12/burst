@@ -75,6 +75,61 @@ jobs:
           go test -run xxx -fuzz=FuzzReply -fuzztime=15s ./internal/provider/boxd
           go test -run '^$' -fuzz=FuzzReadExecStream -fuzztime=15s ./internal/provider/e2b
 
+  sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: # the oldest version that each SDK takes, and a new one
+          - { os: ubuntu-latest, node: "22.x", python: "3.11" }
+          - { os: macos-latest, node: "26.x", python: "3.15" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Build the binaries that the SDKs are tested with
+        run: |
+          go build -o "$RUNNER_TEMP/burst" ./cmd/burst
+          go test -c -o "$RUNNER_TEMP/burst-fake" ./internal/app
+          echo "BURST_BIN=$RUNNER_TEMP/burst" >> "$GITHUB_ENV"
+          echo "BURST_FAKE_BIN=$RUNNER_TEMP/burst-fake" >> "$GITHUB_ENV"
+
+      - name: TypeScript SDK (types, tests, packages)
+        working-directory: sdk/typescript
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+          npm test
+
+      - name: Python dev tools, outside of the checkout
+        run: |
+          python -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet --require-hashes --only-binary :all: -r sdk/python/requirements-dev.txt
+
+      - name: Check the schema with an independent validator
+        run: |
+          "$RUNNER_TEMP/tools/bin/python" schemas/check.py
+
+      - name: Python SDK (types, tests, wheels)
+        working-directory: sdk/python
+        run: |
+          "$RUNNER_TEMP/tools/bin/mypy"
+          python -m unittest discover -s tests
+
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -93,13 +148,13 @@ jobs:
 
   checks-passed:
     if: always()
-    needs: [test, secrets]
+    needs: [test, sdk, secrets]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Verify all jobs passed
         run: |
-          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.secrets.result }}" != "success" ]; then
-            echo "Required checks failed: test=${{ needs.test.result }} secrets=${{ needs.secrets.result }}"
+          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.sdk.result }}" != "success" ] || [ "${{ needs.secrets.result }}" != "success" ]; then
+            echo "Required checks failed: test=${{ needs.test.result }} sdk=${{ needs.sdk.result }} secrets=${{ needs.secrets.result }}"
             exit 1
           fi

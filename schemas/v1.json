@@ -1,0 +1,747 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/serhii12/burst/schemas/v1.json",
+  "title": "burst --json, version 1",
+  "description": "One line that burst prints on stdout with --json. The text on stderr is for people and has no fixed form.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/EventRecord"
+    },
+    {
+      "$ref": "#/$defs/ResultRecord"
+    },
+    {
+      "$ref": "#/$defs/DoneRecord"
+    },
+    {
+      "$ref": "#/$defs/StatusRecord"
+    },
+    {
+      "$ref": "#/$defs/VerdictRecord"
+    },
+    {
+      "$ref": "#/$defs/ReapReportRecord"
+    },
+    {
+      "$ref": "#/$defs/CheckRecord"
+    },
+    {
+      "$ref": "#/$defs/ErrorRecord"
+    }
+  ],
+  "$defs": {
+    "EventRecord": {
+      "description": "One line of progress.",
+      "type": "object",
+      "properties": {
+        "time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "event": {
+          "$ref": "#/$defs/EventKind"
+        },
+        "lease": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string",
+          "description": "Name of the job."
+        },
+        "profile": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "description": "Job output for the kind log, else a note for a person."
+        }
+      },
+      "required": [
+        "time",
+        "event"
+      ],
+      "additionalProperties": false
+    },
+    "ResultRecord": {
+      "description": "How one job ended, and whether its sandbox is gone.",
+      "type": "object",
+      "properties": {
+        "event": {
+          "const": "result"
+        },
+        "lease": {
+          "type": "string",
+          "description": "Missing when the job never got a sandbox."
+        },
+        "task": {
+          "type": "string",
+          "description": "Name of the job."
+        },
+        "profile": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        },
+        "cleanup": {
+          "$ref": "#/$defs/Cleanup"
+        },
+        "exit": {
+          "type": "integer",
+          "description": "Exit code of the job itself."
+        },
+        "verdict": {
+          "$ref": "#/$defs/VerdictLevel"
+        },
+        "patch": {
+          "type": "string",
+          "description": "SHA-256 of the returned patch."
+        },
+        "report": {
+          "type": "string",
+          "description": "Directory of the reports inside the lease."
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Paths that are not in the patch."
+        },
+        "detail": {
+          "type": "string"
+        },
+        "next": {
+          "type": "string",
+          "description": "A burst command that goes on from here. It is free and changes no working tree."
+        }
+      },
+      "required": [
+        "event",
+        "outcome",
+        "cleanup"
+      ],
+      "additionalProperties": false
+    },
+    "DoneRecord": {
+      "description": "The last record of run, wave and collect.",
+      "type": "object",
+      "properties": {
+        "event": {
+          "const": "done"
+        },
+        "wave": {
+          "type": "string"
+        },
+        "exit": {
+          "$ref": "#/$defs/ExitCode",
+          "description": "Exit code of the process."
+        },
+        "next": {
+          "type": "string",
+          "description": "A burst command that helps. It never starts a job."
+        }
+      },
+      "required": [
+        "event",
+        "wave",
+        "exit"
+      ],
+      "additionalProperties": false
+    },
+    "StatusRecord": {
+      "description": "One lease of this machine.",
+      "type": "object",
+      "properties": {
+        "event": {
+          "const": "status"
+        },
+        "lease": {
+          "type": "string"
+        },
+        "wave": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string",
+          "description": "Name of the job."
+        },
+        "pool": {
+          "type": "string"
+        },
+        "account": {
+          "$ref": "#/$defs/Account"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/Phase"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "created": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expires": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "remote_id": {
+          "type": "string",
+          "description": "ID of the sandbox at the cloud."
+        },
+        "repo": {
+          "type": "string",
+          "description": "Working tree that the job started from."
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        },
+        "exit": {
+          "type": "integer",
+          "description": "Exit code of the job itself."
+        },
+        "cleanup": {
+          "$ref": "#/$defs/Cleanup"
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "patch": {
+          "type": "string",
+          "description": "SHA-256 of the returned patch."
+        },
+        "patch_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verdict": {
+          "$ref": "#/$defs/VerdictLevel"
+        },
+        "report": {
+          "type": "string",
+          "description": "Directory of the reports inside the lease."
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Paths that are not in the patch."
+        },
+        "debt": {
+          "type": "boolean",
+          "description": "A sandbox may still exist."
+        }
+      },
+      "required": [
+        "event",
+        "lease",
+        "pool",
+        "account",
+        "profile",
+        "phase",
+        "attempt",
+        "created",
+        "updated",
+        "expires",
+        "outcome",
+        "cleanup",
+        "debt"
+      ],
+      "additionalProperties": false
+    },
+    "VerdictRecord": {
+      "description": "The review of a patch, from apply.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "policy_hash": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VerdictFile"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VerdictFinding"
+          }
+        },
+        "level": {
+          "$ref": "#/$defs/VerdictLevel"
+        }
+      },
+      "required": [
+        "version",
+        "sha256",
+        "bytes",
+        "policy_hash",
+        "files",
+        "findings",
+        "level"
+      ],
+      "additionalProperties": false
+    },
+    "ReapReportRecord": {
+      "description": "One sweep over every account, from reap.",
+      "type": "object",
+      "properties": {
+        "time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "busy": {
+          "type": "boolean",
+          "description": "Another sweep is running."
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReapAccount"
+          }
+        }
+      },
+      "required": [
+        "time",
+        "accounts"
+      ],
+      "additionalProperties": false
+    },
+    "CheckRecord": {
+      "description": "One line of the doctor.",
+      "type": "object",
+      "properties": {
+        "check": {
+          "type": "string"
+        },
+        "level": {
+          "$ref": "#/$defs/CheckLevel"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "next": {
+          "type": "string",
+          "description": "A burst command that helps. It never starts a job."
+        }
+      },
+      "required": [
+        "check",
+        "level"
+      ],
+      "additionalProperties": false
+    },
+    "ErrorRecord": {
+      "description": "Why a command failed. It is the last record, or the one before done.",
+      "type": "object",
+      "properties": {
+        "event": {
+          "const": "error"
+        },
+        "exit": {
+          "$ref": "#/$defs/ExitCode",
+          "description": "Exit code of the process."
+        },
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "type": "string",
+          "description": "One line of at most 500 bytes."
+        },
+        "next": {
+          "type": "string",
+          "description": "A burst command that helps. It never starts a job."
+        }
+      },
+      "required": [
+        "event",
+        "exit",
+        "code",
+        "message"
+      ],
+      "additionalProperties": false
+    },
+    "Account": {
+      "description": "One account at one cloud.",
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "account_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "account_id"
+      ],
+      "additionalProperties": false
+    },
+    "VerdictFile": {
+      "description": "One changed path.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "A",
+            "M",
+            "D",
+            "T"
+          ],
+          "description": "A, M, D or T."
+        },
+        "old_mode": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path",
+        "status",
+        "old_mode",
+        "mode",
+        "size"
+      ],
+      "additionalProperties": false
+    },
+    "VerdictFinding": {
+      "description": "One reason for the level of a verdict.",
+      "type": "object",
+      "properties": {
+        "level": {
+          "$ref": "#/$defs/VerdictLevel"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "override": {
+          "type": "boolean",
+          "description": "The flag --allow-path can open this refusal."
+        }
+      },
+      "required": [
+        "level",
+        "rule"
+      ],
+      "additionalProperties": false
+    },
+    "ReapAccount": {
+      "description": "The sweep of one account.",
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "seen": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kept": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deleted": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Confirmed by the cloud."
+        },
+        "pending": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Asked for or due, but not confirmed."
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "alerts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "debt": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Open leases and receipts whose sandbox belongs to another one now."
+        },
+        "list_ok": {
+          "type": "boolean",
+          "description": "The list of the cloud was complete."
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReapItem"
+          }
+        }
+      },
+      "required": [
+        "account",
+        "seen",
+        "kept",
+        "deleted",
+        "pending",
+        "failed",
+        "alerts",
+        "list_ok"
+      ],
+      "additionalProperties": false
+    },
+    "ReapItem": {
+      "description": "One decision about one sandbox or lease.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/ReapAction"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string",
+          "description": "ID of the sandbox at the cloud."
+        },
+        "lease": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "JobInput": {
+      "description": "One line for wave --jobs. It has either argv or command.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "type": "string",
+          "description": "A bash line."
+        },
+        "setup": {
+          "type": "string",
+          "description": "A bash line that runs first."
+        },
+        "timeout": {
+          "type": "string",
+          "description": "A duration such as 45m."
+        },
+        "reports": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "no_patch": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "ExitCode": {
+      "description": "Exit code of the burst process.",
+      "oneOf": [
+        {
+          "const": 0,
+          "description": "All good, and every sandbox is gone."
+        },
+        {
+          "const": 1,
+          "description": "A job failed, or a patch was refused."
+        },
+        {
+          "const": 2,
+          "description": "The cloud failed. Every sandbox is gone."
+        },
+        {
+          "const": 3,
+          "description": "A sandbox may still exist. Run: burst reap"
+        },
+        {
+          "const": 4,
+          "description": "Bad usage, config or host policy. Nothing was created."
+        },
+        {
+          "const": 130,
+          "description": "Interrupted. Every sandbox is gone."
+        }
+      ]
+    },
+    "EventKind": {
+      "description": "What happened.",
+      "type": "string",
+      "enum": [
+        "exported",
+        "left_out",
+        "creating",
+        "uploading",
+        "started",
+        "log",
+        "collecting",
+        "deleting",
+        "finished",
+        "retry",
+        "warning",
+        "alert",
+        "cleanup_failed"
+      ]
+    },
+    "Outcome": {
+      "description": "How the work ended. Empty means not yet.",
+      "type": "string",
+      "enum": [
+        "",
+        "ok",
+        "job_failed",
+        "infra_failed",
+        "canceled",
+        "expired",
+        "lost",
+        "log_overflow",
+        "patch_rejected"
+      ]
+    },
+    "Cleanup": {
+      "description": "How the deletion stands.",
+      "type": "string",
+      "enum": [
+        "none",
+        "pending",
+        "removing",
+        "confirmed",
+        "blocked"
+      ]
+    },
+    "Phase": {
+      "description": "Where a lease is in its life.",
+      "type": "string",
+      "enum": [
+        "reserved",
+        "creating",
+        "ready",
+        "running",
+        "collecting",
+        "deleting",
+        "deleted",
+        "abandoned"
+      ]
+    },
+    "Evidence": {
+      "description": "Why a deletion counts as confirmed.",
+      "type": "string",
+      "enum": [
+        "provider_confirmed",
+        "op_completed",
+        "not_found_verified",
+        "abandoned_uncreated"
+      ]
+    },
+    "VerdictLevel": {
+      "description": "How a review ended. Empty means that there was none.",
+      "type": "string",
+      "enum": [
+        "",
+        "clean",
+        "warn",
+        "reject"
+      ]
+    },
+    "CheckLevel": {
+      "description": "How a check of the doctor ended.",
+      "type": "string",
+      "enum": [
+        "ok",
+        "warn",
+        "fail"
+      ]
+    },
+    "ReapAction": {
+      "description": "What a sweep decided.",
+      "type": "string",
+      "enum": [
+        "keep",
+        "delete",
+        "would_delete",
+        "pending",
+        "failed",
+        "alert",
+        "close"
+      ]
+    },
+    "ErrorCode": {
+      "description": "What kind of problem ended the command.",
+      "type": "string",
+      "enum": [
+        "unknown_command",
+        "policy_denied",
+        "usage",
+        "config",
+        "export",
+        "not_found",
+        "busy",
+        "failed",
+        "infra",
+        "debt",
+        "interrupted",
+        "internal",
+        "error"
+      ]
+    }
+  }
+}

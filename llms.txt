@@ -12,6 +12,7 @@ If you are a coding agent, read these in order:
 - [skills/burst/SKILL.md](skills/burst/SKILL.md): how to use the CLI for a user, with the rules for money, patches and cleanup
 - [CONTRIBUTING.md](CONTRIBUTING.md): local setup, test commands, and pull request checklist
 - [SECURITY.md](SECURITY.md): threat model, guarantees, and private vulnerability reporting
+- [schemas/v1.json](schemas/v1.json): JSON Schema of every record that `--json` prints, with [examples](schemas/v1.examples.ndjson)
 
 ## Use
 
@@ -25,7 +26,7 @@ burst run --json -- go test ./...  # paid: ask the user first
 ## Package Map
 
 - `cmd/burst/`: thin CLI entrypoint and two-stage graceful signal handling
-- `internal/app/`: CLI dispatch, config loading, optional `/etc/burst/policy.json` guard, and setup helpers
+- `internal/app/`: CLI dispatch, config loading, optional `/etc/burst/policy.json` guard, setup helpers, and the `--json` records (`wire.go`)
 - `internal/engine/`: wave orchestration, run/recovery lifecycle, admission gate, deletion settlement, and reaper reconciliation
 - `internal/lease/`: durable atomic JSON + OS `flock` leases, account quota tracking, and deletion receipts
 - `internal/provider/`: 9-method `Provider` Seam, HMAC owner-proof keyring, typed faults, 4 cloud Adapters (`boat`, `heaven`, `instabox`, `agent37`) and an experimental one (`boxd`, only with `-tags experimental_adapters`) + `fake` + `providertest`
@@ -34,4 +35,5 @@ burst run --json -- go test ./...  # paid: ask the user first
 - `internal/patch/`: stage-1 grammar validator, throwaway-index inspection, policy checks, and manual apply
 - `internal/httpx/`: pacing, retry/uncertainty reducer, strict duplicate-key JSON verification, and pagination guards
 - `internal/fsx/`, `internal/gitx/`: atomic filesystem/lock primitives and Git wrappers
+- `sdk/typescript/`, `sdk/python/`: thin SDKs that bundle the binary and type every `--json` record (sync and asyncio in Python)
 - `internal/archtest/`: AST + `go/types` mechanical enforcement of DAG, zero-dep, typing, and comment rules

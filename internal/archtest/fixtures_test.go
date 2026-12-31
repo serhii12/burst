@@ -2,22 +2,25 @@ package archtest
 
 import (
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// fixture is one source text for the rules. want is a part of the only problem
-// that it has, or "" for a text without any.
+// fixture is one source text for the rules. want is a part of a problem that it has, or
+// "" for a text without any. all has a part of each problem, and there may be no other.
 type fixture struct {
 	name string
 	src  string
 	want string
+	all  []string
 	file string // "lease_impl.go" unless set
 	pkg  string // "internal/lease" unless set
 }
@@ -42,6 +45,10 @@ func judge(t *testing.T, l *loader, f fixture) []string {
 func TestRulesOnFixtures(t *testing.T) {
 	const doc = "// Package lease is a small example.\npackage lease\n"
 	const code = "package lease\n"
+	const user = code + "type User struct{ id int }\nfunc pair() (User, int) { return User{}, 1 }\n"
+	const weak, bare = "a value without a type, decode it into a named one", "type assertion without ok and without a SAFETY comment"
+	const asks = "asks the parameter v for its type at run time, take a named type instead"
+	const copied = "acc is copied on every pass of the loop, append to it instead"
 	groups := map[string][]fixture{
 		"no-shape-in-symbol-names": {
 			{name: "function", src: code + "func shapeOf() {}", want: "not as a shape"},
@@ -258,14 +265,142 @@ func TestRulesOnFixtures(t *testing.T) {
 			{name: "through a helper", file: "a_test.go", src: code + "import (\"testing\"; \"testing/synctest\")\nfunc help(t *testing.T) { t.TempDir() }\nfunc f(t *testing.T) { synctest.Test(t, func(t *testing.T) { help(t) }) }", want: "through help"},
 			{name: "outside", file: "a_test.go", src: code + "import (\"os\"; \"testing\"; \"testing/synctest\")\nfunc f(t *testing.T) { os.ReadFile(\"a\"); synctest.Test(t, func(t *testing.T) {}) }"},
 		},
+		"no copy per pass": {
+			{name: "clone, then append", src: code + "import \"slices\"\nfunc f(in []int) (acc []int) { for _, x := range in { acc = append(slices.Clone(acc), x) }; return acc }", all: []string{copied}},
+			{name: "append to an empty literal", src: code + "func f(in []int) { acc := in; for range in { acc = append([]int{}, acc...) } }", all: []string{copied}},
+			{name: "append to a typed nil", src: code + "func f(in []int) { acc := in; for range in { acc = append([]int(nil), acc...) } }", all: []string{copied}},
+			{name: "append to nil", src: code + "func f(in []int) { acc := in; for range in { acc = append(nil, acc...) } }", all: []string{copied}},
+			{name: "clone of a map", src: code + "import \"maps\"\nfunc f(acc map[string]int) { for range 3 { acc = maps.Clone(acc) } }", all: []string{copied}},
+			{name: "clone of bytes", src: code + "import \"bytes\"\nfunc f(acc []byte) { for { acc = bytes.Clone(acc) } }", all: []string{copied}},
+			{name: "concat", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in { acc = slices.Concat(in, acc) } }", all: []string{copied}},
+			{name: "explicit type arguments", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in { acc = slices.Clone[[]int](acc) } }", all: []string{copied}},
+			{name: "all type arguments", src: code + "import \"maps\"\nfunc f(acc map[string]int) { for range 3 { acc = maps.Clone[map[string]int, string, int](acc) } }", all: []string{copied}},
+			{name: "renamed import", src: code + "import sl \"slices\"\nfunc f(in, acc []int) { for range in { (acc) = (sl.Clone((acc))) } }", all: []string{copied}},
+			{name: "variable of the outer loop", src: code + "import \"slices\"\nfunc f(in []int) { for range in { acc := in; for range in { acc = slices.Clone(acc) } } }", all: []string{copied}},
+			{name: "after each pass", src: code + "import \"slices\"\nfunc f(in, acc []int) { for i := 0; i < 3; acc = slices.Clone(acc) { i++ } }", all: []string{copied}},
+			{name: "over a number", src: code + "import \"slices\"\nfunc f(n int, acc []int) { for range n { acc = append(slices.Clone(acc), n) } }", all: []string{copied}},
+			{name: "one of two", src: code + "import \"slices\"\nfunc f(n int, acc []int) { a := 0; for range n { a, acc = 1, slices.Clone(acc) }; _ = a }", all: []string{copied}},
+			{name: "in a test", file: "a_test.go", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in { if true { acc = slices.Clone(acc) } } }", all: []string{copied}},
+			{name: "append in place", src: code + "func f(in []int) (acc []int) { for _, x := range in { acc = append(acc, x) }; return acc }"},
+			{name: "a snapshot in another variable", src: code + "import \"slices\"\nfunc f(in, acc []int) { var snap []int; for range in { snap = slices.Clone(acc) }; _ = snap }"},
+			{name: "a variable of the body", src: code + "import \"slices\"\nfunc f(in []int) { for range in { acc := in; acc = slices.Clone(acc) } }"},
+			{name: "a shadow of the same name", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in { acc := acc; acc = slices.Clone(acc) } }"},
+			{name: "outside of the loop", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in {}; acc = slices.Clone(acc) }"},
+			{name: "in a closure", src: code + "import \"slices\"\nfunc f(in, acc []int) { for range in { _ = func() { acc = slices.Clone(acc) } } }"},
+			{name: "before the first pass", src: code + "import \"slices\"\nfunc f(acc []int) { for acc = slices.Clone(acc); len(acc) > 3; { acc = acc[1:] } }"},
+			{name: "a field", src: code + "import \"slices\"\ntype a struct{ x []int }\nfunc f(r a) { for range 3 { r.x = slices.Clone(r.x) } }"},
+			{name: "an append of its own", src: code + "func f(acc []int) { append := func(a []int, b ...int) []int { return b }; for range 3 { acc = append(nil, acc...) } }"},
+			{name: "a method Clone", src: code + "type a struct{}\n// Clone gives in back.\nfunc (a) Clone(in []int) []int { return in }\nfunc f(slices a, acc []int) { for range 3 { acc = slices.Clone(acc) } }"},
+			{name: "elements in front", src: code + "func f(acc []int) { for range 3 { acc = append([]int{1}, acc...) } }"},
+		},
+		"no lost type": {
+			{name: "declared without a type", file: "a_test.go", src: user + "func f(u User) { var v any = u; _ = v }", all: []string{"v has no type but gets a lease.User, declare it as that"}},
+			{name: "old spelling", file: "a_test.go", src: code + "func f() { var v interface{} = 5; _ = v }", all: []string{"v has no type but gets a int"}},
+			{name: "a defined empty interface", file: "a_test.go", src: code + "import \"encoding/json\"\ntype User struct{}\nfunc f(u User) { var v json.Token = u; _ = v }", all: []string{"v has no type but gets a lease.User"}},
+			{name: "a typed nil", file: "a_test.go", src: user + "func f() { var v any = (*User)(nil); _ = v }", all: []string{"v has no type but gets a *lease.User"}},
+			{name: "stored later", file: "a_test.go", src: code + "func f(id string) { var v any; v = id; _ = v }", all: []string{"v has no type but gets a string"}},
+			{name: "stored into an inferred one", file: "a_test.go", src: code + "func null() any { return nil }\nfunc f(id string) { v := null(); v = id; _ = v }", all: []string{"v has no type but gets a string"}},
+			{name: "stored next to a new name", file: "a_test.go", src: code + "func f(id string) { var v any; v, n := id, 1; _, _ = v, n }", all: []string{"v has no type but gets a string"}},
+			{name: "two results", file: "a_test.go", src: user + "func f() { var a, b any = pair(); _, _ = a, b }", all: []string{"a has no type but gets a lease.User", "b has no type but gets a int"}},
+			{name: "two results, one asked", file: "a_test.go", src: user + "func f() { var a, _ any = pair(); _, _ = a.(User) }", all: []string{"a has no type but gets a lease.User", "a held a lease.User all along"}},
+			{name: "in code", src: user + "func f(u User) { var v any = u; _ = v }", all: []string{weak, "v has no type but gets a lease.User"}},
+			{name: "stored, then asserted", file: "a_test.go", src: user + "func f(u User) { var v any = u; w, ok := (v).(User); _, _ = w, ok }", all: []string{"v has no type but gets a lease.User", "v held a lease.User all along, keep the type and drop the assertion"}},
+			{name: "a reason doesn't help", file: "a_test.go", src: user + "func f(u User) {\n\tv := any(u)\n\t// SAFETY: v always holds a user.\n\t_ = v.(User)\n}", all: []string{"v held a lease.User all along"}},
+			{name: "nothing excuses a bare one", file: "a_test.go", src: user + "func f(u User) { v := any(u); _ = v.(User) }", all: []string{bare, "v held a lease.User all along"}},
+			{name: "converted without a declared type", file: "a_test.go", src: user + "func f(u User) { var v = any(u); _, _ = v.(User) }", all: []string{"v held a lease.User all along"}},
+			{name: "switch on a known type", file: "a_test.go", src: user + "func f(u User) { v := interface{}(u); switch v.(type) { case User: } }", all: []string{"v held a lease.User all along"}},
+			{name: "asserted in a closure", file: "a_test.go", src: user + "func f(u User) func() { v := any(u); return func() { _, _ = v.(User) } }", all: []string{"v held a lease.User all along"}},
+			{name: "converted and asserted", file: "a_test.go", src: user + "func f(u User) { w, ok := any(u).(User); _, _ = w, ok }", all: []string{"a lease.User is turned into an interface and asserted back"}},
+			{name: "converted and switched", file: "a_test.go", src: user + "func f(u User) { switch w := (any(u)).(type) { case User: _ = w } }", all: []string{"a lease.User is turned into an interface and asserted back"}},
+			{name: "through an interface with methods", src: code + "import (\"fmt\"; \"time\")\nfunc f(d time.Duration) { _, _ = fmt.Stringer(d).(error) }", all: []string{"a time.Duration is turned into an interface and asserted back"}},
+			{name: "nil", file: "a_test.go", src: code + "func f() { var v any = nil; v = nil; _ = v }"},
+			{name: "an interface already", file: "a_test.go", src: code + "func f(err error) { var v any = err; v = err; _, _ = v.(error) }"},
+			{name: "a type parameter", file: "a_test.go", src: code + "func f[T any](t T, l []T, m map[string]*T) { var a, b, c any = t, l, m; _, _, _ = a, b, c }"},
+			{name: "a generic type", file: "a_test.go", src: code + "type Node[T any] struct{ Next *Node[T] }\nfunc f[T any](n Node[T], g func(Node[T]) T) { var a, b any = n, g; _, _ = a, b }"},
+			{name: "a field, a key and a blank", file: "a_test.go", src: user + "type a struct{ v any }\nfunc f(u User, s a, m map[string]any, l []any) { s.v = u; m[\"k\"] = u; l[0] = u; _ = u; var _ any = u }"},
+			{name: "written again", file: "a_test.go", src: user + "func f(u User, err error) { v := any(u); v = err; _, _ = v.(User) }"},
+			{name: "written by a range", file: "a_test.go", src: user + "func f(u User, l []any) { v := any(u); for _, v = range l { _, _ = v.(User) } }"},
+			{name: "written in a closure", file: "a_test.go", src: user + "func f(u User, err error) { v := any(u); func() { v = err }(); _, _ = v.(User) }"},
+			{name: "written through a pointer", file: "a_test.go", src: user + "func g(*any) {}\nfunc f(u User) { v := any(u); g(&v); _, _ = v.(User) }"},
+			{name: "written again, but stored first", file: "a_test.go", src: user + "func f(u User, err error) { var v any = u; v = err; _, _ = v.(User) }", all: []string{"v has no type but gets a lease.User"}},
+			{name: "the result of a call", file: "a_test.go", src: code + "import \"context\"\ntype User struct{}\nfunc make() any { return nil }\nfunc f(ctx context.Context) { _, _ = ctx.Value(1).(string); _, _ = make().(User) }"},
+			{name: "a type parameter asked for its methods", file: "a_test.go", src: code + "import \"fmt\"\nfunc f[T any](t T) { _, _ = any(t).(fmt.Stringer); v := any(t); _, _ = v.(fmt.Stringer) }"},
+			{name: "into a type parameter", file: "a_test.go", src: code + "func f[K any](n int) (K, bool) { k, ok := any(n).(K); return k, ok }"},
+			{name: "a case with a type parameter", file: "a_test.go", src: code + "func f[K any](n int) { switch any(n).(type) { case string: case []K: } }"},
+			{name: "one interface to another", src: code + "import \"fmt\"\nfunc f(s fmt.Stringer) { _, _ = any(s).(error) }", all: []string{weak}},
+		},
+		"no guessing of parameters": {
+			{name: "a switch", file: "a_test.go", src: code + "func f(v any) { switch v.(type) { case int: } }", all: []string{asks}},
+			{name: "a switch with a name", file: "a_test.go", src: code + "func f(v any) { switch v := (v).(type) { case int: _ = v } }", all: []string{asks}},
+			{name: "v, ok doesn't help", file: "a_test.go", src: code + "func f(v any) { x, ok := v.(int); _, _ = x, ok }", all: []string{asks}},
+			{name: "a reason doesn't help", file: "a_test.go", src: code + "func f(v any) {\n\t// SAFETY: every caller passes a number.\n\t_ = v.(int)\n}", all: []string{asks}},
+			{name: "in a closure", file: "a_test.go", src: code + "func f(v any) func() { return func() { _, _ = v.(int) } }", all: []string{asks}},
+			{name: "old spelling", file: "a_test.go", src: code + "func f(v interface{}) { _, _ = v.(int) }", all: []string{asks}},
+			{name: "a defined empty interface", file: "a_test.go", src: code + "import \"encoding/json\"\nfunc f(v json.Token) { _, _ = v.(string) }", all: []string{asks}},
+			{name: "in code", src: code + "func f(v any) { _, _ = v.(int) }", all: []string{weak, asks}},
+			{name: "a parameter of a method", file: "a_test.go", src: code + "type a struct{}\nfunc (a) f(n int, v any) { _, _ = v.(int) }", all: []string{asks}},
+			{name: "Scan with one more", file: "a_test.go", src: code + "type a struct{}\nfunc (a) Scan(v any, n int) error { _, _ = v.(int); return nil }", all: []string{asks}},
+			{name: "Scan without a receiver", file: "a_test.go", src: code + "func Scan(v any) error { _, _ = v.(int); return nil }", all: []string{asks}},
+			{name: "As with another result", file: "a_test.go", src: code + "type a struct{}\nfunc (a) As(v any) error { _, _ = v.(int); return nil }", all: []string{asks}},
+			{name: "Scan with an error of its own", file: "a_test.go", src: code + "type a struct{}\ntype error string\nfunc (a) Scan(v any) error { _, _ = v.(int); return \"\" }", all: []string{asks}},
+			{name: "Push with a result", file: "a_test.go", src: code + "type a struct{}\nfunc (a) Push(v any) bool { _, ok := v.(int); return ok }", all: []string{asks}},
+			{name: "another file of the support", pkg: testSupport, file: "cloud.go", src: "package providertest\nfunc f(v any) { _, _ = v.(int) }", all: []string{asks}},
+			{name: "the same file name elsewhere", file: "openapi.go", src: code + "func f(v any) { _, _ = v.(int) }", all: []string{weak, asks}},
+			{name: "vendor documents", pkg: testSupport, file: "openapi.go", src: "package providertest\nfunc f(v any) { _, _ = v.(int) }"},
+			{name: "not a parameter", file: "a_test.go", src: code + "import \"context\"\nfunc f(ctx context.Context, c map[string]any) { _, _ = ctx.Value(1).(string); _, _ = c[\"k\"].(string); _, _ = recover().(error) }"},
+			{name: "a result", file: "a_test.go", src: code + "func g() any { return nil }\nfunc f() (v any) { v = g(); _, _ = v.(int); return v }"},
+			{name: "many of them", file: "a_test.go", src: code + "func f(v ...any) { _, _ = v[0].(int) }"},
+			{name: "an interface with methods", src: code + "import \"fmt\"\nfunc f(v fmt.Stringer) { _, _ = v.(error) }"},
+			{name: "a parameter of a closure", file: "a_test.go", src: code + "import \"sync\"\nfunc f(m *sync.Map) { m.Range(func(k, v any) bool { _, ok := k.(string); return ok }) }"},
+			{name: "into a type parameter", file: "a_test.go", src: code + "func f[T any](v any) (T, bool) { t, ok := v.(T); return t, ok }"},
+			{name: "a case with a type parameter", file: "a_test.go", src: code + "func f[T any](v any) { switch v.(type) { case nil: case []T: } }"},
+			{name: "forms that others demand", file: "a_test.go", src: code + "type a struct{}\nfunc (a) Scan(v any) error { _, _ = v.(int); return nil }\nfunc (a) As(v any) (ok bool) { _, ok = v.(*int); return ok }\nfunc (a) Push(v any) { switch v.(type) { case int: } }"},
+		},
+		"no type in a name": {
+			{name: "a map", src: code + "func f() { userMap := map[string]int{}; _ = userMap }", all: []string{"userMap repeats its type, name it by what it holds"}},
+			{name: "a dictionary", src: code + "func f() { var cfgDict map[string]string; _ = cfgDict }", all: []string{"cfgDict repeats its type, name it by what it holds"}},
+			{name: "a slice", src: code + "func f() (idSlice []int) { return nil }", all: []string{"idSlice repeats its type, name it by what it holds"}},
+			{name: "an array", src: code + "func f() { var gridArray [4]int; _ = gridArray }", all: []string{"gridArray repeats its type, name it by what it holds"}},
+			{name: "a list of parameters", src: code + "type job struct{}\nfunc f(jobList []job) {}", all: []string{"jobList repeats its type, name it by what it holds"}},
+			{name: "a list with a fixed length", src: code + "func f(jobList [2]int) {}", all: []string{"jobList repeats its type, name it by what it holds"}},
+			{name: "a set", src: code + "func f(seenSet map[string]struct{}) {}", all: []string{"seenSet repeats its type, name it by what it holds"}},
+			{name: "a set of flags", src: code + "func f(activeSet map[string]bool) {}", all: []string{"activeSet repeats its type, name it by what it holds"}},
+			{name: "a pointer", src: code + "func f(nodePtr *int) {}", all: []string{"nodePtr repeats its type, name it by what it holds"}},
+			{name: "a receiver", src: code + "type node struct{}\nfunc (nodePtr *node) f() {}", all: []string{"nodePtr repeats its type, name it by what it holds"}},
+			{name: "an object", src: code + "func f(itemObj struct{}) {}", all: []string{"itemObj repeats its type, name it by what it holds"}},
+			{name: "a pointer to an object", src: code + "func f(itemObj *struct{}) {}", all: []string{"itemObj repeats its type, name it by what it holds"}},
+			{name: "a field of a struct", src: code + "type a struct{ roleMap map[string]bool }", all: []string{"roleMap repeats its type, name it by what it holds"}},
+			{name: "a variable of a range", src: code + "func f(rows [][]int) { for _, rowList := range rows { _ = rowList } }", all: []string{"rowList repeats its type, name it by what it holds"}},
+			{name: "a defined type below", src: code + "type index map[string]int\nfunc f(userMap index) {}", all: []string{"userMap repeats its type, name it by what it holds"}},
+			{name: "letters beyond ASCII", src: code + "func f(größeMap map[string]int) {}", all: []string{"größeMap repeats its type, name it by what it holds"}},
+			{name: "in a test too", file: "a_test.go", src: code + "func f(userMap map[string]int) {}", all: []string{"userMap repeats its type"}},
+			{name: "an I in front", file: "a_test.go", src: code + "type IUser interface{}", all: []string{"IUser: name the interface by its behavior"}},
+			{name: "an I in front of methods", src: code + "type IUser interface{ Name() string }", all: []string{"IUser: name the interface by its behavior"}},
+			{name: "interface at the end", file: "a_test.go", src: code + "type ReaderInterface interface{}", all: []string{"ReaderInterface: name the interface by its behavior"}},
+			{name: "struct at the end", src: code + "type UserStruct struct{}", all: []string{"UserStruct repeats its type, name it by what it holds"}},
+			{name: "impl at the end", src: code + "type serverImpl struct{}", all: []string{"serverImpl: name it by what makes it different"}},
+			{name: "impl of anything", src: code + "func f() { type countImpl int }", all: []string{"countImpl: name it by what makes it different"}},
+			{name: "a word with another meaning", src: code + "import \"flag\"\nfunc f() { heatMap, nodePtr, flagSet := \"title\", 42, &flag.FlagSet{}; _, _, _ = heatMap, nodePtr, flagSet }"},
+			{name: "a set that counts", src: code + "func f(wordSet map[string]int) {}"},
+			{name: "types with another meaning", src: code + "type attrList struct{ n int }\ntype Bitmap []byte\ntype IPResolver interface{ A() }\ntype IDGenerator interface{ B() }\ntype Impl struct{}\ntype Interface interface{ C() }\ntype IUser struct{}"},
+			{name: "functions", src: code + "func nodeImpl() {}\nfunc readList() []int { return nil }"},
+			{name: "an embedded type", src: code + "type attrMap map[string]int\ntype a struct{ attrMap }"},
+			{name: "nothing in front", src: code + "type a struct{ Map map[string]int; Slice []int; Ptr *int }"},
+			{name: "a constant and a type parameter", src: code + "const bitMap = 1\nfunc f[KeyMap ~map[string]int](k KeyMap) {}"},
+		},
 	}
 	l := newTree("../..").loader(t, targets()[0])
 	for rule, list := range groups {
 		hit, clean := false, false
 		for _, f := range list {
 			got := judge(t, l, f)
-			hit, clean = hit || f.want != "", clean || f.want == ""
+			breaks := f.want != "" || len(f.all) > 0
+			hit, clean = hit || breaks, clean || !breaks
 			switch {
+			case len(f.all) > 0:
+				for _, problem := range missing(got, f.all) {
+					t.Errorf("%s, %s: %s in %q", rule, f.name, problem, got)
+				}
 			case f.want == "" && len(got) != 0:
 				t.Errorf("%s, %s: want no problem, got %q", rule, f.name, got)
 			case f.want != "" && !strings.Contains(strings.Join(got, "\n"), f.want):
@@ -276,6 +411,25 @@ func TestRulesOnFixtures(t *testing.T) {
 			t.Errorf("%s needs a text that breaks it and one that keeps it", rule)
 		}
 	}
+}
+
+// missing pairs each problem with one wanted part of a text. It returns what is left on
+// either side, so an older rule can't pass for the one that a fixture is about.
+func missing(got, want []string) []string {
+	var out []string
+	left := slices.Clone(got)
+	for _, part := range want {
+		i := slices.IndexFunc(left, func(problem string) bool { return strings.Contains(problem, part) })
+		if i < 0 {
+			out = append(out, fmt.Sprintf("want %q", part))
+			continue
+		}
+		left = slices.Delete(left, i, i+1)
+	}
+	for _, problem := range left {
+		out = append(out, fmt.Sprintf("didn't want %q", problem))
+	}
+	return out
 }
 
 const testImport = module + testSupport

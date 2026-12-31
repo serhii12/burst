@@ -3,6 +3,7 @@ package lease
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -176,15 +177,15 @@ func TestNoLeaseIsInAnImpossibleState(t *testing.T) {
 // TestOnlyEventsMoveALease: a lease in use offers no free callback, neither for a phase nor for a
 // note. It could write a proof, a verdict or an outcome that no event stands for.
 func TestOnlyEventsMoveALease(t *testing.T) {
-	h := reserve(t, openMem(t))
-	if _, free := any(h).(interface {
+	held := reflect.TypeFor[*Held]()
+	if held.Implements(reflect.TypeFor[interface {
 		Advance(Phase, func(*Lease)) error
-	}); free {
+	}]()) {
 		t.Error("a phase takes a callback")
 	}
-	if _, free := any(h).(interface {
+	if held.Implements(reflect.TypeFor[interface {
 		Note(bool, func(*Lease)) error
-	}); free {
+	}]()) {
 		t.Error("a note takes a callback")
 	}
 }

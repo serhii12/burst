@@ -145,7 +145,7 @@ func (u *unit) check() []string {
 	if !u.typed() {
 		u.failf(u.file.Name, "nothing has checked the types of this file")
 	}
-	for _, rule := range []func(){u.imports, u.names, u.opening, u.comments, u.docs, u.weakTypes, u.assertions, u.globals, u.writes, u.contexts, u.waits, u.calls} {
+	for _, rule := range []func(){u.imports, u.names, u.opening, u.comments, u.docs, u.weakTypes, u.assertions, u.globals, u.writes, u.contexts, u.waits, u.calls, u.copies, u.widens, u.narrows} {
 		rule()
 	}
 	return u.bad
@@ -188,9 +188,13 @@ func (u *unit) imports() {
 func (u *unit) names() {
 	check := func(ids ...*ast.Ident) {
 		for _, id := range ids {
-			if id != nil && strings.Contains(strings.ToLower(id.Name), "shape") {
+			if id == nil {
+				continue
+			}
+			if strings.Contains(strings.ToLower(id.Name), "shape") {
 				u.failf(id, "%s: name it by its role, not as a shape", id.Name)
 			}
+			u.echoes(id)
 		}
 	}
 	defined := func(tok token.Token, list ...ast.Expr) {
@@ -1080,6 +1084,12 @@ func (l *loader) units(t *testing.T, pkg string, parsed map[string]*ast.File, mi
 	return out
 }
 
+// foreign reports whether a directory holds what others wrote: test data, the tools of the
+// SDKs, or the files of an editor.
+func foreign(name string) bool {
+	return name == "testdata" || name == "node_modules" || strings.HasPrefix(name, ".")
+}
+
 func TestArchitecture(t *testing.T) {
 	root, err := filepath.Abs("../..")
 	if err != nil {
@@ -1087,7 +1097,7 @@ func TestArchitecture(t *testing.T) {
 	}
 	src, dirs, unchecked := newTree(root), map[string]bool{}, map[string]bool{}
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() && d.Name() == "testdata" {
+		if err == nil && d.IsDir() && p != root && foreign(d.Name()) {
 			return filepath.SkipDir
 		}
 		if err == nil && strings.HasSuffix(p, ".go") {

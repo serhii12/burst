@@ -1,4 +1,4 @@
-# Weekly updates for GitHub Actions with a 7-day cooldown.
+# Weekly updates for GitHub Actions and the dev tools of the SDKs with a 7-day cooldown.
 # Go dependencies are omitted intentionally because burst has zero third-party Go modules.
 version: 2
 updates:
@@ -10,4 +10,22 @@ updates:
       default-days: 7
     groups:
       actions:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /sdk/typescript
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      typescript-sdk:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /sdk/python
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      python-sdk:
         patterns: ["*"]

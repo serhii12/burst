@@ -8,25 +8,20 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"maps"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/serhii12/burst/internal/engine"
-	"github.com/serhii12/burst/internal/fsx"
 	"github.com/serhii12/burst/internal/lease"
-	"github.com/serhii12/burst/internal/patch"
 	"github.com/serhii12/burst/internal/provider"
 )
 
@@ -54,11 +49,14 @@ type app struct {
 	policy hostPolicy
 	config string // --config
 	json   bool
+	mute   bool // print no events
 
-	mu     sync.Mutex // guards the two writers and closed
-	closed bool       // the last JSON record is out
+	summed bool // a summary with the exit code is out
 
-	hidden []string // the keys in each spelling, the longest first
+	hidden []string // the keys of this machine in each spelling, the longest first
+
+	mu       sync.Mutex // guards the two writers
+	writeErr error      // the first record that got lost
 }
 
 const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up.
@@ -93,29 +91,7 @@ func (u *usageError) Error() string { return u.err.Error() }
 func (u *usageError) Unwrap() error { return u.err }
 
 func badUsage(format string, args ...any) error {
-	return &usageError{&codedError{code: codeUsage, err: fmt.Errorf(format, args...)}}
-}
-
-const codeUsage = "usage" // the help of the command tells more
-
-// codedError tells a program what is wrong, and what to run next if that helps.
-type codedError struct {
-	code, next string
-	err        error
-}
-
-// Error implements error.
-func (c *codedError) Error() string { return c.err.Error() }
-
-// Unwrap returns the cause.
-func (c *codedError) Unwrap() error { return c.err }
-
-// coded adds a code to err, unless a place closer to the cause has given one.
-func coded(code, next string, err error) error {
-	if _, ok := errors.AsType[*codedError](err); ok || err == nil {
-		return err
-	}
-	return &codedError{code: code, next: next, err: err}
+	return refuse(codeUsage, "", fmt.Errorf(format, args...))
 }
 
 // Main runs one command and returns the exit code.
@@ -148,82 +124,13 @@ func Main(ctx context.Context, env Env) int {
 	cmd, ok := commands[name]
 	if !ok {
 		a.json = wantsJSON(nil, env.Args)
-		return a.fail(name, 0, &usageError{&codedError{code: "unknown_command", next: "burst help", err: errors.New("unknown command, run: burst help")}})
+		return a.conclude(ctx, name, 0, refuse(codeUnknownCommand, "burst help", errors.New("unknown command, run: burst help")))
 	}
 	code, err := cmd(ctx, args)
-	switch {
-	case errors.Is(err, flag.ErrHelp):
+	if errors.Is(err, flag.ErrHelp) {
 		return engine.ExitOK
-	case err != nil:
-		return a.fail(name, code, err)
 	}
-	return code
-}
-
-// fail reports the error of a command and returns the exit code. A program that reads JSON hears
-// of it in the last record, which is this one unless the command has written its own.
-func (a *app) fail(command string, code int, err error) int {
-	a.recall()
-	text := a.hide(engine.Printable(err.Error()))
-	a.errorf("%s", text)
-	if _, ok := errors.AsType[*usageError](err); ok {
-		code = engine.ExitUsage
-	}
-	code = max(code, engine.ExitJobFailed)
-	a.mu.Lock()
-	silent := !a.json || a.closed
-	a.mu.Unlock()
-	if !silent {
-		word, next := explain(command, code, err)
-		last(a, errorLine{Event: "error", Exit: code, Code: word, Message: summarize(errors.New(text)), Next: next})
-	}
-	return code
-}
-
-// errorLine is the last JSON record of a command that failed before it could write another one.
-type errorLine struct {
-	Event   string `json:"event"`
-	Exit    int    `json:"exit"`
-	Code    string `json:"code"` // one of a closed list, see explain
-	Message string `json:"message"`
-	Next    string `json:"next,omitzero"` // a safe command, or none
-}
-
-// explain returns the code of an error and a command that helps. It reads types and the exit
-// code, never the text.
-func explain(command string, code int, err error) (word, next string) {
-	c, known := errors.AsType[*codedError](err)
-	_, usage := errors.AsType[*usageError](err)
-	switch {
-	case known && c.code == codeUsage && c.next == "" && command == "print": // it has no flags, so no help either
-		return c.code, "burst help"
-	case known && c.code == codeUsage && c.next == "":
-		return c.code, "burst " + command + " -h"
-	case known:
-		return c.code, c.next
-	case errors.Is(err, lease.ErrBusy):
-		return "busy", "burst status"
-	case errors.Is(err, lease.ErrNotFound):
-		return "not_found", "burst status"
-	case usage:
-		return "config", "burst doctor"
-	case code == engine.ExitDebt:
-		return "debt", "burst reap"
-	case code == engine.ExitInfra:
-		return "infra", "burst doctor"
-	case code == engine.ExitInterrupted:
-		return "interrupted", "burst status"
-	}
-	return "error", ""
-}
-
-const maxSummary = 500 // bytes of an error in JSON
-
-// summarize puts an error on one short line that can't drive a terminal.
-func summarize(err error) string {
-	lines := strings.FieldsFunc(engine.Printable(err.Error()), func(r rune) bool { return r == '\n' })
-	text := strings.Join(strings.Fields(strings.Join(lines, "; ")), " ")
-	return strings.ToValidUTF8(text[:min(len(text), maxSummary)], "")
+	return a.conclude(ctx, name, code, err)
 }
 
 func (a *app) errorf(format string, args ...any) {
@@ -232,133 +139,18 @@ func (a *app) errorf(format string, args ...any) {
 	fmt.Fprintf(a.Stderr, "burst: %s\n", a.hide(engine.Printable(fmt.Sprintf(format, args...))))
 }
 
-// remember makes hide know more keys.
-func (a *app) remember(keys []fsx.Secret) {
-	for _, k := range keys {
-		quoted := strconv.Quote(k.Reveal()) // an error often quotes what was typed
-		a.hidden = append(a.hidden, k.Reveal(), quoted[1:len(quoted)-1])
-	}
-	slices.SortFunc(a.hidden, func(x, y string) int { return len(y) - len(x) })
-}
-
-// recall remembers the keys of the config, because a command can fail before it loads them. A
-// config with a mistake still names them.
-func (a *app) recall() {
-	for _, at := range slices.Compact([]string{a.config, a.configPath()}) {
-		path, err := filepath.Abs(at)
-		if at == "" || err != nil {
-			continue
-		}
-		c, _ := loadConfig(path, runsJobs)
-		c.dir = filepath.Dir(path)
-		files := slices.Collect(maps.Values(c.ReapKeys.Files))
-		for _, account := range c.Accounts {
-			files = append(files, account.KeyFile)
-		}
-		for _, file := range files {
-			if k, err := c.secret(file); err == nil {
-				a.remember([]fsx.Secret{k})
-			}
-		}
-	}
-}
-
-// hide takes the known keys out of text. A user can type one where burst wants something else.
-func (a *app) hide(text string) string {
-	for _, key := range a.hidden {
-		text = strings.ReplaceAll(text, key, fsx.Secret{}.String())
-	}
-	return text
-}
-
 func (a *app) printf(format string, args ...any) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	fmt.Fprint(a.Stdout, engine.Printable(fmt.Sprintf(format, args...)))
 }
 
-// record is everything that --json can print.
-type record interface {
-	check | doneLine | errorLine | resultLine | engine.Event | engine.ReapReport | lease.Lease | patch.Verdict
-}
-
-// line writes one NDJSON record.
-func line[T record](a *app, v T) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		raw = []byte(`{"event":"error"}`)
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.Stdout.Write(append(raw, '\n'))
-}
-
-// last writes a record that can end the output of a command. After it no error record follows.
-func last[T record](a *app, v T) {
-	a.mu.Lock()
-	a.closed = true
-	a.mu.Unlock()
-	line(a, v)
-}
-
 // flags starts a flag set with the flags of every command.
 func (a *app) flags(name string) *flag.FlagSet {
 	f := flag.NewFlagSet("burst "+name, flag.ContinueOnError)
-	f.SetOutput(a.Stderr)
 	f.StringVar(&a.config, "config", a.configPath(), "config file")
 	f.BoolVar(&a.json, "json", false, "print JSON")
 	return f
-}
-
-// parse enforces the host policy and reads the flags of a command. The policy comes first, so
-// that a denied user doesn't even get the help.
-func (a *app) parse(ctx context.Context, f *flag.FlagSet, args []string) (pos, tail []string, err error) {
-	wants := wantsJSON(f, args) // for a failure before or in the flags
-	a.json = wants
-	if a.policy, err = loadPolicy(ctx, a.policyPath, a.policyUID); err == nil {
-		err = a.policy.checkUser(os.Geteuid())
-	}
-	if err != nil {
-		return nil, nil, &usageError{coded(codePolicy, "", err)}
-	}
-	a.json = false // the flags have the last word
-	if pos, tail, err = parse(f, args); err != nil {
-		a.json = wants
-	}
-	return pos, tail, err
-}
-
-// wantsJSON looks for --json without parsing the flags. The value of another flag is no wish, and
-// neither is a word of the job. f is nil when no flag is known.
-func wantsJSON(f *flag.FlagSet, args []string) bool {
-	if i := slices.Index(args, "--"); i >= 0 {
-		args = args[:i]
-	}
-	wants := false
-	for i := 0; i < len(args); i++ {
-		name, dashed := strings.CutPrefix(args[i], "-")
-		if !dashed {
-			continue
-		}
-		name, value, given := strings.Cut(strings.TrimPrefix(name, "-"), "=")
-		if name == "json" {
-			if on, err := strconv.ParseBool(value); !given {
-				wants = true
-			} else if err == nil {
-				wants = on
-			}
-			continue
-		}
-		if f == nil || given {
-			continue
-		}
-		if known := f.Lookup(name); known != nil {
-			if b, ok := known.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
-				i++ // its value
-			}
-		}
-	}
-	return wants
 }
 
 // parse accepts flags before and after the arguments. Everything after "--" is
@@ -447,20 +239,24 @@ func (a *app) stateDir(c config) string {
 func (a *app) load(ctx context.Context, u use) (config, *lease.Store, error) {
 	path, err := filepath.Abs(a.config)
 	if err != nil {
-		return config{}, nil, &usageError{err}
+		return config{}, nil, refuse(codeConfig, "", err)
 	}
 	c, err := loadConfig(path, u)
 	if err != nil {
-		return c, nil, &usageError{err}
+		next := "burst doctor"
+		if errors.Is(err, fs.ErrNotExist) {
+			next = "burst init"
+		}
+		return c, nil, refuse(codeConfig, next, err)
 	}
 	for what, p := range map[string]string{"patch_dir": c.PatchDir, "state_dir": a.stateDir(c)} {
-		if err := a.policy.checkPath(ctx, what, p); err != nil {
+		if err := a.allowed(ctx, what, p); err != nil {
 			return c, nil, &usageError{err}
 		}
 	}
 	s, err := lease.Open(a.stateDir(c))
 	if err != nil {
-		return c, nil, &usageError{err}
+		return c, nil, refuse(codeConfig, "burst doctor", err)
 	}
 	return c, s, nil
 }
@@ -489,7 +285,7 @@ func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) 
 	keys, ring, partial, err := c.loadSecrets()
 	a.remember(keys.all())
 	if err != nil {
-		return ready{}, &usageError{err}
+		return ready{}, refuse(codeConfig, "burst doctor", err)
 	}
 	const agent = "burst/" + Version
 	profiles, err := c.profiles(keys, size, agent, a.build)
@@ -497,7 +293,10 @@ func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) 
 		more, moreErr := c.reapers(keys, agent, a.build)
 		profiles, err = append(profiles, more...), errors.Join(err, moreErr)
 	}
-	r := ready{c: c, store: store, keys: keys, names: profiles, partial: errors.Join(partial, err)}
+	r := ready{c: c, store: store, keys: keys, names: profiles}
+	if err := errors.Join(partial, err); err != nil {
+		r.partial = &codedError{codeConfig, "burst doctor", err}
+	}
 	r.engine = engine.New(engine.Options{Store: store, Keys: ring, Pool: c.Pool, Profiles: profiles, Policy: c.patchPolicy(), PatchDir: c.PatchDir, Events: a.event})
 	return r, nil
 }
@@ -505,6 +304,13 @@ func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) 
 // event prints one event of the engine. Job output goes to stdout, everything
 // else to stderr, so that "burst run" can stand in a pipe.
 func (a *app) event(e engine.Event) {
+	if a.mute {
+		return
+	}
+	e.Task = a.hide(e.Task)
+	if e.Kind != "log" { // the output of a job stays as it is, no key was ever in its sandbox
+		e.Text = a.hide(e.Text)
+	}
 	if a.json {
 		line(a, e)
 		return

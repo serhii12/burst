@@ -1,0 +1,4 @@
+# The tools that check this SDK. The package itself needs none of them. Update with:
+#   uv pip compile --universal --generate-hashes --python-version 3.11 requirements-dev.in -o requirements-dev.txt
+jsonschema
+mypy

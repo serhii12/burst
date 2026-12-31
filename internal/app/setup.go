@@ -36,15 +36,15 @@ func (a *app) init(ctx context.Context, args []string) (int, error) {
 	}
 	path, err := filepath.Abs(a.config)
 	if err != nil {
-		return 0, &usageError{err}
+		return 0, refuse(codeConfig, "", err)
 	}
 	dir := filepath.Dir(path)
 	for _, d := range []string{dir, filepath.Join(dir, "secrets"), a.stateDir(config{})} {
-		if err := a.policy.checkPath(ctx, "directory", d); err != nil {
+		if err := a.allowed(ctx, "directory", d); err != nil {
 			return 0, &usageError{err}
 		}
 		if err := fsx.MakePrivateDir(d); err != nil {
-			return 0, &usageError{err}
+			return 0, refuse(codeConfig, "", err)
 		}
 	}
 	key := make([]byte, 32)
@@ -205,14 +205,6 @@ const reaperConfig = `{
 }
 `
 
-// check is one line of the doctor.
-type check struct {
-	Name   string `json:"check"`
-	Level  string `json:"level"` // ok, warn or fail
-	Detail string `json:"detail,omitempty"`
-	Next   string `json:"next,omitzero"`
-}
-
 // visit is one run of the doctor.
 type visit struct {
 	a   *app
@@ -228,7 +220,7 @@ func (v *visit) advise(level, name, next, format string, args ...any) {
 	v.bad = v.bad || level == "fail"
 	c := check{Name: name, Level: level, Detail: v.a.hide(engine.Printable(fmt.Sprintf(format, args...))), Next: next}
 	if v.a.json {
-		last(v.a, c)
+		line(v.a, c)
 	} else {
 		v.a.printf("%-4s  %s: %s\n", c.Level, c.Name, c.Detail)
 	}

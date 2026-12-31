@@ -36,6 +36,9 @@ func TestMain(m *testing.M) {
 			return buildProvider(p)
 		}}))
 	}
+	if os.Getenv("BURST_SDK_TEST_HELPER") == "1" {
+		os.Exit(fakeBurst())
+	}
 	providertest.Main(m)
 }
 
@@ -181,10 +184,15 @@ func (h *host) runCtx(ctx context.Context, live *output, args ...string) (int, s
 		live = &output{}
 	}
 	var errs output
-	env := map[string]string{"HOME": h.home}
-	code := Main(ctx, Env{Args: args, Stdin: strings.NewReader(h.stdin), Stdout: live, Stderr: &errs, getenv: func(k string) string { return env[k] }, policyPath: h.policy, policyUID: uint32(os.Geteuid()), build: h.build,
-		date: func(context.Context, string, string) (time.Time, error) { return time.Now().Add(h.skew), nil }}) // no test talks to a real cloud
+	code := Main(ctx, h.env(args, live, &errs))
+	h.checkWire(args, code, live.String())
 	return code, live.String(), errs.String()
+}
+
+func (h *host) env(args []string, stdout, stderr io.Writer) Env {
+	env := map[string]string{"HOME": h.home}
+	return Env{Args: args, Stdin: strings.NewReader(h.stdin), Stdout: stdout, Stderr: stderr, getenv: func(k string) string { return env[k] }, policyPath: h.policy, policyUID: uint32(os.Geteuid()), build: h.build,
+		date: func(context.Context, string, string) (time.Time, error) { return time.Now().Add(h.skew), nil }} // no test talks to a real cloud
 }
 
 func (h *host) store() *lease.Store {
@@ -441,7 +449,7 @@ func records(t *testing.T, out string) []map[string]any {
 // must know the command, too.
 func safeNext(t *testing.T, g cliGrammar, next string) {
 	t.Helper()
-	free := regexp.MustCompile(`^burst (help|status|doctor|reap|reap --stateless|print cron|print cron-reaper|[a-z]+ -h|(apply l[0-9a-f]{20} --check|collect l[0-9a-f]{20} --wait))$`)
+	free := regexp.MustCompile(`^burst (help|init|status( l[0-9a-f]{20})?|doctor|reap|reap --stateless|print cron|print cron-reaper|[a-z]+ -h|(apply l[0-9a-f]{20} --check|collect l[0-9a-f]{20} --wait))$`)
 	if next == "" {
 		return
 	}
@@ -505,7 +513,7 @@ func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
 		args []string
 		with func() func() // sets the trap, and returns how to remove it
 		exit int
-		code string // "" when nobody asked for JSON
+		code errorCode // "" when nobody asked for JSON
 		next string
 	}{
 		{"unknown command", []string{"fly", "--json"}, nil, 4, "unknown_command", "burst help"},
@@ -528,8 +536,8 @@ func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
 		{"unknown lease, collect", []string{"collect", id, "--json"}, nil, 4, "not_found", "burst status"},
 		{"unknown lease, apply", []string{"apply", id, "--json"}, nil, 4, "not_found", "burst status"},
 		{"unknown wave, cancel", []string{"cancel", "--wave", "w0", "--json"}, nil, 4, "not_found", "burst status"},
-		{"no patch", []string{"apply", open.ID, "--json"}, nil, 4, "not_found", "burst status"},
-		{"no config", []string{"status", "--json", "--config", none}, nil, 4, "config", "burst doctor"},
+		{"no patch", []string{"apply", open.ID, "--json"}, nil, 4, "usage", "burst status " + open.ID},
+		{"no config", []string{"status", "--json", "--config", none}, nil, 4, "config", "burst init"},
 		{"unknown profile", run("--json", "--profile", "zz", "--", "x"), nil, 4, "config", "burst doctor"},
 		{"a key as the ttl", run("--json", "--ttl", providertest.Key, "--", "x"), nil, 4, "usage", "burst run -h"},
 		{"a key as the ttl for a person", run("--ttl="+providertest.Key, "--", "x"), nil, 4, "", ""},
@@ -544,7 +552,7 @@ func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
 		{"a key in the name of a bad job", run("--json", "--name", "x"+providertest.Key, "--ttl", "10m", "--timeout", "9m", "--", "x"), nil, 4, "usage", "burst run -h"},
 		{"a key as the lease", []string{"status", providertest.Key, "--json"}, nil, 4, "not_found", "burst status"},
 		{"a key as the wave", []string{"cancel", "--wave", providertest.Key, "--json"}, nil, 4, "not_found", "burst status"},
-		{"a key as the config", []string{"status", "--json", "--config", filepath.Join(h.home, providertest.Key)}, nil, 4, "config", "burst doctor"},
+		{"a key as the config", []string{"status", "--json", "--config", filepath.Join(h.home, providertest.Key)}, nil, 4, "config", "burst init"},
 		{"a key as the repo", []string{"run", "--json", "--repo", filepath.Join(h.home, providertest.Key), "--", "x"}, nil, 4, "export", ""},
 		{"no repo", []string{"run", "--json", "--repo", h.home, "--", "x"}, nil, 4, "export", ""},
 		{"a secret in the tree", run("--json", "--", "true"), secret, 4, "export", ""},
@@ -584,13 +592,13 @@ func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
 			end := all[len(all)-1]
 			next, _ := end["next"].(string)
 			message, _ := end["message"].(string)
-			if end["event"] != "error" || end["exit"] != float64(code) || end["code"] != tt.code || next != tt.next {
+			if end["event"] != "error" || end["exit"] != float64(code) || end["code"] != string(tt.code) || next != tt.next {
 				t.Errorf("%v, want the code %q and the hint %q", end, tt.code, tt.next)
 			}
 			if _, there := end["next"]; there != (tt.next != "") {
 				t.Error("an empty hint is no hint")
 			}
-			if message == "" || len(message) > maxSummary || strings.ContainsAny(message, "\n\t\x1b") || strings.Contains(message, providertest.Key) {
+			if message == "" || len(message) > maxMessage || strings.ContainsAny(message, "\n\t\x1b") || strings.Contains(message, providertest.Key) {
 				t.Errorf("message %q", message)
 			}
 			safeNext(t, grammar, next)
@@ -614,27 +622,25 @@ func TestAKeyIsHiddenInEachSpelling(t *testing.T) {
 	}
 }
 
-func TestExplainAndSummarize(t *testing.T) {
+func TestClassifyAndShorten(t *testing.T) {
 	plain := errors.New("x")
 	for _, tt := range []struct {
-		code       int
-		err        error
-		word, next string
+		exit int
+		err  error
+		code errorCode
+		next string
 	}{
-		{1, plain, "error", ""}, {2, plain, "infra", "burst doctor"}, {3, plain, "debt", "burst reap"}, {130, plain, "interrupted", "burst status"},
+		{0, plain, "error", ""}, {1, plain, "failed", ""}, {2, plain, "infra", "burst doctor"}, {3, plain, "debt", "burst reap"}, {130, plain, "interrupted", "burst status"},
 		{4, &usageError{plain}, "config", "burst doctor"}, {4, badUsage("x"), "usage", "burst run -h"}, {1, fmt.Errorf("x: %w", lease.ErrBusy), "busy", "burst status"},
-		{4, &usageError{errors.Join(plain, coded("a", "", plain))}, "a", ""},
-		{4, &usageError{coded("outer", "", fmt.Errorf("y: %w", coded("inner", "burst help", plain)))}, "inner", "burst help"},
+		{4, &usageError{errors.Join(plain, &codedError{codeExport, "", plain})}, "export", ""},
+		{4, refuse(codeUsage, "", fmt.Errorf("y: %w", &codedError{codeConfig, "burst help", plain})), "config", "burst help"},
 	} {
-		if word, next := explain("run", tt.code, tt.err); word != tt.word || next != tt.next {
-			t.Errorf("%d %v: %q %q", tt.code, tt.err, word, next)
+		if code, next := classifyError("run", tt.exit, tt.err); code != tt.code || next != tt.next {
+			t.Errorf("%d %v: %q %q", tt.exit, tt.err, code, next)
 		}
 	}
-	if coded("a", "", nil) != nil {
-		t.Error("no error got a code")
-	}
 	for in, want := range map[string]string{"a\nb": "a; b", "a\x1b[31m\tb\n\n c ": "a[31m b; c", strings.Repeat("\u20ac", 200): strings.Repeat("\u20ac", 166)} {
-		if got := summarize(errors.New(in)); got != want {
+		if got := oneLine(errors.New(in)); got != want {
 			t.Errorf("%q: %q", in, got)
 		}
 	}
@@ -710,8 +716,8 @@ func TestHintsAreSafeCommands(t *testing.T) {
 	}
 }
 
-// TestAFailedCopyKeepsTheLastWord: --out fails after the job itself went well. The last record must
-// tell the exit code of the process, also when a sandbox may still exist.
+// TestAFailedCopyKeepsTheLastWord: --out fails after the job itself went well. One error record says
+// why, and the last record must tell the exit code of the process, also when a sandbox may still exist.
 func TestAFailedCopyKeepsTheLastWord(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")
@@ -737,7 +743,7 @@ func TestAFailedCopyKeepsTheLastWord(t *testing.T) {
 		code, out, errs := h.run("collect", tt.id, "--json", "--out", tt.out)
 		all := records(t, out)
 		end := all[len(all)-1]
-		if code != tt.exit || end["event"] != "done" || end["exit"] != float64(code) || strings.Count(out, `"event":"done"`) != 1 || strings.Contains(out, `"event":"error"`) || strings.Contains(errs, "taken") != (tt.out == taken) {
+		if code != tt.exit || end["event"] != "done" || end["exit"] != float64(code) || strings.Count(out, `"event":"done"`) != 1 || strings.Contains(out, `"event":"error"`) != (tt.out == taken) || lastError(out).Exit != code || strings.Contains(errs, "taken") != (tt.out == taken) {
 			t.Errorf("exit %d, want %d, last record %v\n%s", code, tt.exit, end, errs)
 		}
 	}
@@ -1405,7 +1411,9 @@ func binaryGrammar(t *testing.T) cliGrammar {
 			build: func(part) (provider.Provider, guestOptions, error) {
 				return nil, guestOptions{}, errors.New("no cloud here")
 			},
-			date: func(context.Context, string, string) (time.Time, error) { return time.Time{}, errors.New("no clock here") },
+			date: func(context.Context, string, string) (time.Time, error) {
+				return time.Time{}, errors.New("no clock here")
+			},
 		})
 		if code != want {
 			t.Errorf("burst %v: exit %d, want %d\n%s", args, code, want, errs.String())
