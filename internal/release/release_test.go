@@ -81,6 +81,17 @@ func (m *machine) refuses(want error, requests int) Report {
 	return rep
 }
 
+// reaches upgrades to tag on the platform of the test.
+func (m *machine) reaches(tag string) {
+	m.t.Helper()
+	// Older than every valid tag, so that v0.0.0 is an upgrade too.
+	m.req.Current, m.req.GOOS, m.req.GOARCH = Version{Major: -1}, runtime.GOOS, runtime.GOARCH
+	rep, err := m.upgrade(m.t.Context())
+	if err != nil || !rep.Changed || rep.To.Tag() != tag {
+		m.t.Fatalf("%s: %+v %v", tag, rep, err)
+	}
+}
+
 func TestVersion(t *testing.T) {
 	for text, want := range map[string]Version{"v1.2.3": {1, 2, 3}, "0.0.0": {}, "v0.10.0": {0, 10, 0}, "999999999.0.1": {999999999, 0, 1}} {
 		if v, ok := Parse(text); !ok || v != want || v.Tag() != "v"+strings.TrimPrefix(text, "v") {
@@ -534,31 +545,28 @@ func TestLimitsMatchTheScripts(t *testing.T) {
 }
 
 // TestRealArchive reads the archives that a release is about to publish. Without them it packs
-// its own, so that the path is always covered.
+// its own, so that the path and the first tags are always covered.
 func TestRealArchive(t *testing.T) {
 	dist, tag := os.Getenv("BURST_DIST"), os.Getenv("BURST_TAG")
-	m := newMachine(t)
 	if dist == "" {
-		tag = "v1.3.0"
-	} else {
-		for name := range m.site.Files {
-			name = strings.Replace(name, "v1.3.0", tag, 1)
-			raw, err := os.ReadFile(filepath.Join(dist, name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			m.site.Files[name] = raw
+		for _, tag := range []string{"v0.0.0", "v1.0.0", "v1.3.0"} {
+			m := newMachine(t)
+			m.site.Publish(tag, newBinary)
+			m.reaches(tag)
 		}
-		m.site.Latest = tag
-	}
-	m.req.Current, m.req.GOOS, m.req.GOARCH = Version{}, runtime.GOOS, runtime.GOARCH
-	rep, err := m.upgrade(t.Context())
-	if err != nil || !rep.Changed || rep.To.Tag() != tag {
-		t.Fatalf("%+v %v", rep, err)
-	}
-	if dist == "" {
 		return
 	}
+	m := newMachine(t)
+	for name := range m.site.Files {
+		name = strings.Replace(name, "v1.3.0", tag, 1)
+		raw, err := os.ReadFile(filepath.Join(dist, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.site.Files[name] = raw
+	}
+	m.site.Latest = tag
+	m.reaches(tag)
 	got, _ := os.ReadFile(m.exe)
 	want, err := os.ReadFile(filepath.Join(dist, "bin", "burst_"+runtime.GOOS+"_"+runtime.GOARCH))
 	if err != nil || !bytes.Equal(got, want) {
