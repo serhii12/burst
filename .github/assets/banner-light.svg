@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" role="img" aria-labelledby="title">
+  <title id="title">burst: one job leaves an open sandbox while waves run through the sand</title>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <!-- Sand inside the sandbox -->
+    <path d="M78 188 q20 -14 40 0 t40 0 t40 0 t40 0 t40 0 t40 0 V240 H78 Z" fill="#dce6ee" />
+    <!-- Two waves through the sand -->
+    <path d="M78 188 q20 -14 40 0 t40 0 t40 0 t40 0 t40 0 t40 0" fill="none" stroke="#3b7ea1" stroke-width="6" />
+    <path d="M100 214 q16 -12 32 0 t32 0 t32 0 t32 0 t32 0 t36 0" fill="none" stroke="#a9cbdc" stroke-width="5" />
+    <!-- Open sandbox -->
+    <path d="M72 156 V240 H324 V156" fill="none" stroke="#1d2b3a" stroke-width="9" />
+    <path d="M56 156 H88 M308 156 H340" fill="none" stroke="#1d2b3a" stroke-width="9" />
+    <!-- One job and its burst lines -->
+    <rect x="176" y="102" width="44" height="44" rx="5" fill="#c4512d" />
+    <path d="M198 80 V50 M232 90 L253 69 M164 90 L143 69 M242 124 H272 M154 124 H124" fill="none" stroke="#1d2b3a" stroke-width="7" />
+  </g>
+  <!-- Wordmark: burst -->
+  <g transform="translate(436 194) scale(1.34)" fill="none" stroke="#1d2b3a" stroke-width="11" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 -102 V0" />
+    <circle cx="29" cy="-30" r="29" />
+    <path d="M90 -60 V-25 A25 25 0 0 0 140 -25 V-60 M140 -25 V0" />
+    <path d="M172 -60 V0 M172 -32 C173 -50 185 -60 204 -58" />
+    <path d="M267 -50 C262 -58 254 -60 246 -60 C234 -60 226 -54 226 -45 C226 -35 235 -32 248 -29 C262 -26 270 -22 270 -13 C270 -4 260 0 247 0 C237 0 229 -4 224 -11" />
+    <path d="M308 -86 V-14 A14 14 0 0 0 322 0 H330 M292 -60 H330" />
+  </g>
+</svg>

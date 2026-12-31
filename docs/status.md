@@ -1,0 +1,56 @@
+# What works today
+
+These tables show what `burst` can do, what it cannot do and how each part was tested. A live test uses a real account and costs money. A simulator is a local copy of a provider API.
+
+Nothing is published yet (2026-12-31). There is no GitHub release, and npm and PyPI do not have the SDK packages. The release workflow has not run.
+
+## Verified live on real clouds
+
+Each provider below passed both checks on 2026-12-31 with its stock image.
+
+| Provider | Contract test | Complete job |
+|---|---|---|
+| [Boat](providers/boat.md) | `TestLiveConformance/boat` | `burst run`, `burst apply`, then `burst reap` |
+| [boxd](providers/boxd.md), built with `-tags experimental_adapters` | `TestLiveConformance/boxd` | `burst run`, `burst apply`, then `burst reap` |
+
+The contract test is in [internal/app/live_test.go](../internal/app/live_test.go). To run it on your account, see [Live checks](../README.md#live-checks-make-live).
+
+## Works and tested with simulators and CI
+
+No row in this table proves that a real account works.
+
+| What works | Test |
+|---|---|
+| Create, run, copy files, list and delete on [Heaven](providers/heaven.md) | [heaven_test.go](../internal/provider/heaven/heaven_test.go) |
+| The same on [InstaBox](providers/instabox.md) | [instabox_test.go](../internal/provider/instabox/instabox_test.go) |
+| The same on [Agent37](providers/agent37.md) | [agent37_test.go](../internal/provider/agent37/agent37_test.go) |
+| The same on [E2B](providers/e2b.md), built with `-tags experimental_adapters` | [e2b_test.go](../internal/provider/e2b/e2b_test.go), [experimental_on_test.go](../internal/app/experimental_on_test.go) |
+| Stop a run before the upload when the source contains a secret | [source_test.go](../internal/source/source_test.go) |
+| Check each returned patch in a temporary Git index, and refuse a hostile one | [patch_test.go](../internal/patch/patch_test.go) |
+| Delete expired sandboxes, and leave a sandbox without a valid signature alone | [reap_test.go](../internal/engine/reap_test.go) |
+| Call `burst` from TypeScript on Node 22 or newer | [blackbox.test.ts](../sdk/typescript/test/blackbox.test.ts) |
+| Call `burst` from Python 3.11 or newer, with threads or asyncio | [test_blackbox.py](../sdk/python/tests/test_blackbox.py) |
+| Install with `install.sh`, and refuse a file with a wrong checksum | [install_test.go](../internal/app/install_test.go) |
+| Run `burst demo` without an account, a key or a network | [app_test.go](../internal/app/app_test.go) |
+| Replace the binary with `burst upgrade`, and keep the old one after an error | [release_test.go](../internal/release/release_test.go) |
+
+Seven state machines control the work. Each one is in one file, and CI tests all of them.
+
+- HTTP retries: [retry.go](../internal/httpx/retry.go)
+- Patch grammar: [validate.go](../internal/patch/validate.go)
+- Lease phases: [machine.go](../internal/lease/machine.go)
+- Admission: [admission.go](../internal/engine/admission.go)
+- Deletion: [deletion.go](../internal/engine/deletion.go)
+- Reaper decisions: [reconcile.go](../internal/engine/reconcile.go)
+- Run and recovery: [lifecycle.go](../internal/engine/lifecycle.go)
+
+## Not possible by design
+
+| What `burst` does not do | What to do |
+|---|---|
+| Run as a daemon | Schedule `burst reap` with cron, launchd or systemd. `burst print cron` shows a file |
+| Open a port on your machine | Nothing. `burst` only makes outgoing HTTPS calls |
+| Join a sandbox to your tailnet | Run jobs that need a private network on your own machine |
+| Send your logins or provider keys to a sandbox | Use `--env-file` with values made for that one job |
+| Apply, commit or push a patch after a job | Read the review with `burst apply LEASE --check`, then run `burst apply LEASE`. Commit and push it yourself |
+| Enforce a spending cap | Set a hard cap at the provider. `max_live` and `--parallel` limit only how many sandboxes run at once |
