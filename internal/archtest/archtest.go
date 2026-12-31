@@ -15,6 +15,8 @@
 // Read([]byte) (int, error).
 //
 // One rule looks for work that only seems cheap: a loop that clones what it builds.
+// Another looks for a known type that gets lost, in a variable without a type or on the
+// way into an assertion.
 //
 // Each file is type-checked for a platform that builds it, so a rule means the same
 // in the files of Linux, of macOS and of the paid tests.

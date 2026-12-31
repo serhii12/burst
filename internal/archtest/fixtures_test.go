@@ -45,6 +45,8 @@ func judge(t *testing.T, l *loader, f fixture) []string {
 func TestRulesOnFixtures(t *testing.T) {
 	const doc = "// Package lease is a small example.\npackage lease\n"
 	const code = "package lease\n"
+	const user = code + "type User struct{ id int }\nfunc pair() (User, int) { return User{}, 1 }\n"
+	const weak, bare = "a value without a type, decode it into a named one", "type assertion without ok and without a SAFETY comment"
 	const copied = "acc is copied on every pass of the loop, append to it instead"
 	groups := map[string][]fixture{
 		"no-shape-in-symbol-names": {
@@ -289,6 +291,42 @@ func TestRulesOnFixtures(t *testing.T) {
 			{name: "an append of its own", src: code + "func f(acc []int) { append := func(a []int, b ...int) []int { return b }; for range 3 { acc = append(nil, acc...) } }"},
 			{name: "a method Clone", src: code + "type a struct{}\n// Clone gives in back.\nfunc (a) Clone(in []int) []int { return in }\nfunc f(slices a, acc []int) { for range 3 { acc = slices.Clone(acc) } }"},
 			{name: "elements in front", src: code + "func f(acc []int) { for range 3 { acc = append([]int{1}, acc...) } }"},
+		},
+		"no lost type": {
+			{name: "declared without a type", file: "a_test.go", src: user + "func f(u User) { var v any = u; _ = v }", all: []string{"v has no type but gets a lease.User, declare it as that"}},
+			{name: "old spelling", file: "a_test.go", src: code + "func f() { var v interface{} = 5; _ = v }", all: []string{"v has no type but gets a int"}},
+			{name: "a defined empty interface", file: "a_test.go", src: code + "import \"encoding/json\"\ntype User struct{}\nfunc f(u User) { var v json.Token = u; _ = v }", all: []string{"v has no type but gets a lease.User"}},
+			{name: "a typed nil", file: "a_test.go", src: user + "func f() { var v any = (*User)(nil); _ = v }", all: []string{"v has no type but gets a *lease.User"}},
+			{name: "stored later", file: "a_test.go", src: code + "func f(id string) { var v any; v = id; _ = v }", all: []string{"v has no type but gets a string"}},
+			{name: "stored into an inferred one", file: "a_test.go", src: code + "func null() any { return nil }\nfunc f(id string) { v := null(); v = id; _ = v }", all: []string{"v has no type but gets a string"}},
+			{name: "stored next to a new name", file: "a_test.go", src: code + "func f(id string) { var v any; v, n := id, 1; _, _ = v, n }", all: []string{"v has no type but gets a string"}},
+			{name: "two results", file: "a_test.go", src: user + "func f() { var a, b any = pair(); _, _ = a, b }", all: []string{"a has no type but gets a lease.User", "b has no type but gets a int"}},
+			{name: "two results, one asked", file: "a_test.go", src: user + "func f() { var a, _ any = pair(); _, _ = a.(User) }", all: []string{"a has no type but gets a lease.User", "a held a lease.User all along"}},
+			{name: "in code", src: user + "func f(u User) { var v any = u; _ = v }", all: []string{weak, "v has no type but gets a lease.User"}},
+			{name: "stored, then asserted", file: "a_test.go", src: user + "func f(u User) { var v any = u; w, ok := (v).(User); _, _ = w, ok }", all: []string{"v has no type but gets a lease.User", "v held a lease.User all along, keep the type and drop the assertion"}},
+			{name: "a reason doesn't help", file: "a_test.go", src: user + "func f(u User) {\n\tv := any(u)\n\t// SAFETY: v always holds a user.\n\t_ = v.(User)\n}", all: []string{"v held a lease.User all along"}},
+			{name: "nothing excuses a bare one", file: "a_test.go", src: user + "func f(u User) { v := any(u); _ = v.(User) }", all: []string{bare, "v held a lease.User all along"}},
+			{name: "converted without a declared type", file: "a_test.go", src: user + "func f(u User) { var v = any(u); _, _ = v.(User) }", all: []string{"v held a lease.User all along"}},
+			{name: "switch on a known type", file: "a_test.go", src: user + "func f(u User) { v := interface{}(u); switch v.(type) { case User: } }", all: []string{"v held a lease.User all along"}},
+			{name: "asserted in a closure", file: "a_test.go", src: user + "func f(u User) func() { v := any(u); return func() { _, _ = v.(User) } }", all: []string{"v held a lease.User all along"}},
+			{name: "converted and asserted", file: "a_test.go", src: user + "func f(u User) { w, ok := any(u).(User); _, _ = w, ok }", all: []string{"a lease.User is turned into an interface and asserted back"}},
+			{name: "converted and switched", file: "a_test.go", src: user + "func f(u User) { switch w := (any(u)).(type) { case User: _ = w } }", all: []string{"a lease.User is turned into an interface and asserted back"}},
+			{name: "through an interface with methods", src: code + "import (\"fmt\"; \"time\")\nfunc f(d time.Duration) { _, _ = fmt.Stringer(d).(error) }", all: []string{"a time.Duration is turned into an interface and asserted back"}},
+			{name: "nil", file: "a_test.go", src: code + "func f() { var v any = nil; v = nil; _ = v }"},
+			{name: "an interface already", file: "a_test.go", src: code + "func f(err error) { var v any = err; v = err; _, _ = v.(error) }"},
+			{name: "a type parameter", file: "a_test.go", src: code + "func f[T any](t T, l []T, m map[string]*T) { var a, b, c any = t, l, m; _, _, _ = a, b, c }"},
+			{name: "a generic type", file: "a_test.go", src: code + "type Node[T any] struct{ Next *Node[T] }\nfunc f[T any](n Node[T], g func(Node[T]) T) { var a, b any = n, g; _, _ = a, b }"},
+			{name: "a field, a key and a blank", file: "a_test.go", src: user + "type a struct{ v any }\nfunc f(u User, s a, m map[string]any, l []any) { s.v = u; m[\"k\"] = u; l[0] = u; _ = u; var _ any = u }"},
+			{name: "written again", file: "a_test.go", src: user + "func f(u User, err error) { v := any(u); v = err; _, _ = v.(User) }"},
+			{name: "written by a range", file: "a_test.go", src: user + "func f(u User, l []any) { v := any(u); for _, v = range l { _, _ = v.(User) } }"},
+			{name: "written in a closure", file: "a_test.go", src: user + "func f(u User, err error) { v := any(u); func() { v = err }(); _, _ = v.(User) }"},
+			{name: "written through a pointer", file: "a_test.go", src: user + "func g(*any) {}\nfunc f(u User) { v := any(u); g(&v); _, _ = v.(User) }"},
+			{name: "written again, but stored first", file: "a_test.go", src: user + "func f(u User, err error) { var v any = u; v = err; _, _ = v.(User) }", all: []string{"v has no type but gets a lease.User"}},
+			{name: "the result of a call", file: "a_test.go", src: code + "import \"context\"\ntype User struct{}\nfunc make() any { return nil }\nfunc f(ctx context.Context) { _, _ = ctx.Value(1).(string); _, _ = make().(User) }"},
+			{name: "a type parameter asked for its methods", file: "a_test.go", src: code + "import \"fmt\"\nfunc f[T any](t T) { _, _ = any(t).(fmt.Stringer); v := any(t); _, _ = v.(fmt.Stringer) }"},
+			{name: "into a type parameter", file: "a_test.go", src: code + "func f[K any](n int) (K, bool) { k, ok := any(n).(K); return k, ok }"},
+			{name: "a case with a type parameter", file: "a_test.go", src: code + "func f[K any](n int) { switch any(n).(type) { case string: case []K: } }"},
+			{name: "one interface to another", src: code + "import \"fmt\"\nfunc f(s fmt.Stringer) { _, _ = any(s).(error) }", all: []string{weak}},
 		},
 	}
 	l := newTree("../..").loader(t, targets()[0])

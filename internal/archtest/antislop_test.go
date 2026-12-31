@@ -113,3 +113,193 @@ func (u *unit) nothing(x ast.Expr) bool {
 	}
 	return false
 }
+
+// mentionsTypeParam reports whether t depends on a type parameter. Then only the
+// caller knows the type, and a detour through an empty interface can be the only way.
+func mentionsTypeParam(t types.Type) bool {
+	seen := map[types.Type]bool{}
+	var in func(t types.Type) bool
+	in = func(t types.Type) bool {
+		if t == nil || seen[t] {
+			return false
+		}
+		seen[t] = true
+		switch t := t.(type) {
+		case *types.TypeParam:
+			return true
+		case *types.Pointer:
+			return in(t.Elem())
+		case *types.Slice:
+			return in(t.Elem())
+		case *types.Array:
+			return in(t.Elem())
+		case *types.Chan:
+			return in(t.Elem())
+		case *types.Map:
+			return in(t.Key()) || in(t.Elem())
+		case *types.Tuple:
+			for v := range t.Variables() {
+				if in(v.Type()) {
+					return true
+				}
+			}
+		case *types.Signature:
+			return in(t.Params()) || in(t.Results())
+		case *types.Named:
+			for arg := range t.TypeArgs().Types() {
+				if in(arg) {
+					return true
+				}
+			}
+		case *types.Alias:
+			return in(types.Unalias(t))
+		}
+		return false
+	}
+	return in(t)
+}
+
+// concrete reports whether t says what a value is: no interface, no nil, and nothing
+// that depends on a type parameter.
+func concrete(t types.Type) bool {
+	switch b := t.(type) {
+	case nil, *types.Tuple:
+		return false
+	case *types.Basic:
+		return b.Kind() != types.UntypedNil && b.Kind() != types.Invalid
+	}
+	return !types.IsInterface(t) && !mentionsTypeParam(t)
+}
+
+func short(t types.Type) string {
+	return types.TypeString(types.Default(t), func(p *types.Package) string { return p.Name() })
+}
+
+// toTypeParam reports whether an assertion, or any case of a type switch, asks for a
+// type that depends on a type parameter.
+func (u *unit) toTypeParam(ta *ast.TypeAssertExpr) bool {
+	if ta.Type != nil {
+		return mentionsTypeParam(u.info.TypeOf(ta.Type))
+	}
+	for p := u.parent[ta]; p != nil; p = u.parent[p] {
+		sw, ok := p.(*ast.TypeSwitchStmt)
+		if !ok {
+			continue
+		}
+		return slices.ContainsFunc(sw.Body.List, func(s ast.Stmt) bool {
+			clause, ok := s.(*ast.CaseClause)
+			return ok && slices.ContainsFunc(clause.List, func(x ast.Expr) bool { return mentionsTypeParam(u.info.TypeOf(x)) })
+		})
+	}
+	return false
+}
+
+// converted returns the type that a conversion such as fmt.Stringer(x) hides, or nil.
+// A call that returns an interface is no conversion.
+func (u *unit) converted(x ast.Expr) (from, into types.Type) {
+	call, ok := ast.Unparen(x).(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return nil, nil
+	}
+	tv := u.info.Types[call.Fun]
+	if from = u.info.TypeOf(call.Args[0]); !tv.IsType() || !types.IsInterface(tv.Type) || !concrete(from) {
+		return nil, nil
+	}
+	return from, tv.Type
+}
+
+// widens finds a known type that gets lost: in a variable without one, or on the way
+// into an assertion. Neither "v, ok" nor a reason helps, since the type was there.
+func (u *unit) widens() {
+	origin := map[*types.Var]types.Type{} // of each local without a type, from its declaration
+	moved := map[*types.Var]bool{}        // written again, or open to it through a pointer
+	var asked []*ast.TypeAssertExpr
+	declare := func(id *ast.Ident, from types.Type) {
+		if v, ok := u.info.Defs[id].(*types.Var); ok && v.Pkg() != nil && v.Parent() != v.Pkg().Scope() {
+			origin[v] = from
+		}
+	}
+	store := func(at ast.Node, name string, from types.Type) {
+		u.failf(at, "%s has no type but gets a %s, declare it as that", name, short(from))
+	}
+	move := func(list ...ast.Expr) {
+		for _, x := range list {
+			if v := u.variable(x); v != nil {
+				moved[v] = true
+			}
+		}
+	}
+	ast.Inspect(u.file, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.ValueSpec:
+			if s.Type == nil || !emptyInterface(u.info.TypeOf(s.Type)) {
+				for i, id := range s.Names {
+					if len(s.Values) == len(s.Names) {
+						if from, into := u.converted(s.Values[i]); emptyInterface(into) {
+							declare(id, from)
+						}
+					}
+				}
+				return true
+			}
+			for i, id := range s.Names {
+				if from := u.assigned(s.Values, i, len(s.Names)); id.Name != "_" && concrete(from) {
+					store(id, id.Name, from)
+					declare(id, from)
+				}
+			}
+		case *ast.AssignStmt:
+			move(s.Lhs...)
+			for i, x := range s.Lhs {
+				if len(s.Lhs) != len(s.Rhs) {
+					break
+				}
+				if v := u.variable(x); v != nil {
+					if from := u.info.TypeOf(s.Rhs[i]); !v.IsField() && emptyInterface(v.Type()) && concrete(from) {
+						store(x, v.Name(), from)
+					}
+				} else if id, ok := x.(*ast.Ident); ok {
+					if from, into := u.converted(s.Rhs[i]); emptyInterface(into) {
+						declare(id, from)
+					}
+				}
+			}
+		case *ast.RangeStmt:
+			move(s.Key, s.Value)
+		case *ast.IncDecStmt:
+			move(s.X)
+		case *ast.UnaryExpr:
+			if s.Op == token.AND {
+				move(s.X)
+			}
+		case *ast.TypeAssertExpr:
+			if !u.toTypeParam(s) {
+				asked = append(asked, s)
+			}
+		}
+		return true
+	})
+	for _, ta := range asked {
+		if from, _ := u.converted(ta.X); from != nil {
+			u.failf(ta, "a %s is turned into an interface and asserted back", short(from))
+		}
+		if v := u.variable(ta.X); v != nil && origin[v] != nil && !moved[v] {
+			u.failf(ta, "%s held a %s all along, keep the type and drop the assertion", v.Name(), short(origin[v]))
+		}
+	}
+}
+
+// assigned returns the type that name number i of n gets from the values, which can be
+// one call with n results.
+func (u *unit) assigned(values []ast.Expr, i, n int) types.Type {
+	if len(values) == n {
+		return u.info.TypeOf(values[i])
+	}
+	if len(values) != 1 {
+		return nil
+	}
+	if results, ok := u.info.TypeOf(values[0]).(*types.Tuple); ok && i < results.Len() {
+		return results.At(i).Type()
+	}
+	return nil
+}
