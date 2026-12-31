@@ -3,16 +3,20 @@
 package e2b
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/serhii12/burst/internal/httpx"
@@ -31,9 +35,6 @@ func adapter(t *testing.T, c *providertest.E2B, change func(*Config)) *Adapter {
 	cfg := Config{
 		Account: account(), Key: func() string { return providertest.Key }, UserAgent: "burst/test",
 		ControlURL: c.URL, SandboxURL: c.URL2, Transport: c.Transport, Template: providertest.E2BTemplate,
-	}
-	if cfg.SandboxURL == "" {
-		cfg.SandboxURL = "https://guest.invalid"
 	}
 	if change != nil {
 		change(&cfg)
@@ -85,9 +86,24 @@ func want(t *testing.T, about string, err error, kind provider.FaultKind, effect
 	}
 }
 
+func TestConformance(t *testing.T) {
+	c := providertest.NewE2B(t)
+	providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID()})
+	for _, r := range c.Requests("", "") {
+		for _, bad := range []string{"connect", "resume", "pause", "timeout", "refreshes", "fork", "snapshots"} {
+			if strings.HasSuffix(r.Path, "/"+bad) {
+				t.Errorf("called %s", r.Path)
+			}
+		}
+	}
+	if left := c.Alive(); len(left) != 0 {
+		t.Errorf("left %v", left)
+	}
+}
+
 func TestAnUnclearErrorProvesNothing(t *testing.T) {
 	c := providertest.NewE2B(t)
-	providertest.ProvesNothing(t, guestless{adapter(t, c, nil)}, provider.Ref{ID: "i"}, "idempotency_in_progress", "sandbox_not_found", func(status int, body string) {
+	providertest.ProvesNothing(t, adapter(t, c, nil), provider.Ref{ID: "i"}, "idempotency_in_progress", "sandbox_not_found", func(status int, body string) {
 		says(c, status, body)
 	})
 }
@@ -949,13 +965,604 @@ func TestPreflight(t *testing.T) {
 	}
 }
 
-// guestless fills in for the data plane.
-type guestless struct{ *Adapter }
-
-func (guestless) Exec(context.Context, provider.Ref, provider.Command) (provider.ExecResult, error) {
-	return provider.ExecResult{}, nil
+// guestCalls are the three ways into a sandbox.
+func guestCalls(t *testing.T, a *Adapter, ref provider.Ref) map[string]func() error {
+	file := workDir + "/f"
+	return map[string]func() error{
+		"exec": func() error {
+			_, err := a.Exec(t.Context(), ref, provider.Command{CallID: "l-1", Script: "true", Timeout: time.Second})
+			return err
+		},
+		"put": func() error { return a.Put(t.Context(), ref, file, strings.NewReader("x"), 1) },
+		"get": func() error { _, err := a.Get(t.Context(), ref, file, io.Discard, 10); return err },
+	}
 }
-func (guestless) Put(context.Context, provider.Ref, string, io.ReaderAt, int64) error { return nil }
-func (guestless) Get(context.Context, provider.Ref, string, io.Writer, int64) (int64, error) {
-	return 0, nil
+
+func TestGuestCallsAreCheckedAtHome(t *testing.T) {
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	good := provider.Ref{ID: "i", WorkDir: workDir}
+	cmd := provider.Command{CallID: "l-1", Script: "true", Timeout: time.Second}
+	for op, call := range guestCalls(t, adapter(t, c, func(c *Config) { c.ReaperOnly = true }), good) {
+		want(t, "reaper, "+op, call(), provider.FaultConfig, provider.EffectRejected, "")
+	}
+	for op, call := range guestCalls(t, a, provider.Ref{ID: "../x", WorkDir: workDir}) {
+		want(t, "bad ID, "+op, call(), provider.FaultTerminal, provider.EffectRejected, "")
+	}
+	for _, dir := range []string{"", "/", "/home/user", "/work/burst"} {
+		calls := guestCalls(t, a, provider.Ref{ID: "i", WorkDir: dir})
+		want(t, "put in "+dir, calls["put"](), provider.FaultTerminal, provider.EffectRejected, "")
+		want(t, "get in "+dir, calls["get"](), provider.FaultTerminal, provider.EffectRejected, "")
+	}
+	for name, change := range map[string]func(*provider.Command){
+		"no UTF-8": func(c *provider.Command) { c.Script = "echo \xff" }, "NUL": func(c *provider.Command) { c.Script = "a\x00b" }, "no ID": func(c *provider.Command) { c.CallID = "" },
+		"no time": func(c *provider.Command) { c.Timeout = 0 }, "too long": func(c *provider.Command) { c.Script = strings.Repeat("x", provider.MaxCommandBytes+1) },
+	} {
+		bad := cmd
+		change(&bad)
+		_, err := a.Exec(t.Context(), good, bad)
+		want(t, name, err, provider.FaultTerminal, provider.EffectRejected, "")
+	}
+	want(t, "negative size", a.Put(t.Context(), good, workDir+"/f", strings.NewReader(""), -1), provider.FaultTerminal, provider.EffectRejected, "")
+	want(t, "no source", a.Put(t.Context(), good, workDir+"/f", nil, 1), provider.FaultTerminal, provider.EffectRejected, "")
+	_, err := a.Get(t.Context(), good, workDir+"/f", io.Discard, -1)
+	want(t, "negative limit", err, provider.FaultTerminal, provider.EffectRejected, "")
+	_, err = a.Get(t.Context(), good, workDir+"/f", nil, 1)
+	want(t, "no target", err, provider.FaultTerminal, provider.EffectRejected, "")
+	if n := len(c.Requests("", "")); n != 0 {
+		t.Errorf("%d requests", n)
+	}
+}
+
+// TestGuestCallsNeedAReadySandbox: a collect goes on after a failed look, as long as the owner
+// is right. So each guest call has to find out by itself that the sandbox is open.
+func TestGuestCallsNeedAReadySandbox(t *testing.T) {
+	gone := func(c *providertest.E2B, id string) { c.Kill(id) }
+	for name, tt := range map[string]struct {
+		change func(*providertest.E2B, string)
+		kind   provider.FaultKind
+		code   string
+	}{
+		"open":     {func(c *providertest.E2B, _ string) { c.HideNetwork = true }, provider.FaultIsolation, "inbound_open"},
+		"old":      {func(c *providertest.E2B, _ string) { c.EnvdVersion = "0.11.0" }, provider.FaultConfig, "old_envd"},
+		"paused":   {func(c *providertest.E2B, id string) { c.Pause(id) }, provider.FaultInactive, "paused"},
+		"gone":     {gone, provider.FaultGone, "sandbox_gone"},
+		"starting": {func(c *providertest.E2B, _ string) { c.Detail = func(d map[string]any) { d["state"] = "starting" } }, provider.FaultRetryable, "not_ready"},
+		"unclear":  {func(c *providertest.E2B, _ string) { says(c, 404, `{}`) }, provider.FaultRetryable, "foreign_reply"},
+		"no key":   {func(c *providertest.E2B, _ string) { says(c, 401, `{"code":401,"message":"x"}`) }, provider.FaultAuth, ""},
+		"another":  {func(c *providertest.E2B, _ string) { says(c, 200, `{"sandboxID":"other"}`) }, provider.FaultTerminal, "wrong_sandbox"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := providertest.NewE2B(t)
+			a := adapter(t, c, nil)
+			ref, _ := started(t, a)
+			ref.WorkDir = workDir
+			tt.change(c, ref.ID)
+			for _, op := range []string{"", "kill"} { // a deletion that runs may not hide a flaw here
+				ref.DeleteOp = op
+				for op, call := range guestCalls(t, a, ref) {
+					err := call()
+					want(t, op, err, tt.kind, provider.EffectRejected, tt.code)
+					if f := provider.AsFault(err); f != nil && f.Op != op {
+						t.Errorf("%s: the fault is about %s", op, f.Op)
+					}
+				}
+			}
+			if n := len(c.Requests("", "/files")) + len(c.Requests("", "/process")); n != 0 {
+				t.Errorf("%d requests reached the guest", n)
+			}
+		})
+	}
+}
+
+// TestDataPlaneAsksTheControlPlane: the edge has one answer for a sandbox that is gone, that
+// sleeps or that stumbled. The Pacer has one slot, so a call that keeps its turn hangs here.
+func TestDataPlaneAsksTheControlPlane(t *testing.T) {
+	bad := func(w http.ResponseWriter) {
+		providertest.WriteJSON(w, 502, map[string]any{"code": 502, "message": "x", "sandboxId": "i"})
+	}
+	page := func(w http.ResponseWriter) { w.WriteHeader(502); io.WriteString(w, "<html></html>") }
+	word := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/connect+json")
+		w.Write(providertest.E2BFrame(2, map[string]any{"error": map[string]any{"code": "unavailable", "message": "x"}}))
+	}
+	for name, answer := range map[string]func(http.ResponseWriter){"502": bad, "502 page": page, "unavailable": word} {
+		for state, tt := range map[string]struct {
+			change func(*providertest.E2B, string)
+			kind   provider.FaultKind
+			code   string
+		}{
+			"gone":    {func(c *providertest.E2B, id string) { c.Kill(id) }, provider.FaultGone, "sandbox_gone"},
+			"paused":  {func(c *providertest.E2B, id string) { c.Pause(id) }, provider.FaultInactive, "paused"},
+			"running": {func(*providertest.E2B, string) {}, provider.FaultRetryable, map[string]string{"502": "", "502 page": "foreign_reply", "unavailable": "unavailable"}[name]},
+			"silent":  {nil, provider.FaultRetryable, map[string]string{"502": "", "502 page": "foreign_reply", "unavailable": "unavailable"}[name]},
+		} {
+			for _, op := range []string{"exec", "put", "get"} {
+				if name == "unavailable" && op != "exec" {
+					continue
+				}
+				t.Run(name+"/"+state+"/"+op, func(t *testing.T) {
+					c := providertest.NewE2B(t)
+					a := adapter(t, c, func(c *Config) { c.Pacer = httpx.NewPacer(1, 0, 0) })
+					ref, _ := started(t, a)
+					ref.WorkDir = workDir
+					broke := false
+					c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+						switch {
+						case r.Header.Get("E2b-Sandbox-Id") != "":
+							if broke = true; tt.change != nil {
+								tt.change(c, ref.ID)
+							}
+							answer(w)
+							return true
+						case broke && tt.change == nil:
+							providertest.WriteJSON(w, 400, providertest.E2BError(400, ""))
+							return true
+						}
+						return false
+					}
+					effect := provider.EffectUncertain
+					if op == "get" && (state == "gone" || state == "paused") {
+						effect = provider.EffectRejected
+					}
+					want(t, "fault", guestCalls(t, a, ref)[op](), tt.kind, effect, tt.code)
+					if looks, sent := len(c.Requests("GET", "/sandboxes/"+ref.ID)), len(c.Requests("", "/files"))+len(c.Requests("", "/process")); looks != 2 || sent != 1 {
+						t.Errorf("%d looks and %d guest requests, want 2 and 1", looks, sent)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestEnvdFaults(t *testing.T) {
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	ref, _ := started(t, a)
+	ref.WorkDir = workDir
+	calls := guestCalls(t, a, ref)
+	const open, rejected = provider.EffectUncertain, provider.EffectRejected
+	ops := []string{"exec", "put", "get"}
+	for _, tt := range []struct {
+		status int
+		ops    []string
+		kind   provider.FaultKind
+		effect provider.FaultEffect
+		code   string
+	}{
+		{400, ops, provider.FaultTerminal, rejected, ""},
+		{401, ops, provider.FaultRetryable, rejected, "access_refused"}, {403, ops, provider.FaultRetryable, rejected, "access_refused"},
+		{402, ops, provider.FaultRetryable, open, "foreign_reply"}, {410, ops, provider.FaultRetryable, open, "foreign_reply"},
+		{404, []string{"exec"}, provider.FaultConfig, rejected, "old_envd"}, {404, []string{"put", "get"}, provider.FaultTerminal, rejected, "not_found"},
+		{406, ops, provider.FaultTerminal, rejected, "encoded_reply"},
+		{429, []string{"exec", "put"}, provider.FaultRateLimited, open, ""}, {429, []string{"get"}, provider.FaultRateLimited, rejected, ""},
+		{507, ops, provider.FaultTerminal, open, "no_space"},
+		{500, ops, provider.FaultRetryable, open, ""}, {503, ops, provider.FaultRetryable, open, ""},
+	} {
+		for body, foreign := range map[string]bool{fmt.Sprintf(`{"code":%d,"message":"SECRET"}`, tt.status): false, `{"code":404,"message":"SECRET"}`: tt.status != 404, `{}`: true, `SECRET`: true} {
+			c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+				if r.Header.Get("E2b-Sandbox-Id") == "" {
+					return false
+				}
+				w.WriteHeader(tt.status)
+				io.WriteString(w, body)
+				return true
+			}
+			for _, op := range tt.ops {
+				before := len(c.Requests("", "/files")) + len(c.Requests("", "/process"))
+				err := calls[op]()
+				kind, effect, code := tt.kind, tt.effect, tt.code
+				if foreign {
+					if kind, effect, code = provider.FaultRetryable, open, "foreign_reply"; tt.status == 429 {
+						kind = provider.FaultRateLimited
+					}
+				}
+				want(t, fmt.Sprintf("%s, HTTP %d %s", op, tt.status, body), err, kind, effect, code)
+				if err != nil && strings.Contains(err.Error(), "SECRET") {
+					t.Errorf("the fault quotes the reply: %v", err)
+				}
+				if n := len(c.Requests("", "/files")) + len(c.Requests("", "/process")) - before; n != 1 {
+					t.Errorf("%s, HTTP %d: %d requests", op, tt.status, n)
+				}
+			}
+		}
+	}
+}
+
+func TestExecRepliesOfAnotherKind(t *testing.T) {
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	ref, _ := started(t, a)
+	exec := guestCalls(t, a, ref)["exec"]
+	whole := reply(message(begin), message(exitZero), trailer(`{}`))
+	for name, tt := range map[string]struct {
+		status int
+		header http.Header
+		ok     bool
+	}{
+		"good":             {200, http.Header{"Content-Type": {"application/connect+json; charset=utf-8"}, "Connect-Content-Encoding": {"identity"}}, true},
+		"proto":            {200, http.Header{"Content-Type": {"application/connect+proto"}}, false},
+		"unary":            {200, http.Header{"Content-Type": {"application/json"}}, false},
+		"broken type":      {200, http.Header{"Content-Type": {";"}}, false},
+		"gzip":             {200, http.Header{"Content-Type": {streamType}, "Content-Encoding": {"gzip"}}, false},
+		"gzip in messages": {200, http.Header{"Content-Type": {streamType}, "Connect-Content-Encoding": {"gzip"}}, false},
+		"another success":  {202, http.Header{"Content-Type": {streamType}}, false},
+	} {
+		c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+			if r.Header.Get("E2b-Sandbox-Id") == "" {
+				return false
+			}
+			maps.Copy(w.Header(), tt.header)
+			w.WriteHeader(tt.status)
+			w.Write(whole)
+			return true
+		}
+		if err := exec(); tt.ok {
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		} else {
+			want(t, name, err, provider.FaultRetryable, provider.EffectUncertain, "foreign_reply")
+		}
+	}
+}
+
+// TestMissingFileIsNotAMissingSandbox: both answers are a 404, one of each plane.
+func TestMissingFileIsNotAMissingSandbox(t *testing.T) {
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	ref, _ := started(t, a)
+	ref.WorkDir = workDir
+	want(t, "get", guestCalls(t, a, ref)["get"](), provider.FaultTerminal, provider.EffectRejected, "not_found")
+	if obs, err := a.Inspect(t.Context(), ref); err != nil || obs.Phase != provider.PhaseReady {
+		t.Errorf("%+v %v", obs, err)
+	}
+}
+
+func TestFileReplies(t *testing.T) {
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	ref, _ := started(t, a)
+	ref.WorkDir = workDir
+	calls := guestCalls(t, a, ref)
+	answer := func(status int, header http.Header, body string) {
+		c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+			if r.Header.Get("E2b-Sandbox-Id") == "" {
+				return false
+			}
+			maps.Copy(w.Header(), header)
+			w.WriteHeader(status)
+			io.WriteString(w, body)
+			return true
+		}
+	}
+	entry := func(path, kind, name string) string {
+		return fmt.Sprintf(`{"path":%q,"type":%q,"name":%q}`, path, kind, name)
+	}
+	good := entry(workDir+"/f", "file", "f")
+	for body, code := range map[string]string{
+		"[" + good + "]":                         "-",
+		"[]":                                     "wrong_file",
+		"null":                                   "wrong_file",
+		"[" + good + "," + good + "]":            "wrong_file",
+		"[" + entry("/etc/f", "file", "f") + "]": "wrong_file",
+		"[" + entry(workDir+"/f", "dir", "f") + "]":                          "wrong_file",
+		"[" + entry(workDir+"/f", "file", "") + "]":                          "wrong_file",
+		`[{"path":"a","Path":"` + workDir + `/f","type":"file","name":"f"}]`: "ambiguous_reply",
+	} {
+		if answer(200, nil, body); code == "-" {
+			if err := calls["put"](); err != nil {
+				t.Errorf("%s: %v", body, err)
+			}
+		} else if f := provider.AsFault(calls["put"]()); f == nil || f.Code != code || f.Effect != provider.EffectUncertain {
+			t.Errorf("%s: %+v", body, f)
+		}
+	}
+	for name, tt := range map[string]struct {
+		status int
+		header http.Header
+		code   string
+	}{
+		"plain":         {200, http.Header{"Content-Type": {"application/octet-stream"}, "Content-Encoding": {"Identity"}}, "-"},
+		"text":          {200, http.Header{"Content-Type": {"text/plain; charset=utf-8"}}, "-"},
+		"gzip":          {200, http.Header{"Content-Encoding": {"gzip"}}, "encoded_reply"},
+		"an error page": {200, http.Header{"Content-Type": {"text/html; charset=utf-8"}}, "foreign_reply"},
+		"JSON":          {200, http.Header{"Content-Type": {"Application/JSON"}}, "foreign_reply"},
+		"broken type":   {200, http.Header{"Content-Type": {";"}}, "foreign_reply"},
+		"a part":        {206, http.Header{"Content-Type": {"application/octet-stream"}}, "foreign_reply"},
+	} {
+		if answer(tt.status, tt.header, "data"); tt.code == "-" {
+			if err := calls["get"](); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		} else if f := provider.AsFault(calls["get"]()); f == nil || f.Code != tt.code {
+			t.Errorf("%s: %+v", name, f)
+		}
+	}
+}
+
+// TestSecretsStayPut follows the key and the token through everything that can be printed.
+func TestSecretsStayPut(t *testing.T) {
+	const token, traffic = "SENTINEL-envd-token", "SENTINEL-traffic-token"
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	ref, _ := started(t, a)
+	ref.WorkDir = workDir
+	var printed strings.Builder
+	log := slog.New(slog.NewJSONHandler(&printed, nil))
+	show := func(v any) {
+		fmt.Fprintf(&printed, "%v %+v %#v %s\n", v, v, v, v)
+		raw, _ := json.Marshal(v)
+		printed.Write(raw)
+		log.Info("x", "v", v)
+	}
+	var d sandboxDetail
+	if err := json.Unmarshal([]byte(`{"envdAccessToken":"`+token+`","trafficAccessToken":"`+traffic+`"}`), &d); err != nil || d.Token.empty() || d.Token.reveal() != token {
+		t.Fatalf("%v", err)
+	}
+	for _, v := range []any{d, &d, d.Token, &d.Token, []accessToken{d.Token}, map[string]accessToken{"a": d.Token}, struct{ t accessToken }{d.Token}} {
+		show(v)
+	}
+	if !strings.Contains(printed.String(), redacted) {
+		t.Error("nothing was redacted, so this proves nothing")
+	}
+	c.Detail = func(d map[string]any) { d["envdAccessToken"], d["trafficAccessToken"] = token, traffic }
+	c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+		if r.Header.Get("E2b-Sandbox-Id") == "" {
+			return false
+		}
+		if r.Header.Get("X-Access-Token") != token || strings.Contains(r.URL.String(), "SENTINEL") {
+			t.Errorf("%s %s with the token %q", r.Method, r.URL, r.Header.Get("X-Access-Token"))
+		}
+		providertest.WriteJSON(w, 500, map[string]any{"code": 500, "message": token + providertest.Key})
+		return true
+	}
+	obs, err := a.Inspect(t.Context(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	show(obs)
+	show(a)
+	for op, call := range guestCalls(t, a, ref) {
+		err := call()
+		if err == nil {
+			t.Errorf("%s: no fault to look at", op)
+		}
+		for ; err != nil; err = errors.Unwrap(err) {
+			show(err)
+		}
+	}
+	for _, secret := range []string{"SENTINEL", providertest.Key} {
+		if strings.Contains(printed.String(), secret) {
+			t.Errorf("%s was printed", secret)
+		}
+	}
+	for _, r := range c.Requests("", "") {
+		if control := r.Header.Get("E2b-Sandbox-Id") == ""; control == (r.Header.Get("X-API-Key") == "") || control == (r.Header.Get("X-Access-Token") != "") {
+			t.Errorf("%s %s has the credentials of the other plane", r.Method, r.Path)
+		}
+	}
+}
+
+// offline is an Adapter on a cloud without a socket.
+func offline(t *testing.T, w wire) *Adapter {
+	t.Helper()
+	a, err := New(Config{Account: account(), Key: func() string { return "k" }, Template: "burst-base", Transport: w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func good(status int, kind string, body io.Reader, size int64) *http.Response {
+	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {kind}}, Body: io.NopCloser(body), ContentLength: size}
+}
+
+// ready is the detail of a sandbox that may work. It has no labels.
+func ready() *http.Response {
+	now := time.Now().UTC()
+	return good(200, "application/json", strings.NewReader(fmt.Sprintf(`{"sandboxID":"i","templateID":"t","state":"running","startedAt":%q,"endAt":%q,"envdVersion":"0.12.0","envdAccessToken":"tok",
+"allowInternetAccess":true,"cpuCount":2,"memoryMB":4096,"network":{"allowPublicTraffic":false,"exposeLocalhostPorts":false},"lifecycle":{"autoResume":false,"onTimeout":"kill"},"pausedRetentionSeconds":3600}`,
+		now.Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339))), -1)
+}
+
+// TestNothingLeavesAfterALateLook: the look at the sandbox takes a while. A cancel or the cutoff
+// during that time has to keep the guest call at home.
+func TestNothingLeavesAfterALateLook(t *testing.T) {
+	stop := errors.New("canceled")
+	for _, op := range []string{"exec", "put", "get"} {
+		for name, tt := range map[string]struct {
+			cancel, cutoff time.Duration
+			kind           provider.FaultKind
+			code           string
+			looks          int
+		}{
+			"cancel during the look": {5 * time.Second, time.Hour, provider.FaultCanceled, "", 1},
+			"cancel before it":       {0, time.Hour, provider.FaultCanceled, "", 0},
+			"cutoff during the look": {time.Hour, 5 * time.Second, provider.FaultTerminal, provider.CodeTooLate, 1},
+			"cutoff before it":       {time.Hour, 0, provider.FaultTerminal, provider.CodeTooLate, 0},
+		} {
+			t.Run(op+"/"+name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					looks := 0
+					a := offline(t, func(r *http.Request) (*http.Response, error) {
+						if r.URL.Host != "api.e2b.app" {
+							t.Errorf("sent %s %s", r.Method, r.URL)
+							return nil, io.ErrUnexpectedEOF
+						}
+						looks++
+						time.Sleep(10 * time.Second)
+						return ready(), nil
+					})
+					start := time.Now()
+					ctx := provider.WithHalt(t.Context(), func() error {
+						if time.Since(start) >= tt.cancel {
+							return stop
+						}
+						return nil
+					})
+					ref := provider.Ref{ID: "i", WorkDir: workDir, NotAfter: start.Add(tt.cutoff)}
+					var err error
+					switch op {
+					case "exec":
+						_, err = a.Exec(ctx, ref, provider.Command{CallID: "l-1", Script: "true", Timeout: time.Second})
+					case "put":
+						err = a.Put(ctx, ref, workDir+"/f", strings.NewReader("x"), 1)
+					default:
+						_, err = a.Get(ctx, ref, workDir+"/f", io.Discard, 1)
+					}
+					want(t, "fault", err, tt.kind, provider.EffectRejected, tt.code)
+					if looks != tt.looks || tt.kind == provider.FaultCanceled && !errors.Is(err, stop) {
+						t.Errorf("%d looks, %v", looks, err)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestNoRequestCanBeRewound: net/http sends a request again by itself when it can rewind the
+// body and a kept connection turns out to be dead.
+func TestNoRequestCanBeRewound(t *testing.T) {
+	sent := 0
+	a := offline(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "api.e2b.app" && r.Method == "GET" {
+			return ready(), nil
+		}
+		if sent++; r.GetBody != nil {
+			t.Errorf("%s %s can be sent twice", r.Method, r.URL.Path)
+		}
+		return nil, io.ErrUnexpectedEOF
+	})
+	calls := guestCalls(t, a, provider.Ref{ID: "i", WorkDir: workDir})
+	calls["create"] = func() error { _, err := a.Create(t.Context(), spec(t)); return err }
+	for op, call := range calls {
+		want(t, op, call(), provider.FaultRetryable, provider.EffectUncertain, "")
+	}
+	if sent != 4 {
+		t.Errorf("%d requests for 4 calls", sent)
+	}
+}
+
+// waiting is a reply that has begun and never ends by itself.
+type waiting struct {
+	ctx  func() <-chan struct{}
+	head io.Reader
+}
+
+func (w waiting) Read(p []byte) (int, error) {
+	if n, err := w.head.Read(p); n > 0 || !errors.Is(err, io.EOF) {
+		return n, err
+	}
+	<-w.ctx()
+	return 0, context.Canceled
+}
+
+// TestASilentCommandEnds: the guest never says that the command ran out of time.
+func TestASilentCommandEnds(t *testing.T) {
+	for name, tt := range map[string]struct {
+		patience, after time.Duration
+		kind            provider.FaultKind
+		code            string
+	}{
+		"its own limit":        {time.Hour, 25 * time.Second, provider.FaultRetryable, "timed_out"},
+		"the one of the calls": {5 * time.Second, 5 * time.Second, provider.FaultCanceled, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := offline(t, func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "api.e2b.app" {
+						return ready(), nil
+					}
+					return good(200, streamType, waiting{r.Context().Done, bytes.NewReader(message(begin))}, -1), nil
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), tt.patience)
+				defer cancel()
+				start := time.Now()
+				_, err := a.Exec(ctx, provider.Ref{ID: "i"}, provider.Command{CallID: "l-1", Script: "sleep 99", Timeout: 10 * time.Second})
+				want(t, "fault", err, tt.kind, provider.EffectUncertain, tt.code)
+				if time.Since(start) != tt.after {
+					t.Errorf("after %s", time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+// zeros is a file that needs no memory.
+type zeros struct{}
+
+func (zeros) ReadAt(p []byte, _ int64) (int, error) { clear(p); return len(p), nil }
+
+const largeFile = 20 << 20
+
+// fileCloud takes and gives a large file without keeping it, and counts the looks.
+func fileCloud(t testing.TB, looks *int) wire {
+	return func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "api.e2b.app":
+			*looks++
+			return ready(), nil
+		case r.URL.Path != "/files":
+			return good(200, streamType, bytes.NewReader(reply(message(begin), message(exitZero), trailer(`{}`))), -1), nil
+		case r.Method == "GET":
+			return good(200, fileType, io.NewSectionReader(zeros{}, 0, largeFile), largeFile), nil
+		}
+		if n, err := io.Copy(io.Discard, r.Body); n != r.ContentLength || err != nil {
+			t.Errorf("the upload has %d bytes, %v", n, err)
+		}
+		return good(200, "application/json", strings.NewReader(`[{"path":"`+workDir+`/f","name":"f","type":"file"}]`), -1), nil
+	}
+}
+
+func TestLargeFilesAreStreamed(t *testing.T) {
+	looks := 0
+	a := offline(t, fileCloud(t, &looks))
+	ref := provider.Ref{ID: "i", WorkDir: workDir}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if err := a.Put(t.Context(), ref, workDir+"/f", zeros{}, largeFile); err != nil {
+		t.Error(err)
+	}
+	if n, err := a.Get(t.Context(), ref, workDir+"/f", io.Discard, largeFile); err != nil || n != largeFile {
+		t.Errorf("%d bytes, %v", n, err)
+	}
+	if runtime.ReadMemStats(&after); after.TotalAlloc-before.TotalAlloc > 1<<20 || looks != 2 {
+		t.Errorf("%d KiB of memory and %d looks for 40 MiB", (after.TotalAlloc-before.TotalAlloc)>>10, looks)
+	}
+}
+
+// BenchmarkGuestCalls shows the price of the look before each call, next to the look alone.
+func BenchmarkGuestCalls(b *testing.B) {
+	looks := 0
+	a, err := New(Config{Account: account(), Key: func() string { return "k" }, Template: "burst-base", Transport: fileCloud(b, &looks)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ref := provider.Ref{ID: "i", WorkDir: workDir}
+	for _, bench := range []struct {
+		name  string
+		bytes int64
+		call  func() error
+	}{
+		{"look", 0, func() error { _, err := a.Inspect(b.Context(), ref); return err }},
+		{"exec", 0, func() error {
+			_, err := a.Exec(b.Context(), ref, provider.Command{CallID: "l-1", Script: "true", Timeout: time.Second})
+			return err
+		}},
+		{"put", largeFile, func() error { return a.Put(b.Context(), ref, workDir+"/f", zeros{}, largeFile) }},
+		{"get", largeFile, func() error { _, err := a.Get(b.Context(), ref, workDir+"/f", io.Discard, largeFile); return err }},
+	} {
+		b.Run(bench.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(bench.bytes)
+			looks = 0
+			for b.Loop() {
+				if err := bench.call(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(looks)/float64(b.N), "looks/op")
+		})
+	}
 }

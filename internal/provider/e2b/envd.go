@@ -3,15 +3,36 @@
 package e2b
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
+	"mime"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/serhii12/burst/internal/httpx"
 	"github.com/serhii12/burst/internal/provider"
 )
 
-const redacted = "[redacted]"
+const (
+	envdPort  = "49983"
+	guestUser = "user"
+	guestAuth = "Basic dXNlcjo=" // "user:", a name without a password
+
+	streamType = "application/connect+json"
+	fileType   = "application/octet-stream"
+	readMargin = 15 * time.Second // for the end of a command that ran out of time
+	ackMax     = 1 << 20
+
+	redacted = "[redacted]"
+)
 
 // accessToken opens the guest of one sandbox. It sits in a closure, so that a dump of a
 // struct around it shows an address and no text.
@@ -76,4 +97,226 @@ func envdFault(op string, err error) *provider.Fault {
 			}
 		}
 	})
+}
+
+// readyDetail looks at the sandbox right before a guest call. An earlier look may have found it
+// open to the world, and the engine still collects from a sandbox that is proven to be its own.
+func (a *Adapter) readyDetail(ctx context.Context, op string, ref provider.Ref) (accessToken, error) {
+	unsent := func(f *provider.Fault) (accessToken, error) {
+		f.Op, f.Effect = op, provider.EffectRejected
+		return accessToken{}, f
+	}
+	obs, token, err := a.detail(ctx, provider.Ref{ID: ref.ID}, ref.NotAfter)
+	if err != nil {
+		return unsent(provider.AsFault(err))
+	}
+	switch obs.Phase {
+	case provider.PhaseReady:
+		return token, nil
+	case provider.PhaseGone:
+		return unsent(&provider.Fault{Kind: provider.FaultGone, Provider: name, Code: "sandbox_gone"})
+	case provider.PhaseInactive:
+		return unsent(&provider.Fault{Kind: provider.FaultInactive, Provider: name, Code: "paused"})
+	}
+	return unsent(&provider.Fault{Kind: provider.FaultRetryable, Provider: name, Code: "not_ready"})
+}
+
+// classifyEnvd reads an error of a guest call. The edge says 502 for a sandbox that is gone, that
+// sleeps or that only stumbled, so the control plane has to tell.
+func (a *Adapter) classifyEnvd(ctx context.Context, op string, ref provider.Ref, err error) *provider.Fault {
+	f := envdFault(op, err)
+	if f.Status == http.StatusBadGateway {
+		return a.corroborate(ctx, op, ref, f)
+	}
+	return f
+}
+
+// corroborate asks the control plane once about a sandbox that didn't answer. Without a clear
+// word f stays as it is. The caller has given its turn at the Pacer back.
+func (a *Adapter) corroborate(ctx context.Context, op string, ref provider.Ref, f *provider.Fault) *provider.Fault {
+	obs, _, err := a.detail(ctx, provider.Ref{ID: ref.ID}, time.Time{})
+	if err != nil {
+		return f
+	}
+	told := *f
+	switch obs.Phase {
+	case provider.PhaseGone:
+		told.Kind, told.Code = provider.FaultGone, "sandbox_gone"
+	case provider.PhaseInactive:
+		told.Kind, told.Code = provider.FaultInactive, "paused"
+	default:
+		return f
+	}
+	if told.Effect = provider.EffectUncertain; op == "get" {
+		told.Effect = provider.EffectRejected
+	}
+	return &told
+}
+
+// admit checks what each guest call needs before anything leaves this machine.
+func (a *Adapter) admit(op string, ref provider.Ref) error {
+	switch {
+	case a.c.ReaperOnly:
+		return provider.Reject(provider.FaultConfig, name, op, "this account is only for cleanup")
+	case !validSandboxID(ref.ID):
+		return provider.Reject(provider.FaultTerminal, name, op, "the sandbox ID is not valid")
+	}
+	return nil
+}
+
+// admitFile also keeps path inside of the one work directory of this cloud.
+func (a *Adapter) admitFile(op string, ref provider.Ref, path string) error {
+	if err := a.admit(op, ref); err != nil {
+		return err
+	}
+	if ref.WorkDir != workDir {
+		return provider.Reject(provider.FaultTerminal, name, op, "the work directory is %q, want %s", ref.WorkDir, workDir)
+	}
+	if err := provider.JailPath(ref.WorkDir, path); err != nil {
+		return provider.Reject(provider.FaultTerminal, name, op, "%w", err)
+	}
+	return nil
+}
+
+func guestHeader(ref provider.Ref, token accessToken) http.Header {
+	return http.Header{"E2b-Sandbox-Id": {ref.ID}, "E2b-Sandbox-Port": {envdPort}, "X-Access-Token": {token.reveal()}}
+}
+
+func plain(encoding string) bool { return encoding == "" || strings.EqualFold(encoding, "identity") }
+
+// Exec implements provider.Provider. The cloud knows no key for a command, so it is sent once.
+func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+	var none provider.ExecResult
+	if err := a.admit("exec", ref); err != nil {
+		return none, err
+	}
+	if err := provider.CheckCommand(cmd, provider.MaxCommandBytes); err != nil {
+		return none, provider.Reject(provider.FaultTerminal, name, "exec", "%w", err)
+	}
+	if !utf8.ValidString(cmd.Script) { // JSON would silently change it
+		return none, provider.Reject(provider.FaultTerminal, name, "exec", "the script is not valid UTF-8")
+	}
+	frame, err := startFrame(cmd.Script)
+	if err != nil {
+		return none, provider.Reject(provider.FaultTerminal, name, "exec", "%w", err)
+	}
+	token, err := a.readyDetail(ctx, "exec", ref)
+	if err != nil {
+		return none, err
+	}
+	h := guestHeader(ref, token)
+	h.Set("Content-Type", streamType)
+	h.Set("Connect-Protocol-Version", "1")
+	h.Set("Connect-Timeout-Ms", strconv.FormatInt(cmd.Timeout.Milliseconds(), 10))
+	h.Set("Keepalive-Ping-Interval", "50")
+	h.Set("Accept-Encoding", "identity")
+	h.Set("Authorization", guestAuth)
+	limited, cancel := context.WithTimeout(ctx, cmd.Timeout+readMargin)
+	defer cancel()
+	res, err := a.start(limited, httpx.Req{Method: "POST", Path: "/process.Process/Start", Header: h, Size: int64(len(frame)), NotAfter: ref.NotAfter,
+		Body: struct{ io.Reader }{bytes.NewReader(frame)}}) // net/http could rewind a plain one and send it again
+	switch {
+	case err == nil:
+		return res, nil
+	case ctx.Err() != nil:
+		return none, &provider.Fault{Kind: provider.FaultCanceled, Effect: provider.AsFault(err).Effect, Provider: name, Op: "exec", Err: ctx.Err()}
+	case limited.Err() != nil:
+		return none, &provider.Fault{Kind: provider.FaultRetryable, Effect: provider.EffectUncertain, Provider: name, Op: "exec", Code: codeTimedOut}
+	}
+	f := a.classifyEnvd(ctx, "exec", ref, err)
+	if f.Status == http.StatusOK && f.Code == codeUnavailable {
+		f = a.corroborate(ctx, "exec", ref, f)
+	}
+	return none, f
+}
+
+// start sends one command and reads its whole reply. The turn at the Pacer ends with it.
+func (a *Adapter) start(ctx context.Context, r httpx.Req) (provider.ExecResult, error) {
+	resp, err := a.envd.Stream(ctx, r)
+	if err != nil {
+		return provider.ExecResult{}, err
+	}
+	defer resp.Body.Close()
+	kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || kind != streamType || resp.StatusCode != http.StatusOK || !plain(resp.Header.Get("Content-Encoding")) || !plain(resp.Header.Get("Connect-Content-Encoding")) {
+		return provider.ExecResult{}, notEnvd("exec", resp.StatusCode)
+	}
+	return readExecStream(resp.Body, resp.ContentLength)
+}
+
+func notEnvd(op string, status int) *provider.Fault {
+	return &provider.Fault{Kind: provider.FaultRetryable, Effect: provider.EffectUncertain, Provider: name, Op: op, Status: status, Code: "foreign_reply", Err: errors.New("the reply is not in the form of envd")}
+}
+
+type entryInfo struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// Put implements provider.Provider.
+func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.ReaderAt, size int64) error {
+	if err := a.admitFile("put", ref, path); err != nil {
+		return err
+	}
+	if size < 0 || size > 0 && r == nil {
+		return provider.Reject(provider.FaultTerminal, name, "put", "no source for %d bytes", size)
+	}
+	token, err := a.readyDetail(ctx, "put", ref)
+	if err != nil {
+		return err
+	}
+	body := io.Reader(bytes.NewReader(nil))
+	if size > 0 {
+		body = io.NewSectionReader(r, 0, size)
+	}
+	h := guestHeader(ref, token)
+	h.Set("Content-Type", fileType)
+	var files []entryInfo
+	meta, err := a.envd.JSON(ctx, httpx.Req{Method: "POST", Path: "/files", Query: fileQuery(path), Header: h, Body: body, Size: size, Strict: true, NotAfter: ref.NotAfter}, &files, ackMax)
+	if err != nil {
+		return a.classifyEnvd(ctx, "put", ref, err)
+	}
+	if meta.Status != http.StatusOK || len(files) != 1 || files[0].Path != path || files[0].Type != "file" || files[0].Name == "" {
+		return &provider.Fault{Kind: provider.FaultRetryable, Effect: provider.EffectUncertain, Provider: name, Op: "put", Status: meta.Status, Code: "wrong_file", Err: errors.New("the reply is about another file")}
+	}
+	return nil
+}
+
+func fileQuery(path string) url.Values {
+	return url.Values{"path": {path}, "username": {guestUser}}
+}
+
+// Get implements provider.Provider.
+func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.Writer, limit int64) (int64, error) {
+	if err := a.admitFile("get", ref, path); err != nil {
+		return 0, err
+	}
+	if limit < 0 || w == nil {
+		return 0, provider.Reject(provider.FaultTerminal, name, "get", "no place for %d bytes", limit)
+	}
+	token, err := a.readyDetail(ctx, "get", ref)
+	if err != nil {
+		return 0, err
+	}
+	h := guestHeader(ref, token)
+	h.Set("Accept-Encoding", "identity")
+	resp, err := a.envd.Stream(ctx, httpx.Req{Method: "GET", Path: "/files", Query: fileQuery(path), Header: h, NotAfter: ref.NotAfter})
+	if err != nil {
+		return 0, a.classifyEnvd(ctx, "get", ref, err)
+	}
+	defer resp.Body.Close()
+	if !plain(resp.Header.Get("Content-Encoding")) {
+		return 0, &provider.Fault{Kind: provider.FaultTerminal, Effect: provider.EffectRejected, Provider: name, Op: "get", Status: resp.StatusCode, Code: "encoded_reply"}
+	}
+	if kind := resp.Header.Get("Content-Type"); resp.StatusCode != http.StatusOK || kind != "" && !carriesFile(kind) {
+		return 0, notEnvd("get", resp.StatusCode)
+	}
+	return httpx.CopyBody(w, resp, limit, name)
+}
+
+// carriesFile refuses the types that an error page or an error reply has.
+func carriesFile(contentType string) bool {
+	kind, _, err := mime.ParseMediaType(contentType)
+	return err == nil && kind != "application/json" && kind != "text/html"
 }

@@ -77,6 +77,8 @@ type Adapter struct {
 	envd *httpx.Client // has no credential of its own, each call brings the one of its sandbox
 }
 
+var _ provider.Provider = (*Adapter)(nil)
+
 // New validates c and constructs an Adapter without making any network call.
 func New(c Config) (*Adapter, error) {
 	if c.ControlURL == "" {

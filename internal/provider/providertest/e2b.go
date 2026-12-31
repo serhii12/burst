@@ -4,12 +4,15 @@ package providertest
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -76,7 +79,133 @@ func NewE2B(t testing.TB) *E2B {
 		}
 		return ""
 	})
+	box := http.NewServeMux()
+	box.HandleFunc("POST /process.Process/Start", c.guest(c.run))
+	box.HandleFunc("POST /files", c.guest(c.upload))
+	box.HandleFunc("GET /files", c.guest(c.download))
+	c.URL2 = c.serve(box, false, func(h http.Header) string {
+		if h.Get("X-API-Key") != "" || h.Get("X-Access-Token") == "" || h.Get("E2b-Sandbox-Port") != "49983" {
+			return "wrong credential headers for the guests"
+		}
+		return ""
+	})
 	return c
+}
+
+// guest finds the sandbox of a request. The edge gives one answer for all that it can't reach.
+func (c *E2B) guest(next func(http.ResponseWriter, *http.Request, *simVM)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("E2b-Sandbox-Id")
+		vm := c.vm(id)
+		if vm == nil || c.Edge502 || vm.e2bState() != "running" {
+			WriteJSON(w, 502, node{"sandboxId": id, "message": "The sandbox was not found", "code": 502})
+			return
+		}
+		if token := e2bToken(id); r.Header.Get("X-Access-Token") != token || strings.Contains(r.URL.String(), token) {
+			c.T.Errorf("e2b: %s %s has a wrong token, or one in its URL", r.Method, r.URL.Path)
+		}
+		next(w, r, vm)
+	}
+}
+
+// E2BFrame is one message of the command protocol.
+func E2BFrame(flags byte, body any) []byte {
+	raw, _ := json.Marshal(body)
+	return append(binary.BigEndian.AppendUint32([]byte{flags}, uint32(len(raw))), raw...)
+}
+
+func (c *E2B) run(w http.ResponseWriter, r *http.Request, vm *simVM) {
+	for k, want := range map[string]string{"Content-Type": "application/connect+json", "Connect-Protocol-Version": "1", "Authorization": "Basic dXNlcjo=", "Accept-Encoding": "identity", "Keepalive-Ping-Interval": "50"} {
+		if got := r.Header.Get(k); got != want {
+			c.T.Errorf("e2b: the command has %s %q, want %q", k, got, want)
+		}
+	}
+	limit, err := strconv.Atoi(r.Header.Get("Connect-Timeout-Ms"))
+	if err != nil || limit <= 0 {
+		c.T.Errorf("e2b: the command has the limit %q", r.Header.Get("Connect-Timeout-Ms"))
+	}
+	body, _ := io.ReadAll(r.Body)
+	var q struct {
+		Process struct {
+			Cmd  string
+			Args []string
+		}
+		Stdin *bool
+	}
+	if len(body) < 5 || body[0] != 0 || int(binary.BigEndian.Uint32(body[1:5])) != len(body)-5 {
+		c.T.Errorf("e2b: %d bytes are not one frame", len(body))
+		return
+	}
+	dec := json.NewDecoder(bytes.NewReader(body[5:]))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&q); err != nil || q.Process.Cmd != "/bin/sh" || len(q.Process.Args) != 2 || q.Process.Args[0] != "-c" || q.Stdin == nil || *q.Stdin {
+		c.T.Errorf("e2b: the command is %.200s (%v)", body[5:], err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/connect+json")
+	event := func(kind string, fields node) { w.Write(E2BFrame(0, node{"event": node{kind: fields}})) }
+	event("start", node{"pid": 4242})
+	event("keepalive", node{})
+	res, err := vm.guest.Exec(r.Context(), provider.Command{Script: q.Process.Args[1], Timeout: time.Duration(limit) * time.Millisecond})
+	if err != nil {
+		w.Write(E2BFrame(2, node{"error": node{"code": "deadline_exceeded", "message": "simulated"}}))
+		return
+	}
+	for name, text := range map[string][]byte{"stderr": res.Stderr, "stdout": res.Stdout} {
+		for piece := range slices.Chunk(text, 32<<10) {
+			event("data", node{name: base64.StdEncoding.EncodeToString(piece)})
+		}
+	}
+	end := node{"exited": true, "status": fmt.Sprintf("exit status %d", res.Exit)}
+	if res.Exit != 0 { // the protocol leaves a zero out, and names the rest as an error
+		end["exitCode"], end["error"] = res.Exit, end["status"]
+	}
+	event("end", end)
+	w.Write(E2BFrame(2, node{}))
+}
+
+// checkFile compares a file request with the document of envd.
+func (c *E2B) checkFile(r *http.Request) string {
+	for _, p := range c.files.CheckRequest(r, r.URL.Path, nil) {
+		c.T.Errorf("e2b: %s %s: %s", r.Method, r.URL.Path, p)
+	}
+	if user := r.URL.Query().Get("username"); user != "user" {
+		c.T.Errorf("e2b: a file for the user %q", user)
+	}
+	return r.URL.Query().Get("path")
+}
+
+func (c *E2B) replyFile(w http.ResponseWriter, r *http.Request, status int, body any) {
+	for _, p := range c.files.CheckReply(r.Method, r.URL.Path, status, body) {
+		c.T.Errorf("simulated envd reply to %s %s: %s", r.Method, r.URL.Path, p)
+	}
+	WriteJSON(w, status, body)
+}
+
+func (c *E2B) upload(w http.ResponseWriter, r *http.Request, vm *simVM) {
+	file := c.checkFile(r)
+	if kind := r.Header.Get("Content-Type"); kind != "application/octet-stream" {
+		c.T.Errorf("e2b: an upload of the type %q", kind)
+	}
+	body, _ := io.ReadAll(r.Body)
+	if int64(len(body)) != r.ContentLength {
+		c.T.Errorf("e2b: an upload of %d bytes declares %d", len(body), r.ContentLength)
+	}
+	if err := vm.guest.Put(file, bytes.NewReader(body), int64(len(body))); err != nil {
+		c.T.Error(err)
+	}
+	c.replyFile(w, r, 200, []node{{"path": file, "name": path.Base(file), "type": "file"}})
+}
+
+func (c *E2B) download(w http.ResponseWriter, r *http.Request, vm *simVM) {
+	var b bytes.Buffer
+	if _, err := vm.guest.Get(c.checkFile(r), &b, 1<<40); err != nil {
+		c.replyFile(w, r, 404, node{"code": 404, "message": "simulated"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(b.Len()))
+	w.Write(b.Bytes())
 }
 
 // E2BError is the error form of both planes. An empty code stays out.
@@ -232,14 +361,6 @@ func (c *E2B) list(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Total-Running", strconv.Itoa(running+c.TotalOffset))
 	}
 	c.reply(w, r, 200, rows)
-}
-
-// Labels returns the metadata of a sandbox.
-func (c *E2B) Labels(id string) map[string]string {
-	out := map[string]string{}
-	raw, _ := json.Marshal(c.vm(id).labels)
-	json.Unmarshal(raw, &out)
-	return out
 }
 
 // Sandbox makes a machine without the Adapter, with the labels of o.
