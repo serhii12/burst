@@ -68,7 +68,9 @@ Most rules below are mechanically enforced by `internal/archtest` on every `go t
 - **Strict typing** (`internal/archtest`): no `any`, `interface{}`, `map[string]any`, or empty-interface aliases (like `json.Token`) in domain or Adapter code, except tightly scoped printf-style formatters.
 - **Explicit state machines**: every stateful lifecycle (HTTP retries, patch grammar validation, lease lifecycle, admission gate, deletion settlement, reaper reconciliation, run/recovery execution) lives in **one readable file** as an explicit reducer or transition table with clear state and event names. Impossible states must be unrepresentable or rejected at the transition boundary.
 - **Clean Go & comment discipline** (`internal/archtest`):
-  - No shape words in symbol names (`*Map`, `*List`, `*Slice`, `*Array`, `*Dict`, `*Set`, `*Obj`).
+  - No symbol name repeats its type. The check reads the type: a variable, parameter, or field may not end in `Map`/`Dict` (a map), `Slice`, `Array`, `List` (a slice or array), `Set` (a map to `bool` or `struct{}`), `Ptr` (a pointer), or `Obj` (a struct or a pointer to one). A type may not be called `IName` or `*Interface` (an interface), `*Struct` (a struct), or `*Impl` (anything). No symbol has "shape" in its name.
+  - No loop clones what it builds (`acc = append(slices.Clone(acc), x)`): append in place.
+  - No known type gets lost: no concrete value in an `any` variable, no assertion on a value whose type was known, and no function that asks its own `any` parameter for a type. `v, ok` and `// SAFETY:` don't excuse these.
   - Comments explain *why*, never *what* — keep them short (max 2 lines per block), with zero narration comments, decorative banners, file-header banners, or review-tag comments (`// P0:`, `// P1:`).
   - Any `unsafe` or unchecked type assertion needs an inline `// SAFETY: <reason>` comment.
   - Prefer straight-line early returns, value semantics for pure logic, `errors.AsType` / `errors.Is`, and `omitzero` JSON tags.

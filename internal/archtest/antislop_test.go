@@ -5,6 +5,9 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // variable returns the variable that a bare name stands for, or nil.
@@ -356,4 +359,80 @@ func (u *unit) demandedAny(fn *ast.FuncDecl) bool {
 		out += types.TypeString(v.Type(), nil)
 	}
 	return in.Len() == 1 && emptyInterface(in.At(0).Type()) && out == want
+}
+
+// echoes refuses a name whose last word repeats the type. It needs the type, because a
+// heatMap can be a picture, and a flagSet is no map.
+func (u *unit) echoes(id *ast.Ident) {
+	at := strings.LastIndexFunc(id.Name, unicode.IsUpper)
+	if at < 0 {
+		return
+	}
+	stem, last := id.Name[:at], id.Name[at:]
+	switch d := u.info.Defs[id].(type) {
+	case *types.Var:
+		if stem != "" && repeatsType(last, d.Type().Underlying()) {
+			u.failf(id, "%s repeats its type, name it by what it holds", id.Name)
+		}
+	case *types.TypeName:
+		if _, param := d.Type().(*types.TypeParam); param {
+			return
+		}
+		_, fields := d.Type().Underlying().(*types.Struct)
+		contract := types.IsInterface(d.Type())
+		switch {
+		case contract && (prefixed(id.Name) || stem != "" && last == "Interface"):
+			u.failf(id, "%s: name the interface by its behavior", id.Name)
+		case fields && stem != "" && last == "Struct":
+			u.failf(id, "%s repeats its type, name it by what it holds", id.Name)
+		case stem != "" && last == "Impl":
+			u.failf(id, "%s: name it by what makes it different", id.Name)
+		}
+	}
+}
+
+// prefixed reports whether name is an I in front of a word, such as IUser. An IPResolver
+// starts with another word.
+func prefixed(name string) bool {
+	word, ok := strings.CutPrefix(name, "I")
+	first, size := utf8.DecodeRuneInString(word)
+	second, _ := utf8.DecodeRuneInString(word[size:])
+	return ok && unicode.IsUpper(first) && unicode.IsLower(second)
+}
+
+func repeatsType(word string, t types.Type) bool {
+	switch word {
+	case "Map", "Dict":
+		_, ok := t.(*types.Map)
+		return ok
+	case "Slice":
+		_, ok := t.(*types.Slice)
+		return ok
+	case "Array":
+		_, ok := t.(*types.Array)
+		return ok
+	case "List":
+		return repeatsType("Slice", t) || repeatsType("Array", t)
+	case "Set":
+		m, ok := t.(*types.Map)
+		if !ok {
+			return false
+		}
+		switch e := m.Elem().Underlying().(type) {
+		case *types.Basic:
+			return e.Kind() == types.Bool
+		case *types.Struct:
+			return e.NumFields() == 0
+		}
+	case "Ptr":
+		_, ok := t.(*types.Pointer)
+		return ok
+	case "Obj":
+		if p, ok := t.(*types.Pointer); ok {
+			t = p.Elem().Underlying()
+		}
+		_, ok := t.(*types.Struct)
+		return ok
+	}
+	return false
 }

@@ -18,6 +18,8 @@
 // Another looks for a known type that gets lost, in a variable without a type or on the
 // way into an assertion. A third finds a function that takes a parameter without a type
 // and asks for it at run time. Only the reader of the vendor documents may do that.
+// A fourth reads the last word of a name next to its type, so userMap is refused when it
+// is a map, and heatMap stays when it is a title.
 //
 // Each file is type-checked for a platform that builds it, so a rule means the same
 // in the files of Linux, of macOS and of the paid tests.

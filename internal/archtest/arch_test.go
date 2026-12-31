@@ -186,9 +186,13 @@ func (u *unit) imports() {
 func (u *unit) names() {
 	check := func(ids ...*ast.Ident) {
 		for _, id := range ids {
-			if id != nil && strings.Contains(strings.ToLower(id.Name), "shape") {
+			if id == nil {
+				continue
+			}
+			if strings.Contains(strings.ToLower(id.Name), "shape") {
 				u.failf(id, "%s: name it by its role, not as a shape", id.Name)
 			}
+			u.echoes(id)
 		}
 	}
 	defined := func(tok token.Token, list ...ast.Expr) {
