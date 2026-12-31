@@ -92,7 +92,7 @@ func oldDeletion(t *testing.T, s *lease.Store, k provider.AccountKey) {
 		t.Fatal(denied, err)
 	}
 	for _, step := range []error{
-		held.Advance(lease.Creating, nil), held.Note(true, func(l *lease.Lease) { l.RemoteID = "old" }), held.Advance(lease.Deleting, nil), held.Release(t.Context()),
+		held.Apply(lease.CreateBegins{}), held.Apply(lease.RemoteNamed{ID: "old"}), held.Apply(lease.DeletionBegins{}), held.Release(t.Context()),
 	} {
 		if step != nil {
 			t.Fatal(step)

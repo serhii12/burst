@@ -64,16 +64,28 @@ func (l *lab) halt(at lease.Phase) lease.Lease {
 		return held.Lease()
 	}
 	step(r.prepare(ctx, tk))
-	step(held.Advance(lease.Running, func(l *lease.Lease) { l.MaxLog = 1 << 20 }))
+	step(held.Apply(lease.JobBegins{MaxLog: 1 << 20}))
 	step(r.guest.Start(ctx))
 	if at == lease.Collecting {
 		one := 1
-		step(held.Advance(lease.Collecting, func(l *lease.Lease) { l.Outcome, l.Exit, l.Detail = lease.OutcomeJobFailed, &one, "exit 1" }))
+		step(held.Apply(lease.JobEnds{Work: lease.Work{Outcome: lease.OutcomeJobFailed, Exit: &one, Detail: "exit 1"}}))
 	}
 	if at == lease.Deleting {
-		step(held.Advance(lease.Deleting, nil))
+		step(held.Apply(lease.DeletionBegins{}))
 	}
 	return held.Lease()
+}
+
+// received takes a fresh lease to the moment at which its patch is here.
+func (l *lab) received(held *lease.Held, sum string, work lease.Work) {
+	l.t.Helper()
+	for _, ev := range []lease.Event{
+		lease.CreateBegins{Attempt: 1}, lease.RemoteNamed{ID: "vm"}, lease.BootEnds{WorkDir: "/w"}, lease.JobBegins{}, lease.JobEnds{Work: work}, lease.PatchReceived{SHA256: sum, Work: work},
+	} {
+		if err := held.Apply(ev); err != nil {
+			l.t.Fatal(err)
+		}
+	}
 }
 
 func reasons(rep ReapReport) []string {
@@ -685,9 +697,17 @@ func TestReviewRetryKeepsABadOutcome(t *testing.T) {
 			}
 			id, zero := held.Lease().ID, 0
 			os.WriteFile(l.store.Path(id, sum+".patch"), nil, 0o600)
-			held.Advance(lease.Abandoned, func(l *lease.Lease) {
-				l.Outcome, l.Exit, l.PatchSHA, l.Unreviewed = tt.before, &zero, sum, tt.unreviewed
-			})
+			work := lease.Work{Outcome: tt.before, Exit: &zero}
+			if tt.unreviewed {
+				work.Outcome = lease.OutcomeOK
+			}
+			l.received(held, sum, work)
+			if err := errors.Join(held.Apply(lease.DeletionBegins{}), held.Apply(lease.DeletionProven{Evidence: lease.EvidenceProvider})); err != nil {
+				t.Fatal(err)
+			}
+			if ls := held.Lease(); ls.Outcome != tt.before || ls.Unreviewed != tt.unreviewed {
+				t.Fatalf("%+v", ls)
+			}
 			held.Release(t.Context())
 			res, err := l.engine.Collect(t.Context(), nil, id, l.src, false)
 			if err != nil || res.Lease.Outcome != tt.after || res.Lease.Verdict != patch.Clean || res.Lease.Unreviewed {
@@ -731,9 +751,8 @@ func TestARetriedReviewIsNeverOkBeforeItsEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := held.Lease().ID
-	if err := held.Advance(lease.Abandoned, func(l *lease.Lease) {
-		l.Outcome, l.PatchSHA, l.Unreviewed = lease.OutcomePatchRejected, strings.Repeat("0", 64), true // there is no such file
-	}); err != nil {
+	l.received(held, strings.Repeat("0", 64), lease.Work{Outcome: lease.OutcomeOK}) // there is no such file
+	if err := errors.Join(held.Apply(lease.DeletionBegins{}), held.Apply(lease.DeletionProven{Evidence: lease.EvidenceProvider})); err != nil {
 		t.Fatal(err)
 	}
 	held.Release(t.Context())

@@ -28,7 +28,7 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		h, _, err := s.Reserve(context.Background(), newLease(os.Getenv("BURST_TEST_LEASE_ID")), Limits{})
-		if err != nil || h.Advance(Creating, nil) != nil {
+		if err != nil || h.Apply(CreateBegins{}) != nil {
 			fmt.Println(err)
 			os.Exit(1)
 		}
@@ -90,13 +90,13 @@ func TestLifecycleOnDisk(t *testing.T) {
 	s := open(t)
 	h := reserve(t, s)
 	id := h.Lease().ID
-	if err := h.Advance(Running, nil); !errors.Is(err, ErrTransition) {
+	if err := h.Apply(JobBegins{}); !errors.Is(err, ErrTransition) {
 		t.Fatal("skipped a phase")
 	}
-	if err := h.Advance(Creating, func(l *Lease) { l.CreateKey = "k" }); err != nil {
+	if err := h.Apply(CreateBegins{Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Note(true, func(l *Lease) { l.RemoteID = "vm"; l.Phase = Deleted }); err != nil {
+	if err := h.Apply(RemoteNamed{ID: "vm"}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Get(id)
@@ -114,11 +114,11 @@ func TestLifecycleOnDisk(t *testing.T) {
 	if !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	h2.Advance(Deleting, nil)
+	h2.Apply(DeletionBegins{})
 	if n, err := s.Prune(t.Context(), 0); n.Leases != 0 || err != nil {
 		t.Fatalf("pruned an open lease: %+v %v", n, err)
 	}
-	h2.Advance(Deleted, func(l *Lease) { l.Evidence = EvidenceProvider })
+	h2.Apply(DeletionProven{Evidence: EvidenceProvider})
 	h2.Release(t.Context())
 	s.UpdateAccount(t.Context(), got.Account, func(a *Account) error {
 		if len(a.Live) != 0 || len(a.Starts) != 1 {
@@ -172,7 +172,7 @@ func TestAdmissionLimits(t *testing.T) {
 			return h, d
 		}
 		finish := func(h *Held) {
-			h.Advance(Abandoned, nil)
+			h.Apply(NothingCreated{})
 			h.Release(t.Context())
 		}
 		want := func(d *Denied, reason string, in time.Duration) {
@@ -268,9 +268,9 @@ func TestPruneCollectsWaves(t *testing.T) {
 		return h
 	}
 	done, open := mk("done"), mk("open")
-	done.Advance(Abandoned, nil)
+	done.Apply(NothingCreated{})
 	done.Release(t.Context())
-	open.Advance(Creating, nil)
+	open.Apply(CreateBegins{})
 	open.Release(t.Context())
 	busy, _ := s.NewWave(t.Context(), "busy") // exported, but no lease yet
 	defer busy.Unlock()
@@ -358,7 +358,7 @@ func TestDeniedSaysWhenWaitingIsUseless(t *testing.T) {
 		t.Error("two living holders count as stuck")
 	}
 	for _, h := range []*Held{a, b} {
-		h.Advance(Creating, nil)
+		h.Apply(CreateBegins{})
 		h.Release(t.Context()) // the process gave up, the sandbox may still exist
 	}
 	if d := try(); !d.Stuck || d.Reason != "max_live" {
@@ -381,14 +381,14 @@ func TestDeniedSaysWhenWaitingIsUseless(t *testing.T) {
 func TestPruneKeepsTheLockAndSkipsStrayFiles(t *testing.T) {
 	s := open(t)
 	h := reserve(t, s)
-	h.Advance(Abandoned, nil)
+	h.Apply(NothingCreated{})
 	listed := h.Lease()
 	h.Release(t.Context())
 	os.WriteFile(filepath.Join(s.dir, "waves", ".DS_Store"), nil, 0o600)
 	os.WriteFile(filepath.Join(s.dir, "waves", "notes"), nil, 0o600)
 	// Another process changed the lease after Prune had listed it.
 	h, _, _ = s.TryAcquire(listed.ID)
-	h.Note(true, func(l *Lease) { l.Detail = "new" })
+	h.Apply(OutcomeKnown{Work: Work{Outcome: OutcomeLost, Detail: "new"}})
 	h.Release(t.Context())
 	if gone, err := s.pruneLease(t.Context(), listed, listed.Updated); gone || err != nil {
 		t.Errorf("removed a lease that was just used (%v)", err)

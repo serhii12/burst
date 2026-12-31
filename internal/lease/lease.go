@@ -74,7 +74,7 @@ type Lease struct {
 	Skipped    []string `json:"skipped,omitempty"`
 	Verdict    string   `json:"verdict,omitempty"`
 	Report     bool     `json:"report,omitempty"`
-	// Unreviewed is set when only the review broke, after work that went well.
+	// Unreviewed is set after work that went well, until a review of its patch has ended.
 	// Then, and only then, a later review may turn the outcome back to ok.
 	Unreviewed bool `json:"unreviewed,omitempty"`
 }

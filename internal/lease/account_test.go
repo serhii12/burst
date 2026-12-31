@@ -35,7 +35,7 @@ func TestHeldAccountLockEndsWithTheDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := openMem(t)
 		h := reserve(t, s)
-		h.Advance(Abandoned, nil)
+		h.Apply(NothingCreated{})
 		free := block(t, s)
 		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 		defer cancel()
@@ -61,7 +61,7 @@ func TestSlotIsGivenBackOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := openMem(t)
 		h := reserve(t, s)
-		h.Advance(Abandoned, nil)
+		h.Apply(NothingCreated{})
 		if err := h.FreeSlot(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -89,7 +89,7 @@ func TestJobsDontGrowTheAccount(t *testing.T) {
 				if err != nil || d != nil {
 					t.Fatal(d, err)
 				}
-				h.Advance(Abandoned, nil)
+				h.Apply(NothingCreated{})
 				if err := h.Release(t.Context()); err != nil {
 					t.Fatal(err)
 				}
@@ -143,7 +143,7 @@ func TestDayOfStartsHasAFixedSize(t *testing.T) {
 func TestOldStateIsStillRead(t *testing.T) {
 	s := openMem(t)
 	h := reserve(t, s)
-	h.Advance(Abandoned, nil)
+	h.Apply(NothingCreated{})
 	h.Release(t.Context())
 	dirs, _ := s.disk.Entries(filepath.Join(s.dir, "accounts"))
 	at := time.Now().UTC().Format(time.RFC3339Nano)
@@ -191,8 +191,8 @@ func TestStartsOfOtherHostsTakeRoom(t *testing.T) {
 	run("own starts count once", func(t *testing.T, s *Store) {
 		for range 3 {
 			h, _ := try(t, s)
-			h.Advance(Creating, nil)
-			h.Note(true, func(l *Lease) { l.RemoteID = "vm" })
+			h.Apply(CreateBegins{})
+			h.Apply(RemoteNamed{ID: "vm"})
 		}
 		time.Sleep(2 * time.Second)
 		see(t, s, provider.StartLimits{PerMinute: 12, UsedMinute: 3})
@@ -208,7 +208,7 @@ func TestStartsOfOtherHostsTakeRoom(t *testing.T) {
 	run("own starts that the cloud may not know yet", func(t *testing.T, s *Store) {
 		try(t, s) // its request still waits here
 		refused, _ := try(t, s)
-		refused.Advance(Abandoned, nil)
+		refused.Apply(NothingCreated{})
 		refused.Release(t.Context())
 		time.Sleep(2 * time.Second)
 		see(t, s, provider.StartLimits{PerMinute: 12, UsedMinute: 9}) // all by others
@@ -257,10 +257,10 @@ func TestOnlyTheNewestAnswerCounts(t *testing.T) {
 		if err != nil || d != nil {
 			t.Fatal(d, err)
 		}
-		h.Advance(Creating, nil)
+		h.Apply(CreateBegins{})
 		return h
 	}
-	named := func(h *Held) { h.Note(true, func(l *Lease) { l.RemoteID = "vm" }) }
+	named := func(h *Held) { h.Apply(RemoteNamed{ID: "vm"}) }
 	run("older after newer", func(t *testing.T, _ *Store, see func(int, time.Time), room func() int) {
 		old := time.Now()
 		time.Sleep(time.Second)
@@ -345,8 +345,8 @@ func TestOnlyTheNewestAnswerCounts(t *testing.T) {
 		asked := time.Now()
 		time.Sleep(time.Second)
 		named(h)
-		h.Advance(Deleting, nil)
-		h.Advance(Deleted, nil)
+		h.Apply(DeletionBegins{})
+		h.Apply(DeletionProven{Evidence: EvidenceProvider})
 		if err := h.Release(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -358,8 +358,8 @@ func TestOnlyTheNewestAnswerCounts(t *testing.T) {
 	run("a start that the cloud knew", func(t *testing.T, s *Store, see func(int, time.Time), room func() int) {
 		h := create(t, s)
 		named(h)
-		h.Advance(Deleting, nil)
-		h.Advance(Deleted, nil)
+		h.Apply(DeletionBegins{})
+		h.Apply(DeletionProven{Evidence: EvidenceProvider})
 		h.Release(t.Context())
 		time.Sleep(3 * time.Second)
 		see(10, time.Now())
@@ -409,7 +409,7 @@ func TestForgottenStartIsForgottenOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a.Advance(Abandoned, nil)
+	a.Apply(NothingCreated{})
 	a.Release(t.Context())
 	defer b.Release(t.Context())
 	s.UpdateAccount(t.Context(), a.Lease().Account, func(x *Account) error {
@@ -483,14 +483,14 @@ func TestAStartAgesFromItsAdmission(t *testing.T) {
 				if d != nil {
 					t.Fatal(d)
 				}
-				first.Advance(Creating, nil)
+				first.Apply(CreateBegins{})
 				at(5 * time.Second) // the eleven of the others came one second ago
 				if err := s.SeeStarts(t.Context(), first.Lease().Account, provider.StartLimits{PerMinute: 12, UsedMinute: 11}, time.Now()); err != nil {
 					t.Fatal(err)
 				}
 				at(10 * time.Second)
 				if tt.named {
-					first.Note(true, func(l *Lease) { l.RemoteID = "vm" })
+					first.Apply(RemoteNamed{ID: "vm"})
 				}
 				for _, now := range []time.Duration{62125 * time.Millisecond, 63 * time.Second, tt.until - time.Millisecond} {
 					at(now)
@@ -521,15 +521,15 @@ func TestOwnStartsAgeFromTheirAdmission(t *testing.T) {
 			return h, d
 		}
 		h, _ := try()
-		h.Advance(Creating, nil)
+		h.Apply(CreateBegins{})
 		time.Sleep(3 * time.Minute)
 		if _, d := try(); d == nil {
 			t.Fatal("the first request may leave at any moment")
 		}
-		h.Note(true, func(l *Lease) { l.RemoteID = "vm" })
-		h.Advance(Deleting, nil)
+		h.Apply(RemoteNamed{ID: "vm"})
+		h.Apply(DeletionBegins{})
 		time.Sleep(50 * time.Second)
-		h.Advance(Deleted, nil)
+		h.Apply(DeletionProven{Evidence: EvidenceProvider})
 		h.Release(t.Context())
 		if _, d := try(); d == nil || time.Until(d.RetryAt) != 10*time.Second {
 			t.Fatalf("the cloud counted it 50 seconds ago: %+v", d)
@@ -547,7 +547,7 @@ func TestADeadProcessSendsNoRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := openMem(t)
 		h := reserve(t, s)
-		h.Advance(Creating, nil)
+		h.Apply(CreateBegins{})
 		h.Release(t.Context()) // the lease stays open, like after a crash
 		time.Sleep(5 * time.Minute)
 		try := func() *Denied {
@@ -590,10 +590,10 @@ func TestReservationsOfAnOlderVersion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := openMem(t)
 		h := reserve(t, s)
-		h.Advance(Creating, nil)
+		h.Apply(CreateBegins{})
 		since := time.Now().UTC().Round(0)
 		time.Sleep(40 * time.Second)
-		h.Note(true, func(l *Lease) { l.RemoteID = "vm" })
+		h.Apply(RemoteNamed{ID: "vm"})
 		dirs, err := s.disk.Entries(filepath.Join(s.dir, "accounts"))
 		if err != nil {
 			t.Fatal(err)
@@ -676,9 +676,9 @@ func TestAnExpiredStartEarnsNoRoom(t *testing.T) {
 				s, began := openMem(t), time.Now()
 				at := func(d time.Duration) { time.Sleep(time.Until(began.Add(d))) }
 				h := reserve(t, s)
-				h.Advance(Creating, nil)
+				h.Apply(CreateBegins{})
 				at(tt.named)
-				h.Note(true, func(l *Lease) { l.RemoteID = "vm" })
+				h.Apply(RemoteNamed{ID: "vm"})
 				at(59 * time.Second)
 				asked := time.Now()
 				at(61 * time.Second)
@@ -719,10 +719,10 @@ func TestAJoinedMinuteEarnsNoRoom(t *testing.T) {
 		for _, d := range []time.Duration{5 * time.Second, 55 * time.Second} {
 			at(d)
 			h := reserve(t, s)
-			h.Advance(Creating, nil)
-			h.Note(true, func(l *Lease) { l.RemoteID = "vm" })
-			h.Advance(Deleting, nil)
-			h.Advance(Deleted, nil)
+			h.Apply(CreateBegins{})
+			h.Apply(RemoteNamed{ID: "vm"})
+			h.Apply(DeletionBegins{})
+			h.Apply(DeletionProven{Evidence: EvidenceProvider})
 			h.Release(t.Context())
 		}
 		at(time.Hour + 30*time.Second) // the cloud sees the second one, and one of another host
@@ -747,7 +747,7 @@ func TestStartsOfAnOlderVersionEarnNoRoom(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := openMem(t)
 				h := reserve(t, s)
-				h.Advance(Abandoned, nil)
+				h.Apply(NothingCreated{})
 				h.Release(t.Context())
 				time.Sleep(3 * time.Hour)
 				dirs, err := s.disk.Entries(filepath.Join(s.dir, "accounts"))
@@ -783,14 +783,14 @@ func TestAStartOfAnOlderVersionEarnsNoRoom(t *testing.T) {
 					at := func(d time.Duration) { time.Sleep(time.Until(began.Add(d))) }
 					at(55 * time.Second)
 					h := reserve(t, s)
-					h.Advance(Creating, nil)
+					h.Apply(CreateBegins{})
 					at(65 * time.Second)
-					h.Note(true, func(l *Lease) { l.RemoteID = "vm" })
+					h.Apply(RemoteNamed{ID: "vm"})
 					stamp := time.Now().UTC().Format(time.RFC3339)
 					slot := `"` + h.Lease().ID + `":{"profile":"one","since":"` + stamp + `","started":true}`
 					if !live {
-						h.Advance(Deleting, nil)
-						h.Advance(Deleted, nil)
+						h.Apply(DeletionBegins{})
+						h.Apply(DeletionProven{Evidence: EvidenceProvider})
 						h.Release(t.Context())
 						slot = ""
 					}

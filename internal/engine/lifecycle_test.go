@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -99,9 +101,9 @@ func TestOnlyAReviewTurnsGoodWorkBack(t *testing.T) {
 		{rejected, false, patch.Clean, rejected, false}, {rejected, false, "", rejected, false},
 		{rejected, true, patch.Clean, ok, false}, {rejected, true, patch.Warn, ok, false}, {rejected, true, patch.Reject, rejected, false}, {rejected, true, "", rejected, true},
 	} {
-		s := runState{work: lease.Work{Outcome: tt.before, Detail: "before"}, redo: tt.redo}
+		s := runState{work: lease.Work{Outcome: tt.before, Detail: "before", Unreviewed: tt.redo}}
 		next, end := s.reviewed(tt.verdict)
-		if end.Outcome != tt.after || end.Unreviewed != tt.still || end.Verdict != tt.verdict || next.work.Outcome != tt.after || next.redo != tt.still || s.work.Outcome != tt.before {
+		if end.Outcome != tt.after || end.Unreviewed != tt.still || end.Verdict != tt.verdict || next.work.Outcome != tt.after || next.work.Unreviewed != tt.still || s.work.Outcome != tt.before {
 			t.Errorf("%s, redo %v, verdict %q: %+v", tt.before, tt.redo, tt.verdict, end)
 		}
 	}
@@ -184,10 +186,12 @@ func TestALateCancelKeepsTheExitCode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := held.Advance(lease.Collecting, nil); err != nil {
+		held.Release(t.Context())
+		file := l.store.Path(dead.ID, "lease.json") // no event leaves such a lease, only an older version did
+		raw, err := l.store.Disk().ReadFile(file)
+		if err := errors.Join(err, l.store.Disk().WriteAtomic(file, []byte(strings.Replace(string(raw), `"phase": "running"`, `"phase": "collecting"`, 1)), 0o600, false)); err != nil {
 			t.Fatal(err)
 		}
-		held.Release(t.Context())
 		l.store.RequestCancel(dead.ID)
 		res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
 		if ls := res.Lease; err != nil || ls.Outcome != lease.OutcomeJobFailed || ls.Exit == nil || *ls.Exit != 7 || ls.Phase != lease.Deleted {
@@ -208,9 +212,8 @@ func TestABrokenReviewIsRepairedAlsoAfterAnOpenDeletion(t *testing.T) {
 	}
 	id, sum := held.Lease().ID, fmt.Sprintf("%x", sha256.Sum256(nil))
 	os.WriteFile(l.store.Path(id, sum+".patch"), nil, 0o600)
-	if err := errors.Join(held.Advance(lease.Creating, nil), held.Note(true, func(l *lease.Lease) { l.RemoteID = "vm" }), held.Advance(lease.Deleting, func(l *lease.Lease) {
-		l.Outcome, l.PatchSHA, l.Unreviewed = lease.OutcomePatchRejected, sum, true
-	})); err != nil {
+	l.received(held, sum, lease.Work{Outcome: lease.OutcomeOK})
+	if err := held.Apply(lease.DeletionBegins{}); err != nil {
 		t.Fatal(err)
 	}
 	held.Release(t.Context())
@@ -226,5 +229,118 @@ func TestABrokenReviewIsRepairedAlsoAfterAnOpenDeletion(t *testing.T) {
 	res, err := l.engine.Collect(t.Context(), nil, id, l.src, false)
 	if ls := res.Lease; err != nil || looks != 1 || ls.Phase != lease.Deleted || ls.Outcome != lease.OutcomeOK || ls.Verdict != patch.Clean || ls.Unreviewed {
 		t.Errorf("%d looks, %+v %v", looks, ls, err)
+	}
+}
+
+// collected runs a job until its patch is here. Then the controller dies, before it could delete
+// the sandbox or review the patch. It returns the lease as the disk has it.
+func (l *lab) collected(tk Task) lease.Lease {
+	l.t.Helper()
+	e, ctx := l.engine, l.t.Context()
+	held, p, err := e.gate.place(ctx, e.profiles, lease.Lease{Wave: l.src.Wave, Pool: l.pool, Name: "t", NeedPatch: tk.NeedPatch}, 45*time.Minute)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	r := newRun(e, held, p, l.src)
+	r.upload = make(chan struct{}, 1)
+	if err = r.create(ctx, provider.SizeSmall, 45*time.Minute, 1); err == nil {
+		r.enter(stagePreparing)
+		err = r.prepare(ctx, tk)
+	}
+	if err == nil {
+		err = r.launch(ctx, tk)
+	}
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	r.collect(ctx)
+	held.Release(ctx)
+	return l.stored(held.Lease().ID)
+}
+
+// TestAPatchIsNeverOkBeforeItsReview: the controller dies right after the patch came home, and the
+// reaper ends the lease. The disk must not call the patch ok until a collect has reviewed it.
+func TestAPatchIsNeverOkBeforeItsReview(t *testing.T) {
+	for cmd, want := range map[string]lease.Outcome{
+		"echo two >> a.txt": lease.OutcomeOK,
+		"mkdir -p .github/workflows; echo x > .github/workflows/x.yml": lease.OutcomePatchRejected,
+	} {
+		t.Run(string(want), func(t *testing.T) {
+			t.Parallel()
+			f := shellFake(t)
+			l := newDiskLab(t, profile("one", f))
+			l.realSource()
+			dead := l.collected(task(cmd))
+			if dead.PatchSHA == "" || dead.Outcome != lease.OutcomePatchRejected || !dead.Unreviewed || dead.Exit == nil {
+				t.Errorf("after the crash: %+v", dead)
+			}
+			l.restart(profile("one", f))
+			o := reapOptions()
+			o.OrphanGrace = 0
+			rep, err := l.engine.Reap(t.Context(), o)
+			if ls := l.stored(dead.ID); err != nil || rep.ExitCode() != ExitOK || ls.Phase != lease.Deleted || ls.Outcome != lease.OutcomePatchRejected || !ls.Unreviewed {
+				t.Errorf("after the reaper: exit %d, %+v %v", rep.ExitCode(), ls, err)
+			}
+			res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+			if ls := res.Lease; err != nil || ls.Outcome != want || ls.Unreviewed || ls.Verdict == "" {
+				t.Errorf("after the review: %+v %v", ls, err)
+			}
+		})
+	}
+}
+
+// TestAReviewHidesNoNewFailure: a patch is here, and its review broke. The next collect fails to
+// bring the work home, and the old patch is clean. The failure must stay, also after a crash.
+func TestAReviewHidesNoNewFailure(t *testing.T) {
+	for want, spoil := range map[lease.Outcome]func(f *providertest.Fake, g *providertest.ShellGuest) error{
+		lease.OutcomePatchRejected: func(_ *providertest.Fake, g *providertest.ShellGuest) error { // the patch is empty now, but required
+			return os.WriteFile(filepath.Join(g.WorkDir(), "src", "a.txt"), []byte("one\n"), 0o600)
+		},
+		lease.OutcomeInfraFailed: func(f *providertest.Fake, _ *providertest.ShellGuest) error {
+			f.Fail = func(op string, _ int) error {
+				if op == "exec" {
+					return fault(provider.FaultTerminal, provider.EffectRejected)
+				}
+				return nil
+			}
+			return nil
+		},
+	} {
+		t.Run(string(want), func(t *testing.T) {
+			t.Parallel()
+			f, g := providertest.NewFake("a"), providertest.NewShellGuest(t)
+			f.NewGuest = func(string) providertest.Guest { return g }
+			l := newDiskLab(t, profile("one", f))
+			l.realSource()
+			tk := task("echo two >> a.txt")
+			tk.NeedPatch = true
+			dead := l.collected(tk)
+			held, _, err := l.store.TryAcquire(dead.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(held.Apply(lease.ReviewEnds{Outcome: lease.OutcomePatchRejected, Detail: "broken", Unreviewed: true}), held.Release(t.Context()), spoil(f, g)); err != nil {
+				t.Fatal(err)
+			}
+			l.restart(profile("one", f))
+			looks, commands := 0, f.Calls("exec")
+			f.OnCall = func(op string, _ provider.Ref) {
+				if (op == "inspect" || op == "delete") && f.Calls("exec") > commands { // a crash now must not forget the failure
+					looks++
+					if ls := l.stored(dead.ID); ls.Outcome != want || ls.Unreviewed {
+						t.Errorf("before the %s: %+v", op, ls)
+					}
+				}
+			}
+			for range 2 { // the second one finds a finished lease
+				res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+				if ls := res.Lease; err != nil || ls.Phase != lease.Deleted || ls.Outcome != want || ls.Unreviewed || ls.Detail == "" || ls.PatchSHA != dead.PatchSHA || len(f.IDs()) != 0 {
+					t.Errorf("%+v %v", ls, err)
+				}
+			}
+			if looks < 2 {
+				t.Errorf("%d looks", looks)
+			}
+		})
 	}
 }

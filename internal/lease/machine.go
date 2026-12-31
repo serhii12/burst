@@ -1,6 +1,9 @@
 package lease
 
-import "fmt"
+import (
+	"cmp"
+	"fmt"
+)
 
 // Phase is the local state of a lease. The empty value is unknown.
 type Phase string
@@ -122,11 +125,26 @@ type Work struct {
 	Outcome Outcome
 	Exit    *int
 	Detail  string
+	// Unreviewed says that Outcome refuses good work, only because no review of its patch has
+	// ended yet.
+	Unreviewed bool
 }
+
+// Work returns how the job of l ended.
+func (l Lease) Work() Work { return Work{l.Outcome, l.Exit, l.Detail, l.Unreviewed} }
 
 func (l Lease) with(w Work) Lease {
 	if w.Outcome != OutcomeNone {
-		l.Outcome, l.Exit, l.Detail = w.Outcome, w.Exit, w.Detail
+		l.Outcome, l.Exit, l.Detail, l.Unreviewed = w.Outcome, w.Exit, w.Detail, w.Unreviewed
+	}
+	return l
+}
+
+// guarded refuses good work whose patch has no verdict yet, so that a crash before the end of
+// the review can't leave an accepted patch behind.
+func (l Lease) guarded() Lease {
+	if l.PatchSHA != "" && l.Verdict == "" && l.Outcome == OutcomeOK {
+		l.Outcome, l.Detail, l.Unreviewed = OutcomePatchRejected, "the review of the patch never ended", true
 	}
 	return l
 }
@@ -198,10 +216,11 @@ func (e JobEnds) step(l Lease) (Lease, error) {
 }
 
 // PatchReceived says that the patch file is here and complete. The verdict on another patch
-// says nothing about this one.
+// says nothing about this one, and without a verdict good work isn't ok yet.
 type PatchReceived struct {
 	SHA256 string
 	Bytes  int64
+	Work   Work
 }
 
 func (e PatchReceived) step(l Lease) (Lease, error) {
@@ -212,7 +231,7 @@ func (e PatchReceived) step(l Lease) (Lease, error) {
 		l.Verdict = ""
 	}
 	l.PatchSHA, l.PatchBytes = e.SHA256, e.Bytes
-	return l, nil
+	return l.with(e.Work).guarded(), nil
 }
 
 // OutcomeKnown stores the end of the work without any other step. A finished lease takes
@@ -323,15 +342,16 @@ func (l Lease) Validate() error {
 	case Ready, Running, Collecting:
 		cleanup, sandbox, proof = l.Cleanup == CleanupPending, l.RemoteID != "", l.Evidence == ""
 	case Deleting:
-		cleanup, sandbox, proof = l.Cleanup == CleanupPending || l.Cleanup == CleanupRemoving || l.Cleanup == CleanupBlocked, true, l.Evidence == ""
+		cleanup, sandbox, proof = l.Cleanup == CleanupPending || l.Cleanup == CleanupRemoving || l.Cleanup == CleanupBlocked, l.RemoteID != "", l.Evidence == ""
 	case Deleted:
-		cleanup, sandbox, proof = l.Cleanup == CleanupConfirmed, true, l.Evidence != EvidenceNeverExists
+		cleanup, sandbox, proof = l.Cleanup == CleanupConfirmed, l.RemoteID != "", l.Evidence == EvidenceProvider || l.Evidence == EvidenceOperation || l.Evidence == EvidenceNotFound
 	case Abandoned:
 		cleanup, sandbox, proof = l.Cleanup == CleanupConfirmed, l.RemoteID == "", l.Evidence == "" || l.Evidence == EvidenceNeverExists
 	default:
 		return misfit(l, "which nobody knows")
 	}
 	booted := l.Phase == Ready || l.Phase == Running || l.Phase == Collecting
+	collected := l.Phase == Collecting || l.Phase == Deleting || l.Phase == Deleted
 	switch {
 	case !cleanup:
 		return misfit(l, "the cleanup can't be %q", l.Cleanup)
@@ -343,12 +363,28 @@ func (l Lease) Validate() error {
 		return misfit(l, "no create can be running")
 	case l.DeleteOp != "" && l.Phase != Deleting && l.Phase != Deleted:
 		return misfit(l, "no deletion can be running")
+	case !collected && (l.PatchSHA != "" || l.PatchBytes != 0 || l.Verdict != "" || l.Unreviewed):
+		return misfit(l, "there can't be a patch or a review")
 	case l.PatchSHA == "" && (l.Verdict != "" || l.Unreviewed):
 		return misfit(l, "there is a review without a patch")
+	case l.PatchSHA != "" && l.Verdict == "" && l.Outcome == OutcomeOK:
+		return misfit(l, "a patch without a review can't be ok")
 	case l.Unreviewed && (l.Verdict != "" || l.Outcome != OutcomePatchRejected):
 		return misfit(l, "a patch without a review can't be %q with the verdict %q", l.Outcome, l.Verdict)
 	}
 	return nil
+}
+
+// readable is Validate for a file. An older version could end a lease without the name of its
+// sandbox or its proof. That still loads, but Step takes no event that would keep it so.
+func (l Lease) readable() error {
+	if l.Phase == Deleting || l.Phase == Deleted {
+		l.RemoteID = cmp.Or(l.RemoteID, "unknown")
+	}
+	if l.Phase == Deleted {
+		l.Evidence = cmp.Or(l.Evidence, EvidenceNotFound)
+	}
+	return l.Validate()
 }
 
 // mended reads two states that older versions wrote when a disk or a process failed. Refusing
@@ -362,8 +398,5 @@ func (l Lease) mended() Lease {
 			l.Cleanup = CleanupPending
 		}
 	}
-	if l.Unreviewed && l.Verdict == "" && l.Outcome == OutcomeOK {
-		l.Outcome, l.Detail = OutcomePatchRejected, "the review of the patch never ended"
-	}
-	return l
+	return l.guarded()
 }

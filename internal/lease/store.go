@@ -244,7 +244,7 @@ func (s *Store) Get(id string) (Lease, error) {
 		return Lease{}, fmt.Errorf("lease %s is damaged: %v", id, err)
 	}
 	l = l.mended()
-	if err := l.Validate(); err != nil {
+	if err := l.readable(); err != nil {
 		return Lease{}, fmt.Errorf("lease %s is damaged: %w", id, err)
 	}
 	return l, nil
@@ -289,29 +289,11 @@ func (s *Store) CancelRequested(id string) bool {
 // Lease returns the current value.
 func (h *Held) Lease() Lease { return h.l }
 
-// Apply moves the lease on by one event. The change is durable before it returns, so call
-// it before the side effect that the event announces.
+// Apply moves the lease on by one event. Nothing else can change a field that Validate knows.
+// The change is durable before it returns, so call it before the side effect that it announces.
 func (h *Held) Apply(ev Event) error {
 	next, err := Step(h.l, ev)
 	if err != nil {
-		return err
-	}
-	return h.commit(next, true)
-}
-
-// Advance is Apply for a phase with facts that no event names. change can't touch the phase
-// or the cleanup.
-func (h *Held) Advance(to Phase, change func(*Lease)) error {
-	next, err := h.l.enter(to)
-	if err != nil {
-		return err
-	}
-	if change != nil {
-		cleanup := next.Cleanup
-		change(&next)
-		next.Phase, next.Cleanup = to, cleanup
-	}
-	if err := next.Validate(); err != nil {
 		return err
 	}
 	return h.commit(next, true)
@@ -324,16 +306,33 @@ func (h *Held) Looked(at time.Time) error {
 	return h.save(true)
 }
 
-// Note records facts that move nothing. change can't touch the phase, the cleanup or the
-// evidence.
-func (h *Held) Note(durable bool, change func(*Lease)) error {
+// Probed notes where the job lives inside the sandbox, and as which user.
+func (h *Held) Probed(workDir, user string) error {
 	next := h.l
-	change(&next)
-	next.Phase, next.Cleanup, next.Evidence = h.l.Phase, h.l.Cleanup, h.l.Evidence
-	if err := next.Validate(); err != nil {
-		return err
-	}
-	return h.commit(next, durable)
+	next.WorkDir, next.GuestUser = workDir, user
+	return h.commit(next, true)
+}
+
+// Logged notes how much of the log is here. A power cut may take it back, because the log file
+// itself is the truth.
+func (h *Held) Logged(offset int64) error {
+	next := h.l
+	next.LogOffset = offset
+	return h.commit(next, false)
+}
+
+// LeftOut notes the paths that the export has skipped.
+func (h *Held) LeftOut(paths []string) error {
+	next := h.l
+	next.Skipped = paths
+	return h.commit(next, true)
+}
+
+// Reported notes that the report files are here.
+func (h *Held) Reported() error {
+	next := h.l
+	next.Report = true
+	return h.commit(next, true)
 }
 
 // commit makes next the value of the lease. After a disk error a new phase is taken back, but

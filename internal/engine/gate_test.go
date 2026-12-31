@@ -36,7 +36,7 @@ func TestGateWakesOnRelease(t *testing.T) {
 		}()
 		time.Sleep(10 * time.Millisecond)
 		synctest.Wait()
-		first.Advance(lease.Abandoned, nil)
+		first.Apply(lease.NothingCreated{})
 		at := time.Now()
 		g.release(t.Context(), first)
 		if got := (<-placed).Sub(at); got != 0 {
@@ -59,7 +59,7 @@ func TestGateCooldownsAndDeadLanes(t *testing.T) {
 			if err != nil {
 				return "", 0, err
 			}
-			h.Advance(lease.Abandoned, nil)
+			h.Apply(lease.NothingCreated{})
 			h.Release(t.Context())
 			return p.Name, time.Since(start), nil
 		}
@@ -250,7 +250,7 @@ func TestALiveWorkerIsWorthTheWait(t *testing.T) {
 		}
 		l.engine.gate.refuse(t.Context(), p, &provider.Fault{Kind: provider.FaultCapacity, RetryAfter: time.Minute})
 		time.AfterFunc(20*time.Minute, func() {
-			first.Advance(lease.Abandoned, nil)
+			first.Apply(lease.NothingCreated{})
 			l.engine.gate.release(t.Context(), first)
 		})
 		start := time.Now()

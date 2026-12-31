@@ -409,7 +409,7 @@ func (r *run) prepare(ctx context.Context, t Task) error {
 		}
 		return err
 	}
-	if err := r.held.Note(true, func(l *lease.Lease) { l.WorkDir, l.GuestUser = probe.WorkDir, probe.User }); err != nil {
+	if err := r.held.Probed(probe.WorkDir, probe.User); err != nil {
 		return err
 	}
 	files, err := r.guest.JobFiles(t.Job, probe.HasTimeout)
@@ -467,7 +467,7 @@ func (r *run) follow(ctx context.Context, hang time.Time) error {
 	r.enter(stageFollowing)
 	defer func() {
 		r.logLines(nil)
-		_ = r.held.Note(false, func(l *lease.Lease) { l.LogOffset = offset }) // the file is the truth
+		_ = r.held.Logged(offset) // the file is the truth
 	}()
 	for {
 		w := watch{halted: r.halted(ctx) != nil, left: time.Until(l.Expires), overdue: time.Now().After(hang), quiet: time.Until(r.quiet)}
@@ -517,7 +517,7 @@ func (r *run) follow(ctx context.Context, hang time.Time) error {
 		}
 		if time.Since(noted) > 5*time.Second {
 			noted = time.Now()
-			_ = r.held.Note(false, func(l *lease.Lease) { l.LogOffset = offset })
+			_ = r.held.Logged(offset)
 		}
 		_ = sleep(ctx, pause) // the top of the loop sees the end of ctx
 	}
@@ -574,10 +574,14 @@ func (r *run) collect(ctx context.Context) {
 	if err := r.export(ctx, l); err != nil {
 		if refused, ok := errors.AsType[*patchError](err); ok {
 			r.end(lease.OutcomePatchRejected, "%v", refused)
-			return
+		} else {
+			r.end(lease.OutcomeInfraFailed, "collect: %v", err)
+			r.e.emit("warning", l, "collect: %v", err) // the outcome may already say more
 		}
-		r.end(lease.OutcomeInfraFailed, "collect: %v", err)
-		r.e.emit("warning", l, "collect: %v", err) // the outcome may already say more
+		// An earlier patch may be here, and after a crash its review must not hide this failure.
+		if err := r.held.Apply(lease.OutcomeKnown{Work: r.state.work}); err != nil {
+			r.e.emit("warning", l, "%v", err)
+		}
 	}
 }
 
@@ -601,7 +605,7 @@ func (r *run) export(ctx context.Context, l lease.Lease) error {
 		}
 		return err
 	}
-	if err := r.held.Note(true, func(l *lease.Lease) { l.Skipped = ex.Skipped }); err != nil {
+	if err := r.held.LeftOut(ex.Skipped); err != nil {
 		return err
 	}
 	var problem error
@@ -621,9 +625,10 @@ func (r *run) export(ctx context.Context, l lease.Lease) error {
 		if err != nil {
 			return err
 		}
-		if err := r.held.Apply(lease.PatchReceived{SHA256: ex.SHA256, Bytes: ex.PatchBytes}); err != nil {
+		if err := r.held.Apply(lease.PatchReceived{SHA256: ex.SHA256, Bytes: ex.PatchBytes, Work: r.state.work}); err != nil {
 			return err
 		}
+		r.state.work = r.held.Lease().Work() // good work now waits for its review
 	}
 	if ex.ReportSize != 0 {
 		if err := r.report(ctx, l, ex.ReportSize); err != nil {
@@ -671,7 +676,7 @@ func (r *run) report(ctx context.Context, l lease.Lease, size int64) error {
 	if _, err := fsx.ExtractTar(root, tmp, fsx.ExtractLimits{MaxFiles: 5000, MaxFileBytes: maxReport, MaxTotalBytes: maxReport}); err != nil {
 		return err
 	}
-	return r.held.Note(true, func(l *lease.Lease) { l.Report = true })
+	return r.held.Reported()
 }
 
 // finish deletes the sandbox first and reviews the patch after, so nobody pays

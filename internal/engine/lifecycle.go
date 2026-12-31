@@ -63,14 +63,11 @@ type runState struct {
 	stage   runStage
 	started bool // the job may have run
 	work    lease.Work
-	// redo says that good work was refused only because its review broke. Until the next review
-	// has ended, work keeps the refusal, and so does the disk.
-	redo bool
 }
 
 // resumed is the state of a controller that takes over a lease from a dead one.
 func resumed(l lease.Lease) runState {
-	s := runState{stage: stageReviewing, work: lease.Work{Outcome: l.Outcome, Exit: l.Exit, Detail: l.Detail}, redo: l.Unreviewed}
+	s := runState{stage: stageReviewing, work: l.Work()}
 	switch l.Phase {
 	case lease.Reserved, lease.Creating:
 		s.stage = stageCreating
@@ -106,14 +103,15 @@ func (s runState) enter(to runStage) runState {
 	return s
 }
 
-// ended stores how the work went. The first failure stays, because all that comes after it
-// is only a consequence.
+// ended stores how the work went. The first failure stays, because all that comes after it is
+// only a consequence. Work that only waits for a review has not failed yet.
 func (s runState) ended(w lease.Work) runState {
 	if w.Exit != nil {
 		s.work.Exit = w.Exit
 	}
-	if s.work.Outcome == lease.OutcomeNone || s.work.Outcome == lease.OutcomeOK {
-		s.work.Outcome, s.work.Detail = w.Outcome, w.Detail
+	waits := s.work.Unreviewed && w.Outcome != lease.OutcomeOK
+	if s.work.Outcome == lease.OutcomeNone || s.work.Outcome == lease.OutcomeOK || waits {
+		s.work.Outcome, s.work.Detail, s.work.Unreviewed = w.Outcome, w.Detail, w.Unreviewed
 	}
 	return s
 }
@@ -126,17 +124,16 @@ func (s runState) repeated() runState {
 	return s
 }
 
-// reviewed adds the verdict on the patch, and returns what the lease must hold. Without a
-// verdict the review broke, and a later one can still turn good work back to ok.
+// reviewed adds the verdict on the patch, and returns what the lease must hold. Only work that
+// waits for a review can turn to ok. Without a verdict the review broke, and it still waits.
 func (s runState) reviewed(verdict string) (runState, lease.ReviewEnds) {
-	if s.redo {
-		s.work.Outcome, s.work.Detail = lease.OutcomeOK, ""
+	if s.work.Unreviewed {
+		s.work.Outcome, s.work.Detail, s.work.Unreviewed = lease.OutcomeOK, "", false
 	}
-	s.redo = verdict == "" && s.work.Outcome == lease.OutcomeOK
 	if verdict == "" || verdict == patch.Reject {
-		s = s.ended(lease.Work{Outcome: lease.OutcomePatchRejected, Detail: "the patch didn't pass the review"})
+		s = s.ended(lease.Work{Outcome: lease.OutcomePatchRejected, Detail: "the patch didn't pass the review", Unreviewed: verdict == ""})
 	}
-	return s, lease.ReviewEnds{Verdict: verdict, Outcome: s.work.Outcome, Detail: s.work.Detail, Unreviewed: s.redo}
+	return s, lease.ReviewEnds{Verdict: verdict, Outcome: s.work.Outcome, Detail: s.work.Detail, Unreviewed: s.work.Unreviewed}
 }
 
 // collects reports whether there is anything to bring home.

@@ -773,8 +773,9 @@ func TestHiddenSandboxesTakeTurns(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						held.Advance(lease.Deleting, func(l *lease.Lease) { l.DeleteOp = op })
-						held.Release(t.Context())
+						if err := errors.Join(held.Apply(lease.DeletionBegins{}), held.Apply(lease.DeletionRuns{Op: op}), held.Release(t.Context())); err != nil {
+							t.Fatal(err)
+						}
 					}
 					return dead.RemoteID
 				}

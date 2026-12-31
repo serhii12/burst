@@ -96,6 +96,9 @@ func TestEventsKeepTheStoryTogether(t *testing.T) {
 	step(JobBegins{MaxLog: 9})
 	step(JobEnds{Work: Work{Outcome: OutcomeJobFailed, Exit: &exit, Detail: "exit 3"}})
 	step(PatchReceived{SHA256: "s1", Bytes: 1})
+	if l.Unreviewed || l.Outcome != OutcomeJobFailed {
+		t.Errorf("no review can turn a failed job to ok: %+v", l)
+	}
 	step(ReviewEnds{Verdict: "clean", Outcome: OutcomeJobFailed, Detail: "exit 3"})
 	step(PatchReceived{SHA256: "s1", Bytes: 1})
 	if l.Verdict != "clean" {
@@ -148,6 +151,11 @@ func TestNoLeaseIsInAnImpossibleState(t *testing.T) {
 		"a deleted one that never was":      {Deleted, func(l *Lease) { l.Evidence = EvidenceNeverExists }},
 		"an abandoned one with a sandbox":   {Abandoned, func(l *Lease) { l.RemoteID = "vm" }},
 		"an abandoned one that was deleted": {Abandoned, func(l *Lease) { l.Evidence = EvidenceProvider }},
+		"a deleting one of nobody":          {Deleting, func(l *Lease) { l.RemoteID = "" }},
+		"a deleted one of nobody":           {Deleted, func(l *Lease) { l.RemoteID = "" }},
+		"a deleted one without a proof":     {Deleted, func(l *Lease) { l.Evidence = "" }},
+		"a proof that nobody knows":         {Deleted, func(l *Lease) { l.Evidence = "trust_me" }},
+		"a patch that is ok unseen":         {Deleted, func(l *Lease) { l.PatchSHA, l.Outcome = "s", OutcomeOK }},
 		"a verdict without a patch":         {Deleted, func(l *Lease) { l.Verdict = "clean" }},
 		"a broken review without a patch":   {Deleted, func(l *Lease) { l.Unreviewed, l.Outcome = true, OutcomePatchRejected }},
 		"a broken review that is ok":        {Deleted, func(l *Lease) { l.Unreviewed, l.PatchSHA, l.Outcome = true, "s", OutcomeOK }},
@@ -165,26 +173,62 @@ func TestNoLeaseIsInAnImpossibleState(t *testing.T) {
 	}
 }
 
-// TestNoCallbackBreaksALease: a change that goes along with a phase or a fact can't
-// reach what belongs to the machine.
-func TestNoCallbackBreaksALease(t *testing.T) {
+// TestOnlyEventsMoveALease: a lease in use offers no free callback, neither for a phase nor for a
+// note. It could write a proof, a verdict or an outcome that no event stands for.
+func TestOnlyEventsMoveALease(t *testing.T) {
+	h := reserve(t, openMem(t))
+	if _, free := any(h).(interface {
+		Advance(Phase, func(*Lease)) error
+	}); free {
+		t.Error("a phase takes a callback")
+	}
+	if _, free := any(h).(interface {
+		Note(bool, func(*Lease)) error
+	}); free {
+		t.Error("a note takes a callback")
+	}
+}
+
+// TestAFactMovesNothing notes each fact in each phase. Everything else in the lease must stay, and
+// the disk must hold the same.
+func TestAFactMovesNothing(t *testing.T) {
+	exit := 0
+	good := Work{Outcome: OutcomeOK, Exit: &exit}
 	s := openMem(t)
 	h := reserve(t, s)
-	evil := func(l *Lease) { l.Phase, l.Cleanup, l.Detail = Deleted, CleanupRemoving, "x" }
-	if err := h.Advance(Creating, evil); err != nil || h.Lease().Phase != Creating || h.Lease().Cleanup != CleanupPending || h.Lease().Detail != "x" {
-		t.Errorf("%+v %v", h.Lease(), err)
-	}
-	if err := h.Note(true, func(l *Lease) { evil(l); l.RemoteID, l.Evidence = "vm", EvidenceProvider }); err != nil || h.Lease().Phase != Creating || h.Lease().Cleanup != CleanupPending || h.Lease().Evidence != "" {
-		t.Errorf("%+v %v", h.Lease(), err)
-	}
-	before := h.Lease()
-	for name, err := range map[string]error{
-		"abandoned with a sandbox":  h.Advance(Abandoned, nil),
-		"a deletion of nobody":      h.Note(true, func(l *Lease) { l.DeleteOp = "op" }),
-		"a verdict without a patch": h.Advance(Deleting, func(l *Lease) { l.Verdict = "clean" }),
+	for _, ev := range []Event{
+		CreateBegins{Attempt: 2, Key: "k"}, RemoteNamed{ID: "vm", CreateOp: "c1"}, BootEnds{WorkDir: "/w"}, JobBegins{MaxLog: 9}, JobEnds{Work: good},
+		PatchReceived{SHA256: "s", Bytes: 1, Work: good}, DeletionBegins{}, DeletionRuns{Op: "d1"}, DeletionProven{Evidence: EvidenceOperation},
 	} {
-		if got, _ := s.Get(before.ID); !errors.Is(err, ErrTransition) || h.Lease().Phase != Creating || fmt.Sprint(got) != fmt.Sprint(before) {
-			t.Errorf("%s: %+v %v", name, h.Lease(), err)
+		if err := h.Apply(ev); err != nil {
+			t.Fatal(err)
+		}
+		for name, tt := range map[string]struct {
+			note func() error
+			undo func(l *Lease, before Lease)
+		}{
+			"probed":   {func() error { return h.Probed("/x", "u") }, func(l *Lease, b Lease) { l.WorkDir, l.GuestUser = b.WorkDir, b.GuestUser }},
+			"logged":   {func() error { return h.Logged(7) }, func(l *Lease, b Lease) { l.LogOffset = b.LogOffset }},
+			"left out": {func() error { return h.LeftOut([]string{"p"}) }, func(l *Lease, b Lease) { l.Skipped = b.Skipped }},
+			"reported": {h.Reported, func(l *Lease, b Lease) { l.Report = b.Report }},
+		} {
+			before := h.Lease()
+			if err := tt.note(); err != nil {
+				t.Fatalf("%s in %s: %v", name, before.Phase, err)
+			}
+			after, stored := h.Lease(), Lease{}
+			if got, err := s.Get(before.ID); err != nil || got.LogOffset != after.LogOffset || got.WorkDir != after.WorkDir || got.Report != after.Report || len(got.Skipped) != len(after.Skipped) {
+				t.Errorf("%s in %s: the disk has %+v %v", name, before.Phase, got, err)
+			} else {
+				stored = got
+			}
+			for _, l := range []*Lease{&after, &stored} {
+				tt.undo(l, before)
+				l.Updated, l.Exit = before.Updated, before.Exit
+				if fmt.Sprint(*l) != fmt.Sprint(before) {
+					t.Errorf("%s in %s changed more: %+v, before %+v", name, before.Phase, *l, before)
+				}
+			}
 		}
 	}
 }
@@ -217,6 +261,60 @@ func TestADiskErrorTakesOnlyThePhaseBack(t *testing.T) {
 	}
 }
 
+// TestNoPatchComesBeforeItsCollection: each phase before the collection, and a lease that never had
+// a sandbox, has nothing that a patch or its review could leave behind.
+func TestNoPatchComesBeforeItsCollection(t *testing.T) {
+	for _, p := range []Phase{Reserved, Creating, Ready, Running, Collecting, Deleting, Deleted, Abandoned} {
+		may := p == Collecting || p == Deleting || p == Deleted
+		for name, change := range map[string]func(*Lease){
+			"a patch":         func(l *Lease) { l.PatchSHA, l.PatchBytes = "s", 1 },
+			"a verdict":       func(l *Lease) { l.PatchSHA, l.Verdict, l.Outcome = "s", "clean", OutcomeOK },
+			"a broken review": func(l *Lease) { l.PatchSHA, l.Unreviewed, l.Outcome = "s", true, OutcomePatchRejected },
+		} {
+			l := at(p)
+			if change(&l); (l.Validate() == nil) != may || !may && !errors.Is(l.Validate(), ErrTransition) {
+				t.Errorf("%s in %s: %v", name, p, l.Validate())
+			}
+		}
+	}
+}
+
+// TestAPatchWaitsForItsReview: good work isn't ok while its patch has no verdict. A failure that
+// comes in between is no such wait, so no later review may hide it.
+func TestAPatchWaitsForItsReview(t *testing.T) {
+	good := Work{Outcome: OutcomeOK}
+	step := func(l Lease, ev Event) Lease {
+		t.Helper()
+		l, err := Step(l, ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	l := step(at(Collecting), PatchReceived{SHA256: "s1", Work: good})
+	if l.Outcome != OutcomePatchRejected || !l.Unreviewed || l.Work().Outcome != OutcomePatchRejected || !l.Work().Unreviewed {
+		t.Errorf("%+v", l)
+	}
+	if _, err := Step(l, DeletionBegins{Work: good}); !errors.Is(err, ErrTransition) {
+		t.Errorf("a deletion makes it ok: %v", err)
+	}
+	if d := step(l, DeletionBegins{Work: l.Work()}); !d.Unreviewed {
+		t.Errorf("a deletion ends the wait: %+v", d)
+	}
+	for _, o := range []Outcome{OutcomeInfraFailed, OutcomePatchRejected} {
+		if f := step(l, OutcomeKnown{Work: Work{Outcome: o, Detail: "x"}}); f.Unreviewed || f.Outcome != o || f.Detail != "x" {
+			t.Errorf("%s: %+v", o, f)
+		}
+	}
+	l = step(l, ReviewEnds{Verdict: "clean", Outcome: OutcomeOK})
+	if again := step(l, PatchReceived{SHA256: "s1", Work: l.Work()}); again.Outcome != OutcomeOK || again.Verdict != "clean" {
+		t.Errorf("the same patch once more: %+v", again)
+	}
+	if other := step(l, PatchReceived{SHA256: "s2", Work: l.Work()}); other.Outcome != OutcomePatchRejected || !other.Unreviewed || other.Verdict != "" {
+		t.Errorf("another patch: %+v", other)
+	}
+}
+
 // TestLeasesOfAnOlderVersion loads files from the disk. What an older version wrote in trouble
 // is repaired, and what nobody ever wrote is damage.
 func TestLeasesOfAnOlderVersion(t *testing.T) {
@@ -226,17 +324,25 @@ func TestLeasesOfAnOlderVersion(t *testing.T) {
 		phase   Phase // empty for damage
 		cleanup Cleanup
 		outcome Outcome
+		gap     bool // it loads, but no event may leave such a state behind
 	}{
-		"a running job":                          {`"phase":"running","cleanup":"pending","remote_id":"vm","outcome":""`, Running, CleanupPending, OutcomeNone},
-		"the end":                                {`"phase":"deleted","cleanup":"confirmed","evidence":"op_completed","remote_id":"vm","delete_op":"op","outcome":"ok"`, Deleted, CleanupConfirmed, OutcomeOK},
-		"the end, without a word why":            {`"phase":"deleted","cleanup":"confirmed","outcome":"ok"`, Deleted, CleanupConfirmed, OutcomeOK},
-		"the disk refused the begin of a delete": {`"phase":"running","cleanup":"removing","remote_id":"vm","delete_op":"op","outcome":""`, Deleting, CleanupRemoving, OutcomeNone},
-		"such a delete is blocked":               {`"phase":"collecting","cleanup":"blocked","remote_id":"vm","delete_op":"op","outcome":"ok"`, Deleting, CleanupBlocked, OutcomeOK},
-		"a delete by others that didn't go on":   {`"phase":"running","cleanup":"blocked","remote_id":"vm","outcome":""`, Running, CleanupPending, OutcomeNone},
-		"a review that was killed":               {`"phase":"deleted","cleanup":"confirmed","evidence":"op_completed","remote_id":"vm","outcome":"ok","patch_sha":"s","unreviewed":true`, Deleted, CleanupConfirmed, OutcomePatchRejected},
-		"a phase of the future":                  {`"phase":"paused","cleanup":"pending","remote_id":"vm","outcome":""`, "", "", ""},
-		"abandoned with a sandbox":               {`"phase":"abandoned","cleanup":"confirmed","remote_id":"vm","outcome":""`, "", "", ""},
-		"deleted and pending":                    {`"phase":"deleted","cleanup":"pending","remote_id":"vm","outcome":""`, "", "", ""},
+		"a running job":                          {`"phase":"running","cleanup":"pending","remote_id":"vm","outcome":""`, Running, CleanupPending, OutcomeNone, false},
+		"the end":                                {`"phase":"deleted","cleanup":"confirmed","evidence":"op_completed","remote_id":"vm","delete_op":"op","outcome":"ok"`, Deleted, CleanupConfirmed, OutcomeOK, false},
+		"the end, without a word why":            {`"phase":"deleted","cleanup":"confirmed","outcome":"ok"`, Deleted, CleanupConfirmed, OutcomeOK, true},
+		"the disk refused the begin of a delete": {`"phase":"running","cleanup":"removing","remote_id":"vm","delete_op":"op","outcome":""`, Deleting, CleanupRemoving, OutcomeNone, false},
+		"such a delete is blocked":               {`"phase":"collecting","cleanup":"blocked","remote_id":"vm","delete_op":"op","outcome":"ok"`, Deleting, CleanupBlocked, OutcomeOK, false},
+		"a delete by others that didn't go on":   {`"phase":"running","cleanup":"blocked","remote_id":"vm","outcome":""`, Running, CleanupPending, OutcomeNone, false},
+		"a review that was killed":               {`"phase":"deleted","cleanup":"confirmed","evidence":"op_completed","remote_id":"vm","outcome":"ok","patch_sha":"s","unreviewed":true`, Deleted, CleanupConfirmed, OutcomePatchRejected, false},
+		"a patch that nobody reviewed":           {`"phase":"deleted","cleanup":"confirmed","evidence":"op_completed","remote_id":"vm","outcome":"ok","patch_sha":"s"`, Deleted, CleanupConfirmed, OutcomePatchRejected, false},
+		"a crash before the review":              {`"phase":"collecting","cleanup":"pending","remote_id":"vm","outcome":"ok","patch_sha":"s"`, Collecting, CleanupPending, OutcomePatchRejected, false},
+		"a patch with its verdict":               {`"phase":"deleted","cleanup":"confirmed","evidence":"op_completed","remote_id":"vm","outcome":"ok","patch_sha":"s","verdict":"clean"`, Deleted, CleanupConfirmed, OutcomeOK, false},
+		"an end that names no sandbox":           {`"phase":"deleted","cleanup":"confirmed","evidence":"not_found_verified","outcome":"lost"`, Deleted, CleanupConfirmed, OutcomeLost, true},
+		"a deletion that names no sandbox":       {`"phase":"deleting","cleanup":"pending","outcome":"lost"`, Deleting, CleanupPending, OutcomeLost, true},
+		"a proof that nobody knows":              {`"phase":"deleted","cleanup":"confirmed","evidence":"trust_me","remote_id":"vm","outcome":"ok"`, "", "", "", false},
+		"a patch of a job that still runs":       {`"phase":"running","cleanup":"pending","remote_id":"vm","outcome":"","patch_sha":"s"`, "", "", "", false},
+		"a phase of the future":                  {`"phase":"paused","cleanup":"pending","remote_id":"vm","outcome":""`, "", "", "", false},
+		"abandoned with a sandbox":               {`"phase":"abandoned","cleanup":"confirmed","remote_id":"vm","outcome":""`, "", "", "", false},
+		"deleted and pending":                    {`"phase":"deleted","cleanup":"pending","remote_id":"vm","outcome":""`, "", "", "", false},
 	} {
 		s, id := open(t), provider.NewLeaseID()
 		if err := errors.Join(s.disk.AddDir(s.Path(id)), s.disk.WriteAtomic(s.Path(id, "lease.json"), []byte(`{"version":1,"id":"`+id+`",`+tail+`,`+tt.fields+`}`), 0o600, false)); err != nil {
@@ -249,8 +355,14 @@ func TestLeasesOfAnOlderVersion(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || l.Phase != tt.phase || l.Cleanup != tt.cleanup || l.Outcome != tt.outcome || l.Validate() != nil {
+		if err != nil || l.Phase != tt.phase || l.Cleanup != tt.cleanup || l.Outcome != tt.outcome || (l.Validate() != nil) != tt.gap {
 			t.Errorf("%s: %+v %v", name, l, err)
+		}
+		if _, err := Step(l, OutcomeKnown{}); tt.gap && !errors.Is(err, ErrTransition) {
+			t.Errorf("%s goes on as it is: %v", name, err)
+		}
+		if named, err := Step(l, RemoteNamed{ID: "vm"}); tt.gap && l.Phase == Deleting && (err != nil || named.Validate() != nil) {
+			t.Errorf("%s can't learn its sandbox: %v", name, err)
 		}
 	}
 }
