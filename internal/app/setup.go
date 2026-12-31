@@ -467,7 +467,7 @@ func cloudDate(ctx context.Context, cloud, baseURL string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("no clock host for %s", cloud)
 	}
 	var h http.Header
-	resp, err := httpx.New(httpx.Options{UserAgent: "burst/" + Version}).Stream(ctx, httpx.Req{Method: http.MethodHead, Path: host + "/", NoAuth: true})
+	resp, err := httpx.New(httpx.Options{UserAgent: "burst/" + Version}).Stream(ctx, httpx.Req{Method: http.MethodHead, Path: host + "/", Replay: true, NoAuth: true})
 	if se, ok := errors.AsType[*httpx.StatusError](err); ok {
 		h = se.Header // each answer has a date
 	} else if err != nil {

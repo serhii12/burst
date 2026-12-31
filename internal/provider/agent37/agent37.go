@@ -401,7 +401,7 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 // workspace in one reply, so the rows are decoded one at a time.
 func (a *Adapter) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
 	return func(yield func(provider.Sandbox, error) bool) {
-		resp, err := a.ctl.Stream(ctx, httpx.Req{Method: "GET", Path: "/v1/instances", Cleanup: true})
+		resp, err := a.ctl.Stream(ctx, httpx.Req{Method: "GET", Path: "/v1/instances", Replay: true, Cleanup: true})
 		if err != nil {
 			yield(provider.Sandbox{}, fault("list", err))
 			return
