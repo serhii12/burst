@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -824,5 +825,126 @@ func realInstall(t *testing.T, k kit, dist, tag string) {
 		if want := "burst " + strings.TrimPrefix(tag, "v") + "\n"; err != nil || string(got) != want {
 			t.Errorf("%s: installed %q, want %q (%v)", shell, got, want, err)
 		}
+	}
+}
+
+// TestDocsMatchTheProgram keeps the README from promising what doesn't exist.
+func TestDocsMatchTheProgram(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	readme := content(t, filepath.Join(root, "README.md"))
+	commands := regexp.MustCompile(`(?m)(?:^|[`+"`"+`|] ?|&& )burst ([a-z]+)`).FindAllStringSubmatch(readme, -1)
+	if len(commands) < 20 {
+		t.Fatalf("found only %d commands", len(commands))
+	}
+	for _, c := range commands {
+		if !strings.Contains(usage, "\n  burst "+c[1]) {
+			t.Errorf("the README shows burst %s, and burst help doesn't", c[1])
+		}
+	}
+	for _, name := range regexp.MustCompile(`(?m)^  burst ([a-z]+)`).FindAllStringSubmatch(usage, -1) {
+		var out, errs bytes.Buffer
+		Main(t.Context(), Env{Args: []string{name[1], "-h"}, Stdout: &out, Stderr: &errs, policyPath: "/nonexistent"})
+		if strings.Contains(errs.String(), "unknown command") {
+			t.Errorf("burst help shows burst %s, which doesn't exist", name[1])
+		}
+	}
+	for _, target := range regexp.MustCompile(`(?m)^make ([a-z-]+)`).FindAllStringSubmatch(readme, -1) {
+		if !strings.Contains(content(t, filepath.Join(root, "Makefile")), "\n"+target[1]+":") {
+			t.Errorf("the README shows make %s", target[1])
+		}
+	}
+	lower := strings.ToLower(readme)
+	for _, old := range []string{"not tested live", "called live yet", "## status", "(#status)"} {
+		if strings.Contains(lower, old) {
+			t.Errorf("the README still says %q", old)
+		}
+	}
+	_, err := os.Stat(filepath.Join(root, "skills/burst/SKILL.md"))
+	if shown := strings.Contains(readme, "npx skills add serhii12/burst"); shown != (err == nil) {
+		t.Errorf("the README shows the skill: %v, and the skill is there: %v", shown, err == nil)
+	}
+	for _, want := range []string{"curl -fsSL https://raw.githubusercontent.com/serhii12/burst/main/install.sh | sh\n", "| BURST_VERSION=v1.2.3 sh\n", "gh attestation verify", "\n## Live checks (`make live`)\n", "](#live-checks-make-live)"} {
+		if !strings.Contains(readme, want) {
+			t.Errorf("the README has no %q", want)
+		}
+	}
+}
+
+// TestReleaseContract compares what the scripts, the workflow and the code each say about a
+// release. The limits are checked next to their constants, in internal/release.
+func TestReleaseContract(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	const number = `(0|[1-9][0-9]{0,8})`
+	for file, wants := range map[string][]string{
+		"install.sh":                    {"repo=https://github.com/serhii12/burst\n", "assets=" + providertest.AssetURL + "\n", "asset=burst_${tag}_${os}_${arch}.tar.gz", "/releases/download/$tag/SHA256SUMS"},
+		".github/release/package.sh":    {"name=burst_${tag}_${os}_${arch}.tar.gz", "darwin/amd64 darwin/arm64 linux/amd64 linux/arm64"},
+		".github/release/formula.sh":    {"url=https://github.com/serhii12/burst/releases/download/$tag/burst_$tag\n"},
+		".github/workflows/release.yml": {"sh .github/release/package.sh \"$TAG\"", "formula.sh\" \"$TAG\""},
+		"internal/release/release.go":   {`"https://github.com"`, `"/serhii12/burst/releases"`, `"` + providertest.AssetURL + `"`},
+		"Makefile":                      {"darwin/arm64 darwin/amd64 linux/amd64 linux/arm64"},
+	} {
+		text := content(t, filepath.Join(root, file))
+		if !strings.HasSuffix(file, ".go") {
+			wants = append(wants, "v"+number+`\.`+number+`\.`+number)
+		}
+		for _, want := range wants {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s has no %q", file, want)
+			}
+		}
+	}
+}
+
+// TestReleaseWorkflow checks what keeps a stolen step from publishing a release.
+func TestReleaseWorkflow(t *testing.T) {
+	t.Parallel()
+	text := content(t, filepath.Join(repoRoot(t), ".github/workflows/release.yml"))
+	_, body, _ := strings.Cut(text, "\njobs:\n")
+	parts := regexp.MustCompile(`(?m)^  ([a-z]+):\n`).Split(body, -1)[1:]
+	names := regexp.MustCompile(`(?m)^  ([a-z]+):\n`).FindAllStringSubmatch(body, -1)
+	if len(names) != 5 || !strings.Contains(text, "\non:\n  push:\n    tags: [\"v*\"]\n\npermissions:\n  contents: read\n") {
+		t.Fatalf("%d jobs, or another trigger", len(names))
+	}
+	allowed := map[string]string{"build": "contents: read", "attest": "contents: read,id-token: write,attestations: write", "publish": "contents: write", "tap": "", "smoke": "contents: read"}
+	for i, job := range parts {
+		name := names[i][1]
+		if !strings.Contains(job, "    if: github.repository == 'serhii12/burst'\n") {
+			t.Errorf("%s runs in a fork", name)
+		}
+		var got []string
+		if _, block, ok := strings.Cut(job, "\n    permissions:\n"); ok {
+			for line := range strings.Lines(block) {
+				if !strings.HasPrefix(line, "      ") {
+					break
+				}
+				got = append(got, strings.TrimSpace(line))
+			}
+		} else if !strings.Contains(job, "\n    permissions: {}\n") {
+			t.Errorf("%s has no permissions of its own", name)
+		}
+		if strings.Join(got, ",") != allowed[name] {
+			t.Errorf("%s may %v, want %q", name, got, allowed[name])
+		}
+		if checkout := strings.Count(job, "actions/checkout@"); checkout != strings.Count(job, "persist-credentials: false") || checkout > 0 && (name == "attest" || name == "publish") {
+			t.Errorf("%s has %d checkouts", name, checkout)
+		}
+		if name != "tap" && strings.Contains(job, "secrets.") {
+			t.Errorf("%s holds a secret", name)
+		}
+	}
+	for _, uses := range regexp.MustCompile(`uses: (.*)`).FindAllStringSubmatch(text, -1) {
+		if !regexp.MustCompile(`^[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$`).MatchString(uses[1]) {
+			t.Errorf("%s is not pinned", uses[1])
+		}
+	}
+	for _, run := range regexp.MustCompile(`(?m)^( +)run:(?: [|>])?(.*\n(?:\s*\n|(?: {10,}).*\n)*)`).FindAllStringSubmatch(text, -1) {
+		if strings.Contains(run[2], "${{") {
+			t.Errorf("a script holds an expression:\n%s", run[2])
+		}
+	}
+	if ci := content(t, filepath.Join(repoRoot(t), ".github/workflows/ci.yml")); !strings.Contains(ci, "needs: [test, shell, secrets]") {
+		t.Error("CI passes without the shell check")
 	}
 }

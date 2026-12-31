@@ -10,37 +10,43 @@ One static Go binary. No daemon, no open port, no vendor CLI, and zero third-par
   <a href="https://scorecard.dev/viewer/?uri=github.com/serhii12/burst"><img src="https://api.scorecard.dev/projects/github.com/serhii12/burst/badge" alt="OpenSSF Scorecard"></a>
 </p>
 
-**Contents:** [What you can count on](#what-you-can-count-on) · [Quick start](#quick-start) · [Set up an account](#set-up-an-account) · [Use](#use) · [How a job moves](#how-a-job-moves) · [Patch review](#patch-review) · [The reaper](#the-reaper) · [Multi-host pools & host policy](#multi-host-pools--host-policy) · [For developers](#for-developers) · [Status](#status) · [Contributing](#contributing) · [License](#license)
-
-## What you can count on
-
-- **No secret leaves by accident.** The source export drops `.env`, keys, submodules, and symlinks, then scans every file before upload. A hit stops the run before any VM exists. The `provider.Provider` Seam has no option to pass host credentials or cloud keys into a sandbox.
-- **Every returned patch is hostile until proven clean.** Stage-1 grammar checks and a throwaway Git index inspect every file path, mode, and change. `burst` never applies a patch by itself, never stages, and never commits.
-- **Machines die.** Three layers clean them up: the run itself, `burst reap` (from any host in the pool), and the cloud's own timer.
-- **Two answers, not one.** Every job reports how your command ended *and* whether the machine is gone. If a machine may still exist, the exit code is `3`, whatever else happened.
+**Contents:** [Quick start](#quick-start) · [Update](#update) · [Verify a download](#verify-a-download) · [What you can count on](#what-you-can-count-on) · [Set up an account](#set-up-an-account) · [Use](#use) · [How a job moves](#how-a-job-moves) · [Patch review](#patch-review) · [The reaper](#the-reaper) · [Multi-host pools & host policy](#multi-host-pools--host-policy) · [For developers](#for-developers) · [Live checks](#live-checks-make-live) · [Contributing](#contributing) · [License](#license)
 
 ## Quick start
-
-You need **Go 1.27** or newer and **Git 2.40** or newer on macOS or Linux.
 
 ### 1. Install
 
 ```bash
-go install github.com/serhii12/burst/cmd/burst@latest
+curl -fsSL https://raw.githubusercontent.com/serhii12/burst/main/install.sh | sh
 ```
 
-Or build a static binary from source:
+It works on macOS and Linux, on `arm64` and `amd64`. You don't need Go. You do need **Git 2.40** or newer for the demo and for real jobs.
+
+The script never calls `sudo`. It checks the download against `SHA256SUMS`, puts one file into `~/.local/bin` (as root into `/usr/local/bin`), and edits no shell file.
+
+Want one exact version? Put it in front of `sh`:
 
 ```bash
-git clone https://github.com/serhii12/burst.git
-cd burst
-CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o /tmp/burst ./cmd/burst
-sudo install -m 0755 /tmp/burst /usr/local/bin/burst
+curl -fsSL https://raw.githubusercontent.com/serhii12/burst/main/install.sh | BURST_VERSION=v1.2.3 sh
 ```
 
-Prebuilt tarballs with `SHA256SUMS` and GitHub build provenance attestations are also published on [Releases](https://github.com/serhii12/burst/releases) for `darwin/arm64`, `darwin/amd64`, `linux/amd64`, and `linux/arm64`.
+Want to read it first? Good idea:
 
-### 2. Initialize config and pool key
+```bash
+curl -fsSLO https://raw.githubusercontent.com/serhii12/burst/main/install.sh
+less install.sh
+sh install.sh
+```
+
+### 2. Try it for $0
+
+```bash
+burst demo
+```
+
+This is a local simulation. It needs no account, no key, and no network. The sandbox is made up, but the secret scan and the patch review are the real code. You see a key get blocked, a harmless patch wait for you, and a hostile one get refused. It works in a temporary directory and never reads your config.
+
+### 3. Go live
 
 ```bash
 burst init
@@ -48,21 +54,43 @@ burst init
 
 This creates `~/.config/burst/config.json`, `config.example.json`, and an HMAC reap key at `~/.config/burst/secrets/reap-k1.key` (`0600`).
 
-### 3. Add a cloud key and verify
-
 1. Put one provider API key in `~/.config/burst/secrets/<name>.key` (mode `0600`, single line).
 2. Add the matching account and profile in `~/.config/burst/config.json` (copy from `config.example.json`).
-3. Check everything before spending a cent:
+3. Check everything before you spend a cent, then run your first job:
 
 ```bash
 burst doctor
-```
-
-### 4. Run your first job
-
-```bash
 burst run -- pnpm test
 ```
+
+## Update
+
+```bash
+burst version --check   # is there a newer release?
+burst upgrade           # get it
+```
+
+`burst` never phones home. Only these two commands ask GitHub, and only when you run them.
+
+`burst upgrade` takes the same checks as the installer and swaps the file in one step. If anything goes wrong before that, your old version stays. It never goes back to an older one. It leaves a binary alone that a package manager installed or that you built yourself.
+
+## Verify a download
+
+The installer and `burst upgrade` check `SHA256SUMS` on their own. That proves the download is complete. To prove that this repo built it, ask GitHub for the signed build record:
+
+```bash
+gh release download --repo serhii12/burst --pattern 'burst_*_linux_amd64.tar.gz'
+gh attestation verify burst_*_linux_amd64.tar.gz --repo serhii12/burst
+```
+
+All files are on the [Releases](https://github.com/serhii12/burst/releases) page.
+
+## What you can count on
+
+- **No secret leaves by accident.** The source export drops `.env`, keys, submodules, and symlinks, then scans every file before upload. A hit stops the run before any VM exists. The `provider.Provider` Seam has no option to pass host credentials or cloud keys into a sandbox.
+- **Every returned patch is hostile until proven clean.** Stage-1 grammar checks and a throwaway Git index inspect every file path, mode, and change. `burst` never applies a patch by itself, never stages, and never commits.
+- **Machines die.** Three layers clean them up: the run itself, `burst reap` (from any host in the pool), and the cloud's own timer.
+- **Two answers, not one.** Every job reports how your command ended *and* whether the machine is gone. If a machine may still exist, the exit code is `3`, whatever else happened.
 
 ## Set up an account
 
@@ -84,6 +112,7 @@ Set `patch_dir` if you want an extra copy of every returned patch saved outside 
 ## Use
 
 ```bash
+burst demo                                               # see the guards at work, for $0 and offline
 burst run -- pnpm test                                   # run one job, bring back log + patch
 burst run --no-patch --setup "pnpm i" -- pnpm lint       # run checks only, no patch
 burst wave --shards 20 --no-patch -- ./shard.sh {i} {n}  # 20 sandboxes in parallel ({i}=1..20)
@@ -95,6 +124,8 @@ burst cancel LEASE                                       # or --wave ID, or --al
 burst collect LEASE                                      # recover a job after a local crash
 burst reap                                               # clean up expired or orphaned VMs
 burst prune --older 14d                                  # remove old finished leases
+burst version --check                                    # ask GitHub for a newer release
+burst upgrade                                            # replace this binary with it
 ```
 
 One line of `jobs.jsonl`:
@@ -108,15 +139,16 @@ Use `"command"` instead of `"argv"` for a bash line.
 - **Export:** sends `HEAD` plus staged and unstaged changes to tracked files. Pass `--include PATH` for untracked files.
 - **Per-job env:** `--env-file PATH` sends variables made for that job only. `burst` refuses its own keys and personal login tokens.
 - **Output:** job stdout goes to stdout; status lines go to stderr. Pass `--json` for NDJSON events.
+- **JSON errors:** a `--json` command that fails before it has a result prints one line: `{"event":"error","exit":4,"code":"usage","message":"...","next":"burst run -h"}`. `code` comes from a fixed set. `next` is a command that is safe to run, and it's missing when there is none.
 - **Signals:** first Ctrl-C stops the job, collects results, and deletes the VM. Second Ctrl-C aborts cleanup immediately and exits `3`.
 - **Crash recovery:** `burst collect LEASE` finishes the job, fetches logs/patches, and deletes the VM (within the 15-minute orphan window before `reap` claims it). Do not move or delete the local repo before `burst apply`, because patch verification reads unchanged files from its Git objects.
 
 | Exit code | Meaning |
 |---|---|
 | `0` | Every job passed and every machine is gone |
-| `1` | A job failed, exceeded its log limit, or returned a rejected patch (for `reap`: an alert) |
-| `2` | The cloud failed; all machines are confirmed gone |
-| `3` | A machine may still exist — run `burst reap` (for `reap`: pending deletion, broken list, or orphaned receipt) |
+| `1` | A job failed, exceeded its log limit, or returned a rejected patch (for `reap`: an alert, for `upgrade`: a damaged download) |
+| `2` | The cloud failed; all machines are confirmed gone (for `upgrade` and `version --check`: GitHub gave no usable answer) |
+| `3` | A machine may still exist. Run `burst reap` (for `reap`: pending deletion, broken list, or orphaned receipt) |
 | `4` | Bad usage, config, or host policy; nothing was created |
 | `130` | Interrupted cleanly; all machines are confirmed gone |
 
@@ -150,7 +182,7 @@ Files follow XDG directories (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HO
 `burst reap` lists each account once and reconciles machines against your pool's HMAC key:
 
 - Deletes machines that are past their deadline, unhealthy, or whose owning process died.
-- Never deletes a machine with missing or invalid `burst.sig` labels, or a lease seen twice — those raise alerts instead. Every signed row counts, even one that is unhealthy, already gone, or has no ID. An unsigned row that names the same lease counts too. So do receipts, local leases and `Inspect` answers, also under `--stateless`.
+- Never deletes a machine with missing or invalid `burst.sig` labels, or a lease seen twice. Those raise alerts instead. Every signed row counts, even one that is unhealthy, already gone, or has no ID. An unsigned row that names the same lease counts too. So do receipts, local leases and `Inspect` answers, also under `--stateless`.
 - Never believes an answer that names another machine ID or none, or an error reply that is cut, over 64 KiB, or ambiguous JSON. None of them proves that a machine is gone. Neither does a finished operation, unless it is the very deletion that was asked for.
 - Never treats a broken or duplicate-key paginated list as complete (deletes nothing and exits `3`).
 - Never deletes or closes a missing-from-list lease without calling `Inspect` first to verify current ownership or confirm `gone`.
@@ -180,10 +212,24 @@ burst print reaper-config  # minimal config for a dedicated low-privilege reaper
 
 ## For developers
 
+You need **Go 1.27** or newer. Install the latest tag, or build your own:
+
 ```bash
-make          # gofmt, go vet, race test suite + archtest
-make fuzz     # 60s fuzz run on internal/patch
-make dist     # static binaries for darwin/arm64, linux/amd64, linux/arm64
+go install github.com/serhii12/burst/cmd/burst@latest
+
+git clone https://github.com/serhii12/burst.git
+cd burst
+CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o /tmp/burst ./cmd/burst
+```
+
+`burst upgrade` leaves both alone. Update them the way you made them.
+
+```bash
+make                    # gofmt, go vet, race test suite + archtest
+make fuzz               # 60s fuzz run on internal/patch
+make shellcheck         # install.sh and the release scripts
+make dist               # static binaries for macOS and Linux, each on arm64 and amd64
+make release-dry-run    # pack a release and install it, without publishing anything
 make live BURST_LIVE_CONFIG=~/.config/burst/config.json   # paid live check (1 VM/profile)
 ```
 
@@ -199,20 +245,29 @@ Read [AGENTS.md](AGENTS.md) before changing code. `internal/archtest` mechanical
 | `internal/patch` | Stage-1 grammar validator, throwaway-index quarantine, and manual apply |
 | `internal/lease` | Atomic JSON leases, `flock` locks, quotas, and deletion receipts |
 | `internal/engine` | Admission gate, run/recovery lifecycle, waves, deletion settlement, and reaper |
+| `internal/release` | Release lookup, checked download, and `burst upgrade` |
 | `internal/{fsx,httpx,gitx}` | Durable files/locks, bounded HTTPS + retry/pacer, sealed Git helpers |
 | `internal/app` | CLI dispatch, config validation, and optional host policy |
 
 `internal/provider/providertest` runs one shared conformance suite against the in-memory Fake, OpenAPI-validated simulated clouds, and (under `-tags live`) real paid accounts.
 
-## Status
+## Live checks (`make live`)
 
-All unit, race, fuzz, architecture, and simulated-cloud contract tests pass on macOS (CI runs them on both Ubuntu and macOS). **No paid cloud account has been called live yet.** Before relying on unattended waves, run `make live` on a disposable test account to verify:
+CI runs the unit, race, and architecture tests on Ubuntu and macOS, plus a short fuzz run. It also runs one shared contract suite against a simulation of all four clouds. After each release, four runners (macOS and Linux, `arm64` and `amd64`) install it, run the demo, and upgrade.
 
-- Detached jobs survive the end of `Exec` on each cloud (covered by `make live`).
-- Stock Heaven images include a non-root user (otherwise set `guest_user` or use a custom snapshot).
-- `ubuntu` can access Docker on `agent37-ubuntu` when using `wait_docker`.
-- Boat always returns `holdsCreatorLogins` on your plan (missing field fails closed and deletes the VM).
-- Unpublished provider request limits on Heaven and Agent37.
+None of that talks to a paid cloud. `make live` does. It starts one small VM per profile and runs the same suite on it:
+
+```bash
+make live BURST_LIVE_CONFIG=~/.config/burst/config.json
+```
+
+Run it on a disposable account before you trust a cloud with unattended waves. Some things depend on your account, so check them too:
+
+- Detached jobs survive the end of `Exec` (`make live` covers this).
+- Stock Heaven images have a non-root user. If yours doesn't, set `guest_user` or use your own snapshot.
+- `ubuntu` can use Docker on `agent37-ubuntu` when you set `wait_docker`.
+- Boat returns `holdsCreatorLogins` on your plan. Without that field `burst` deletes the VM and stops.
+- Heaven and Agent37 don't publish all of their request limits.
 
 ## Contributing
 

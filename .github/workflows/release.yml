@@ -1,64 +1,315 @@
-# Builds stripped static binaries with SHA256 checksums and build provenance attestations.
+# A pushed v* tag builds, attests and publishes one release, then updates the Homebrew tap and
+# installs the result on every platform. Start it with: make release VERSION=vX.Y.Z
+#
+# Before the first tag, the maintainer sets up by hand: the ruleset .github/rulesets/tags.json,
+# the repo serhii12/homebrew-tap, a GitHub App that can write only there, and the environment
+# homebrew-tap (v* tags only) with TAP_APP_ID and TAP_APP_PRIVATE_KEY.
 name: release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
   contents: read
 
+# Without this, a failure on the left of a pipe would pass.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  release:
+  # Runs the code of the repo, so it can write nothing and holds no secret.
+  build:
+    if: github.repository == 'serhii12/burst'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      tag: ${{ steps.bundle.outputs.tag }}
+      sums_sha256: ${{ steps.bundle.outputs.sums_sha256 }}
+      sums_b64: ${{ steps.bundle.outputs.sums_b64 }}
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag
+        run: |
+          grammar='^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$'
+          [[ "$TAG" =~ $grammar ]]
+          git merge-base --is-ancestor HEAD origin/main
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - name: Run the full gate
+        run: |
+          test -z "$(gofmt -l .)"
+          test "$(go list -m all | wc -l)" -eq 1
+          go vet ./...
+          GOOS=linux GOARCH=amd64 go vet ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
+          go vet -tags live ./...
+          go test -race -count=1 ./...
+
+      - name: Check the shell scripts
+        run: >
+          docker run --rm -v "$PWD:/mnt:ro"
+          koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+          -s sh install.sh .github/release/package.sh .github/release/formula.sh
+
+      - name: Pack the release
+        run: |
+          sh .github/release/package.sh "$TAG" "$RUNNER_TEMP/dist"
+          test "$("$RUNNER_TEMP/dist/bin/burst_linux_amd64" version)" = "burst ${TAG#v}"
+          test -z "$(git status --porcelain)"
+
+      - name: Install and upgrade from the packed files
+        run: |
+          export BURST_DIST="$RUNNER_TEMP/dist" BURST_TAG="$TAG"
+          go test -count=1 ./internal/app -run 'TestInstallScript|TestFormulaScript'
+          go test -count=1 ./internal/release -run TestRealArchive
+          sh .github/release/formula.sh "$TAG" <"$BURST_DIST/SHA256SUMS" >"$RUNNER_TEMP/burst.rb"
+          ruby -c "$RUNNER_TEMP/burst.rb"
+
+      - name: Name the result
+        id: bundle
+        run: |
+          cd "$RUNNER_TEMP/dist"
+          {
+            echo "tag=$TAG"
+            echo "sums_sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)"
+            echo "sums_b64=$(base64 -w0 SHA256SUMS)"
+          } >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            ${{ runner.temp }}/dist/burst_*.tar.gz
+            ${{ runner.temp }}/dist/SHA256SUMS
+            ${{ runner.temp }}/dist/bin/burst_*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Signs with the identity of this workflow. It never sees the source.
+  attest:
+    if: github.repository == 'serhii12/burst'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
       id-token: write
       attestations: write
+    env:
+      SUMS_SHA256: ${{ needs.build.outputs.sums_sha256 }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      - name: Check the files again
+        run: |
+          cd dist
+          echo "$SUMS_SHA256  SHA256SUMS" | sha256sum --check --strict
+          sha256sum --check --strict SHA256SUMS
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/burst_*.tar.gz
+            dist/SHA256SUMS
+            dist/bin/burst_*
+
+  # The only job that can write to this repo. It uploads to a draft first, so nobody ever sees
+  # half of a release.
+  publish:
+    if: github.repository == 'serhii12/burst'
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ needs.build.outputs.tag }}
+      sums_sha256: ${{ needs.build.outputs.sums_sha256 }}
+      sums_b64: ${{ needs.build.outputs.sums_b64 }}
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+      SUMS_SHA256: ${{ needs.build.outputs.sums_sha256 }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: bundle
+
+      - name: Check the files again
+        run: |
+          mkdir dist
+          mv bundle/SHA256SUMS bundle/burst_"$TAG"_*.tar.gz dist/
+          cd dist
+          echo "$SUMS_SHA256  SHA256SUMS" | sha256sum --check --strict
+          sha256sum --check --strict SHA256SUMS
+          test "$(find . -type f | wc -l)" -eq 5
+
+      - name: Publish through a draft
+        run: |
+          same_files() {
+            rm -rf there
+            gh release download "$TAG" --dir there
+            diff -r dist there
+          }
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$draft" = false ]; then
+            same_files || { echo "$TAG is published with other files, which nobody may replace" >&2; exit 1; }
+            echo "$TAG is published already, with the same files"
+            exit 0
+          fi
+          if [ "$draft" = none ]; then
+            gh release create "$TAG" --draft --verify-tag --generate-notes --title "$TAG" --target "$GITHUB_SHA"
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          same_files
+          gh release edit "$TAG" --draft=false --latest
+
+  # Writes one file in another repo. The token lives only as long as this job, and only after
+  # the formula has proven to be valid.
+  tap:
+    if: github.repository == 'serhii12/burst'
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    environment: homebrew-tap
+    env:
+      TAG: ${{ needs.publish.outputs.tag }}
+      SUMS_SHA256: ${{ needs.publish.outputs.sums_sha256 }}
+      SUMS_B64: ${{ needs.publish.outputs.sums_b64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: "1.27.x"
-
-      - name: Verify before release
+      - name: Write the formula
         run: |
-          test -z "$(gofmt -l .)"
-          test "$(go list -m all | wc -l)" -eq 1
-          go vet ./...
-          go test -race -count=1 ./...
+          cd "$RUNNER_TEMP"
+          printf '%s' "$SUMS_B64" | base64 -d >SHA256SUMS
+          echo "$SUMS_SHA256  SHA256SUMS" | sha256sum --check --strict
+          sh "$GITHUB_WORKSPACE/.github/release/formula.sh" "$TAG" <SHA256SUMS >burst.rb
+          ruby -c burst.rb
 
-      - name: Build static archives and checksums
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: token
+        with:
+          app-id: ${{ secrets.TAP_APP_ID }}
+          private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+          owner: serhii12
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - name: Update the tap
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
         run: |
-          mkdir -p dist
-          tag="${GITHUB_REF_NAME}"
-          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
-            os="${target%/*}"
-            arch="${target#*/}"
-            stage="dist/burst_${tag}_${os}_${arch}"
-            mkdir -p "$stage"
-            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-              go build -trimpath -ldflags '-s -w' -o "$stage/burst" ./cmd/burst
-            cp LICENSE README.md "$stage/"
-            tar -C "$stage" -czf "dist/burst_${tag}_${os}_${arch}.tar.gz" burst LICENSE README.md
-            rm -rf "$stage"
-          done
-          (cd dist && sha256sum burst_*.tar.gz > SHA256SUMS)
+          cd "$RUNNER_TEMP"
+          api=repos/serhii12/homebrew-tap/contents/Formula/burst.rb
+          sha=''
+          if gh api "$api" >have.json 2>have.err; then
+            jq -r .content have.json | base64 -d >have.rb
+            sha=$(jq -r .sha have.json)
+            if cmp -s have.rb burst.rb; then
+              echo "the tap has this formula already"
+              exit 0
+            fi
+            have=v$(sed -n 's/^  version "\([0-9.]*\)"$/\1/p' have.rb)
+            grammar='^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$'
+            [[ "$have" =~ $grammar ]] || { echo "the tap has a formula without a valid version" >&2; exit 1; }
+            [ "$have" != "$TAG" ] || { echo "the tap has another formula for $TAG" >&2; exit 1; }
+            if [ "$(printf '%s\n%s\n' "$have" "$TAG" | sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1)" = "$have" ]; then
+              echo "the tap has the newer $have already"
+              exit 0
+            fi
+          elif ! grep -q 'HTTP 404' have.err; then
+            cat have.err >&2
+            exit 1
+          fi
+          # The old blob in the request makes GitHub refuse it when somebody was faster.
+          jq -n --arg message "burst $TAG" --arg content "$(base64 -w0 burst.rb)" --arg sha "$sha" \
+            '{message: $message, content: $content, branch: "main"} + (if $sha == "" then {} else {sha: $sha} end)' |
+            gh api --method PUT "$api" --input - --jq .commit.sha
 
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+  # What a user does, on each platform, against the real release.
+  smoke:
+    if: github.repository == 'serhii12/burst'
+    needs: [publish, tap]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.publish.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          subject-path: "dist/burst_*.tar.gz"
+          persist-credentials: false
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
-        with:
-          generate_release_notes: true
-          files: |
-            dist/burst_*.tar.gz
-            dist/SHA256SUMS
+      - name: Install, try and check
+        run: |
+          BURST_VERSION="$TAG" sh ./install.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          test "$(burst version)" = "burst ${TAG#v}"
+          burst demo
+          burst demo --json >demo.jsonl
+          jq -es 'length == 4 and .[3].ok' demo.jsonl
+          burst version --check
+          burst upgrade
+          test "$(burst version)" = "burst ${TAG#v}"
+
+      - name: Upgrade from the release before
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          before=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' |
+            grep -Ex 'v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})' | sort -t. -k1.2,1n -k2,2n -k3,3n |
+            awk -v tag="$TAG" '$0 == tag { exit } { last = $0 } END { print last }')
+          if [ -z "$before" ]; then
+            echo "this is the first release"
+            exit 0
+          fi
+          BURST_VERSION="$before" sh ./install.sh
+          test "$(burst version)" = "burst ${before#v}"
+          burst upgrade
+          test "$(burst version)" = "burst ${TAG#v}"
+
+      - name: Install with Homebrew
+        if: runner.os == 'macOS'
+        run: |
+          brew install serhii12/tap/burst
+          bin=$(brew --prefix)/bin/burst
+          test "$("$bin" version)" = "burst ${TAG#v}"
+          "$bin" demo
+          code=0
+          "$bin" upgrade 2>refusal.txt || code=$?
+          cat refusal.txt
+          test "$code" -eq 4
+          grep -q 'brew upgrade burst' refusal.txt

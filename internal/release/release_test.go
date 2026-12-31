@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -493,6 +494,24 @@ func TestAnUnsyncedRenameIsStillAnUpgrade(t *testing.T) {
 	}
 	if rep, err := settle(t.Context(), Report{}, stageLatest, true, nil, nil); err == nil || rep.Changed {
 		t.Errorf("a rename without a verified archive: %+v %v", rep, err)
+	}
+}
+
+// TestLimitsMatchTheScripts keeps one release format in three places.
+func TestLimitsMatchTheScripts(t *testing.T) {
+	for file, limits := range map[string][]int{
+		"../../install.sh":                 {maxSums, maxArchive, maxBinary, maxExpanded},
+		"../../.github/release/package.sh": {maxSums, maxArchive, maxBinary, maxExpanded, maxDocument},
+	} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range limits {
+			if !strings.Contains(string(raw), " "+strconv.Itoa(n)) {
+				t.Errorf("%s has no limit of %d", file, n)
+			}
+		}
 	}
 }
 

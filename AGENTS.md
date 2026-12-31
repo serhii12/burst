@@ -42,6 +42,7 @@ The most common defect here is fixing only the one provider, mode, or OS you tes
 - **Provider changes:** when touching the `Provider` Seam, pagination, JSON decoding, fault mapping, or owner labels, check **all four Adapters** (`boat`, `heaven`, `instabox`, `agent37`), `fake`, `providertest.Conformance`, and `docs/providers.md`.
 - **Reaper & deletion changes:** verify both **Mode A** (local leases + `burst reap`) and **Mode B** (`burst reap --stateless` with write-ahead receipts), plus `burst collect` and `burst doctor`.
 - **CLI & contract changes:** check human output, `--json` NDJSON events, exit codes (`0/1/2/3/4/130`), and `README.md`.
+- **Release changes:** tags, asset names, limits, and `SHA256SUMS` are one contract. Keep `.github/release/package.sh`, `.github/release/formula.sh`, `.github/workflows/release.yml`, `install.sh`, and `internal/release/` aligned.
 - **Cross-OS changes:** check both macOS (`darwin`) and Linux (`linux/amd64`, `linux/arm64`) — especially `flock`, atomic renames, permissions, and POSIX guest scripts.
 
 ## Design Language (Deep Modules)
