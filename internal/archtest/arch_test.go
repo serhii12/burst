@@ -47,6 +47,7 @@ func allowed() map[string][]string {
 		"internal/provider/heaven":   adapter,
 		"internal/provider/boat":     adapter,
 		"internal/provider/instabox": adapter,
+		"internal/provider/boxd":     adapter,
 		"internal/provider/agent37":  append(slices.Clone(adapter), "internal/provider/execfs"),
 		testSupport:                  {"internal/provider"},
 		"internal/lease":             {"internal/fsx", "internal/provider"},
