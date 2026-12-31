@@ -450,7 +450,7 @@ func cloudDate(ctx context.Context, cloud string) (time.Time, error) {
 	defer cancel()
 	host := map[string]string{"heaven": "https://heaven.dev", "boat": "https://boat.dev", "instabox": "https://api.instabox.sh", "agent37": "https://api.agent37.com"}[cloud]
 	var h http.Header
-	resp, err := httpx.New(httpx.Options{UserAgent: "burst/" + Version}).Stream(ctx, httpx.Req{Method: http.MethodHead, Path: host + "/", NoAuth: true})
+	resp, err := httpx.New(httpx.Options{UserAgent: userAgent()}).Stream(ctx, httpx.Req{Method: http.MethodHead, Path: host + "/", NoAuth: true})
 	if se, ok := errors.AsType[*httpx.StatusError](err); ok {
 		h = se.Header // each answer has a date
 	} else if err != nil {

@@ -381,6 +381,30 @@ func TestUsageErrorsMakeNoSandbox(t *testing.T) {
 	}
 }
 
+func TestBuildVersion(t *testing.T) {
+	t.Parallel()
+	if v := buildVersion(); v == "" || v == "1.0.0" || strings.HasPrefix(v, "v") || userAgent() != "burst/"+v {
+		t.Errorf("version %q, agent %q", v, userAgent())
+	}
+	root, dir := repoRoot(t), t.TempDir()
+	stamp := filepath.Join(dir, "release_tag.go")
+	os.WriteFile(stamp, []byte("package app\n\nconst releaseTag = \"v7.8.9\"\n"), 0o600)
+	overlay, _ := json.Marshal(map[string]map[string]string{"Replace": {filepath.Join(root, "internal/app/release_tag.go"): stamp}})
+	os.WriteFile(filepath.Join(dir, "overlay.json"), overlay, 0o600)
+	for want, extra := range map[string][]string{"7.8.9": {"-overlay", filepath.Join(dir, "overlay.json")}, "": nil} {
+		bin := filepath.Join(dir, "burst"+want)
+		build := exec.Command("go", append(append([]string{"build"}, extra...), "-o", bin, "./cmd/burst")...)
+		build.Dir = root
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		out, err := exec.Command(bin, "version").Output()
+		if err != nil || want != "" && string(out) != "burst "+want+"\n" || strings.Contains(string(out), "1.0.0") || !strings.HasPrefix(string(out), "burst ") {
+			t.Errorf("stamp %q printed %q (%v)", want, out, err)
+		}
+	}
+}
+
 func TestSecretInTheTreeStopsBeforeAnyCreate(t *testing.T) {
 	h := newHost(t, "fake")
 	os.WriteFile(filepath.Join(h.repo, "a.txt"), []byte("x "+providertest.Key), 0o644)

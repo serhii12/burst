@@ -1,4 +1,4 @@
-# Actions are pinned by commit SHA and the gitleaks image by digest.
+# Actions are pinned by commit SHA, the gitleaks and shellcheck images by digest.
 name: ci
 
 on:
@@ -58,6 +58,24 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: go test -fuzz=FuzzInspect -fuzztime=15s ./internal/patch
 
+      - name: Pack a release without publishing it
+        run: make release-dry-run DIST="$RUNNER_TEMP/burst-dist"
+
+  shell:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the shell scripts
+        timeout-minutes: 2
+        run: >
+          docker run --rm -v "$PWD:/mnt:ro"
+          koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+          -s sh .github/release/package.sh .github/release/formula.sh
+
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -76,13 +94,13 @@ jobs:
 
   checks-passed:
     if: always()
-    needs: [test, secrets]
+    needs: [test, shell, secrets]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Verify all jobs passed
         run: |
-          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.secrets.result }}" != "success" ]; then
-            echo "Required checks failed: test=${{ needs.test.result }} secrets=${{ needs.secrets.result }}"
+          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.shell.result }}" != "success" ] || [ "${{ needs.secrets.result }}" != "success" ]; then
+            echo "Required checks failed: test=${{ needs.test.result }} shell=${{ needs.shell.result }} secrets=${{ needs.secrets.result }}"
             exit 1
           fi

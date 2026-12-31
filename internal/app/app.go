@@ -26,9 +26,6 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// Version is the burst version. The User-Agent holds it and nothing else.
-const Version = "1.0.0"
-
 // Env is the outside world of one command.
 type Env struct {
 	Args   []string // without the program name
@@ -290,7 +287,7 @@ func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) 
 	if err != nil {
 		return ready{}, &usageError{err}
 	}
-	const agent = "burst/" + Version
+	agent := userAgent()
 	profiles, err := c.profiles(keys, size, agent, a.build)
 	if u == reaperOnly {
 		more, moreErr := c.reapers(keys, agent, a.build)
@@ -340,10 +337,16 @@ func (a *app) version(context.Context, []string) (int, error) {
 	return engine.ExitOK, nil
 }
 
+// buildVersion trusts the stamp of a release first, then what the go command knows.
 func buildVersion() string {
-	info, ok := debug.ReadBuildInfo()
-	if !ok || info.Main.Version == "" || info.Main.Version == "(devel)" {
-		return Version
+	if releaseTag != "" {
+		return strings.TrimPrefix(releaseTag, "v")
 	}
-	return strings.TrimPrefix(info.Main.Version, "v")
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return strings.TrimPrefix(info.Main.Version, "v")
+	}
+	return "0.0.0-dev"
 }
+
+// userAgent holds the version and nothing else.
+func userAgent() string { return "burst/" + buildVersion() }
