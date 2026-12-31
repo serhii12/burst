@@ -815,6 +815,20 @@ func tree(t *testing.T, dir string) string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
+// fuse is a context that looks at each check whether it is time to end.
+type fuse struct {
+	context.Context
+	stop func()
+	due  func() bool
+}
+
+func (f fuse) Err() error {
+	if f.due() {
+		f.stop()
+	}
+	return f.Context.Err()
+}
+
 // snitch cancels a context as soon as a word shows up in the output.
 type snitch struct {
 	output
@@ -921,15 +935,47 @@ func TestDemo(t *testing.T) {
 		oneProblem(t, "policy", out.String(), 4, "policy_denied", "")
 	}
 
-	for _, step := range []string{"secret_scan", "clean_job", "hostile_patch"} {
+	for _, step := range []string{"1. A key", "2. A job", "3. A hostile"} {
 		ctx, stop := context.WithCancel(t.Context())
 		out := &snitch{word: step, stop: stop}
-		code, _ := run(ctx, out, none, "--json")
-		all := records(t, out.String())
-		if last := all[len(all)-1]; step != "hostile_patch" && (code != 130 || last["event"] != "error" || last["code"] != "interrupted" || last["exit"] != 130.0) {
-			t.Errorf("stopped after %s: exit %d, %v", step, code, last)
+		if code, errs := run(ctx, out, none); code != 130 || errs == "" || strings.Contains(out.String(), "done in") {
+			t.Errorf("stopped after %q: exit %d %q\n%s", step, code, errs, out.String())
 		}
 		stop()
+	}
+	there := func(name string) bool {
+		found, _ := filepath.Glob(filepath.Join(root, "burst-demo-*", name))
+		return len(found) > 0
+	}
+	started := false
+	for step, due := range map[string]func() bool{
+		"the start":     func() bool { return there(".") },
+		"secret_scan":   func() bool { return there("wave2") },
+		"clean_job":     func() bool { return there("patch3") },
+		"hostile_patch": func() bool { started = started || there("patch3"); return started && !there(".") },
+	} {
+		started = false
+		ctx, stop := context.WithCancel(t.Context())
+		var out output
+		if code, _ := run(fuse{ctx, stop, due}, &out, none, "--json"); code != 130 {
+			t.Errorf("stopped after %s: exit %d", step, code)
+		}
+		oneProblem(t, "stopped after "+step, out.String(), 130, "interrupted", "")
+		stop()
+	}
+
+	if os.Geteuid() != 0 { // root may delete everywhere
+		clean := root
+		root = t.TempDir()
+		ctx := fuse{t.Context(), func() { os.Chmod(root, 0o500) }, func() bool { return there("patch3") }}
+		var out output
+		code := Main(ctx, Env{Args: []string{"demo", "--json"}, Stdin: strings.NewReader(""), Stdout: &out, Stderr: io.Discard, policyPath: none, demoRoot: root, getenv: func(k string) string { return env[k] }})
+		os.Chmod(root, 0o700)
+		if code != 1 {
+			t.Errorf("exit %d without a cleanup", code)
+		}
+		oneProblem(t, "no cleanup", out.String(), 1, "demo_failed", "")
+		root = clean
 	}
 
 	for name, script := range map[string]string{"no git": "", "old git": "#!/bin/sh\necho git version 2.39.5\n"} {

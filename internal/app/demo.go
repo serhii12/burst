@@ -73,24 +73,33 @@ func (a *app) demo(ctx context.Context, args []string) (int, error) {
 		return 0, demoProblem(ctx, err)
 	}
 	err = a.allowed(ctx, "demo", work)
+	var done []demoLine
 	if err == nil {
-		err = a.acts(ctx, work)
+		done, err = a.acts(ctx, work)
 	}
 	// This also runs after Ctrl-C, and a leftover is a failure of its own.
 	gone := os.RemoveAll(work)
 	if _, left := os.Lstat(work); gone == nil && !errors.Is(left, fs.ErrNotExist) {
 		gone = fmt.Errorf("%s is still there", work)
 	}
-	if err = errors.Join(err, gone); err != nil {
+	if err = errors.Join(err, gone); err == nil {
+		err = ctx.Err() // Ctrl-C can come after the last act
+	}
+	if err != nil {
 		if ctx.Err() != nil {
 			return engine.ExitInterrupted, demoProblem(ctx, err)
 		}
 		return engine.ExitJobFailed, demoProblem(ctx, err)
 	}
-	took := time.Since(start).Round(100 * time.Millisecond).Seconds()
-	a.show(demoLine{Event: "demo", Step: "done", OK: true, Seconds: max(took, 0.1), Next: "burst init"},
-		"done in %.1fs, the demo repo is deleted and nothing of yours was read or changed\nnext: burst init\n", max(took, 0.1))
-	a.closed = true
+	took := max(time.Since(start).Round(100*time.Millisecond).Seconds(), 0.1)
+	if !a.json {
+		a.printf("done in %.1fs, the demo repo is deleted and nothing of yours was read or changed\nnext: burst init\n", took)
+		return engine.ExitOK, nil
+	}
+	for _, l := range done {
+		line(a, l)
+	}
+	answer(a, demoLine{Event: "demo", Step: "done", OK: true, Seconds: took, Next: "burst init"})
 	return engine.ExitOK, nil
 }
 
@@ -99,17 +108,9 @@ func demoProblem(ctx context.Context, err error) error {
 		return err
 	}
 	if ctx.Err() != nil {
-		return &codedError{code: "interrupted", err: fmt.Errorf("demo: %w", err)}
+		return &codedError{code: interrupted, err: fmt.Errorf("demo: %w", err)}
 	}
 	return &codedError{code: "demo_failed", err: fmt.Errorf("demo: %w", err)}
-}
-
-func (a *app) show(l demoLine, format string, args ...any) {
-	if a.json {
-		line(a, l)
-		return
-	}
-	a.printf(format, args...)
 }
 
 // stage is the workspace of one demo.
@@ -118,35 +119,41 @@ type stage struct {
 	base       patch.Base
 }
 
-func (a *app) acts(ctx context.Context, work string) error {
+// acts plays the three acts. People read along, and scripts get the records from the caller once
+// everything has worked, so that a failure is always one record.
+func (a *app) acts(ctx context.Context, work string) ([]demoLine, error) {
+	tell := func(format string, args ...any) {
+		if !a.json {
+			a.printf(format, args...)
+		}
+	}
 	s := &stage{work: work, repo: filepath.Join(work, "repo")}
 	if err := s.commit(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	if !a.json {
-		a.printf("Local simulation · $0 · no account, no key, no network. Secret scan and patch quarantine run the real burst code.\n\n")
-	}
+	tell("Local simulation · $0 · no account, no key, no network. Secret scan and patch quarantine run the real burst code.\n\n")
 	found, err := s.leak(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	a.show(demoLine{Event: "demo", Step: "secret_scan", Expected: true, Blocked: true, Rule: found.Rule, Path: found.Path, Message: "secret blocked before upload"},
-		"1. A key in the tree stops the upload\n   blocked: %s (rule %s)\n\n", found.Path, found.Rule)
+	tell("1. A key in the tree stops the upload\n   blocked: %s (rule %s)\n\n", found.Path, found.Rule)
 
 	clean, err := s.job(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	a.show(demoLine{Event: "demo", Step: "clean_job", Simulated: true, CostUSD: new(0), Verdict: clean.Level, Files: []string{clean.Files[0].Path}, Applied: new(false), Message: "clean patch quarantined"},
-		"2. A job sends a patch home (the sandbox is simulated)\n   review: %s, changes %s, applied: false\n\n", clean.Level, clean.Files[0].Path)
+	tell("2. A job sends a patch home (the sandbox is simulated)\n   review: %s, changes %s, applied: false\n\n", clean.Level, clean.Files[0].Path)
 
 	hostile, err := s.attack(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	a.show(demoLine{Event: "demo", Step: "hostile_patch", Expected: true, Verdict: patch.Reject, Rule: hostile.Rule, Path: hostile.Path, Applied: new(false), Message: "hostile patch rejected"},
-		"3. A hostile patch goes after your CI\n   review: %s, adds %s (rule %s), applied: false\n\n", patch.Reject, hostile.Path, hostile.Rule)
-	return nil
+	tell("3. A hostile patch goes after your CI\n   review: %s, adds %s (rule %s), applied: false\n\n", patch.Reject, hostile.Path, hostile.Rule)
+	return []demoLine{
+		{Event: "demo", Step: "secret_scan", Expected: true, Blocked: true, Rule: found.Rule, Path: found.Path, Message: "secret blocked before upload"},
+		{Event: "demo", Step: "clean_job", Simulated: true, CostUSD: new(0), Verdict: clean.Level, Files: []string{clean.Files[0].Path}, Applied: new(false), Message: "clean patch quarantined"},
+		{Event: "demo", Step: "hostile_patch", Expected: true, Verdict: patch.Reject, Rule: hostile.Rule, Path: hostile.Path, Applied: new(false), Message: "hostile patch rejected"},
+	}, nil
 }
 
 func (s *stage) write(ctx context.Context, name, text string) error {
