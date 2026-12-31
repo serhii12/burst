@@ -184,6 +184,14 @@ func TestExecReplies(t *testing.T) {
 			t.Errorf("%s: %+v %v", tt.name, res, err)
 		}
 	}
+	providertest.RefusesLongOutput(t, a, provider.Ref{ID: "bx_aaaaaaaa"}, func(stdout string) {
+		m := base()
+		m["stdout"], m["stdoutTruncated"], m["stderrTruncated"], m["timedOut"] = stdout, false, false, false
+		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			providertest.WriteJSON(w, 200, m)
+			return true
+		}
+	})
 }
 
 func TestErrorMapping(t *testing.T) {

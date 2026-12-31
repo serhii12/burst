@@ -53,6 +53,7 @@ type claim struct {
 	// everNameless is set once a list has shown one of them without its ID. No later list
 	// and no error takes that back.
 	everNameless bool
+	calls        int // commands so far, for a new call ID each time
 }
 
 func (c *claim) spec() provider.Spec {
@@ -224,6 +225,29 @@ func (c *claim) wipe(ctx context.Context, ref provider.Ref, key string) error {
 	return nil
 }
 
+// exec sends one command as a new call.
+func (c *claim) exec(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
+	c.calls++
+	return c.h.Provider.Exec(ctx, c.ref, provider.Command{CallID: fmt.Sprintf("%s-%d", c.owner.Lease, c.calls), Script: script, Timeout: limit})
+}
+
+// overflow wants the whole output of a command at the cap. One byte more must be an error,
+// because a part of the output would pass for all of it.
+func (c *claim) overflow(ctx context.Context) error {
+	say := func(n int) (provider.ExecResult, error) {
+		return c.exec(ctx, fmt.Sprintf("head -c %d /dev/zero | tr '\\0' x", n), time.Minute)
+	}
+	res, err := say(provider.MaxExecOutput)
+	if err != nil || !res.Completed || res.Exit != 0 || !bytes.Equal(res.Stdout, bytes.Repeat([]byte("x"), provider.MaxExecOutput)) {
+		return errors.Join(fmt.Errorf("at the cap: completed=%v, exit %d, %d bytes", res.Completed, res.Exit, len(res.Stdout)), err)
+	}
+	res, err = say(provider.MaxExecOutput + 1)
+	if f, ok := errors.AsType[*provider.Fault](err); !ok || f.Kind != provider.FaultTerminal || f.Code != "truncated" || res.Completed || len(res.Stdout) != 0 {
+		return errors.Join(fmt.Errorf("one byte over the cap: completed=%v, %d bytes", res.Completed, len(res.Stdout)), err)
+	}
+	return nil
+}
+
 // Conformance checks the contract of the provider Seam.
 func Conformance(t *testing.T, h Harness) {
 	p, ctx := h.Provider, t.Context()
@@ -268,19 +292,18 @@ func Conformance(t *testing.T, h Harness) {
 	if err := c.boot(ready); err != nil {
 		t.Fatalf("boot: %v", err)
 	}
-	owner, ref := c.owner, c.ref
-	var seq atomic.Int64
 	run := func(script string) provider.ExecResult {
 		t.Helper()
-		res, err := p.Exec(ctx, ref, provider.Command{CallID: fmt.Sprintf("%s-%d", owner.Lease, seq.Add(1)), Script: script, Timeout: 60 * time.Second})
+		res, err := c.exec(ctx, script, time.Minute)
 		if err != nil || !res.Completed {
 			t.Fatalf("exec %.60q: %+v %v", script, res, err)
 		}
 		return res
 	}
-	if ref.WorkDir == "" {
-		ref.WorkDir = strings.TrimSpace(string(run(`printf %s "$HOME/burst"`).Stdout))
+	if c.ref.WorkDir == "" {
+		c.ref.WorkDir = strings.TrimSpace(string(run(`printf %s "$HOME/burst"`).Stdout))
 	}
+	owner, ref := c.owner, c.ref
 	run("mkdir -p '" + ref.WorkDir + "'")
 
 	t.Run("List", func(t *testing.T) {
@@ -300,9 +323,6 @@ func Conformance(t *testing.T, h Harness) {
 		count := "echo x >> '" + ref.WorkDir + "/count'; wc -l < '" + ref.WorkDir + "/count' | tr -d ' '"
 		if a, b := run(count), run(count); string(a.Stdout) != "1\n" || string(b.Stdout) != "2\n" {
 			t.Errorf("counts %q %q", a.Stdout, b.Stdout)
-		}
-		if res := run(fmt.Sprintf("head -c %d /dev/zero | tr '\\0' x", provider.MaxExecOutput)); len(res.Stdout) != provider.MaxExecOutput {
-			t.Errorf("large output has %d bytes", len(res.Stdout))
 		}
 		if res := run(`printf '%s' 'it'\''s "q" $HOME \ ü'`); string(res.Stdout) != `it's "q" $HOME \ ü` {
 			t.Errorf("quoting: %q", res.Stdout)
@@ -359,6 +379,16 @@ nohup $s sh -c "sleep 1; echo alive > $1" </dev/null >/dev/null 2>&1 &' x '` + f
 			}
 		}
 	})
+	for _, claims := range []struct {
+		name string
+		hold func(context.Context) error
+	}{{"ExecOverflow", c.overflow}} {
+		t.Run(claims.name, func(t *testing.T) {
+			if err := claims.hold(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 	t.Run("Cancel", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)
 		cancel()
@@ -432,6 +462,17 @@ func ProvesNothing(t *testing.T, p provider.Provider, ref provider.Ref, code, go
 				t.Errorf("create, HTTP %d %.80s: %+v %+v", status, body, obs, f)
 			}
 		}
+	}
+}
+
+// RefusesLongOutput wants an error for one byte over the cap that the cloud itself doesn't
+// call cut. answer sends a reply with that output.
+func RefusesLongOutput(t *testing.T, p provider.Provider, ref provider.Ref, answer func(stdout string)) {
+	t.Helper()
+	answer(strings.Repeat("x", provider.MaxExecOutput+1))
+	res, err := p.Exec(t.Context(), ref, provider.Command{CallID: "l-1", Script: "x", Timeout: time.Second})
+	if f := provider.AsFault(err); f == nil || f.Kind != provider.FaultTerminal || f.Code != "truncated" || res.Completed || len(res.Stdout) != 0 {
+		t.Errorf("completed=%v, %d bytes, %v", res.Completed, len(res.Stdout), err)
 	}
 }
 

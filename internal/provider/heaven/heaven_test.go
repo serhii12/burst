@@ -157,6 +157,18 @@ func TestExecReplies(t *testing.T) {
 			}
 		})
 	}
+	for _, encoding := range []string{"utf-8", "base64"} {
+		providertest.RefusesLongOutput(t, a, provider.Ref{ID: "sb-1"}, func(stdout string) {
+			size := len(stdout)
+			if encoding == "base64" {
+				stdout = enc([]byte(stdout))
+			}
+			c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+				providertest.WriteJSON(w, 200, map[string]any{"state": "finished", "exit_code": 0, "encoding": encoding, "stdout": stdout, "stdout_bytes": size, "truncated": false})
+				return true
+			}
+		})
+	}
 	n := len(c.Requests("", ""))
 	if _, err := a.Exec(t.Context(), provider.Ref{ID: "x"}, provider.Command{CallID: "l-1", Script: strings.Repeat("x", maxScript+1), Timeout: time.Second}); err == nil || len(c.Requests("", "")) != n {
 		t.Errorf("a script above 64 KiB was sent (%v)", err)

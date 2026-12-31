@@ -1,7 +1,9 @@
 package providertest
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"os"
@@ -27,6 +29,72 @@ func TestFakeConforms(t *testing.T) {
 				}
 			}
 			Conformance(t, Harness{Provider: f, Keys: TestKeyring(t), Pool: provider.NewPoolID()})
+		})
+	}
+}
+
+// dishonest is a cloud whose commands don't end as they should.
+type dishonest struct {
+	*Fake
+	exec func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error)
+}
+
+func (d *dishonest) Exec(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+	return d.exec(ctx, ref, cmd)
+}
+
+// guestClaim returns a claim on a ready sandbox with a real shell. twist gets the honest Fake
+// and returns how the cloud runs commands instead, or nil.
+func guestClaim(t *testing.T, twist func(f *Fake) func(context.Context, provider.Ref, provider.Command) (provider.ExecResult, error)) *claim {
+	t.Helper()
+	f := NewFake("a")
+	f.NewGuest = func(string) Guest { return NewShellGuest(t) }
+	c := newClaim(t, f)
+	if err := errors.Join(c.create(t.Context()), c.boot(t.Context())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.exec(t.Context(), "mkdir -p '"+c.ref.WorkDir+"'", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if twist != nil {
+		c.h.Provider = &dishonest{f, twist(f)}
+	}
+	return c
+}
+
+// TestADishonestCloudFailsTheSuite: each claim holds for the Fake, and breaks for a cloud that
+// tells the one lie it is there for.
+func TestADishonestCloudFailsTheSuite(t *testing.T) {
+	type runs = func(context.Context, provider.Ref, provider.Command) (provider.ExecResult, error)
+	for name, tt := range map[string]struct {
+		hold  func(*claim) func(context.Context) error
+		twist func(f *Fake) runs // nil for an honest cloud
+		want  string             // a part of the complaint
+	}{
+		"overflow": {func(c *claim) func(context.Context) error { return c.overflow }, nil, ""},
+		"overflow, clipping": {func(c *claim) func(context.Context) error { return c.overflow }, func(f *Fake) runs {
+			return func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+				res, err := f.Exec(ctx, ref, cmd)
+				if overCap(err) { // the cloud keeps quiet about the rest
+					return provider.ExecResult{Completed: true, Stdout: bytes.Repeat([]byte("x"), provider.MaxExecOutput)}, nil
+				}
+				return res, err
+			}
+		}, "one byte over the cap"},
+		"overflow, clipping early": {func(c *claim) func(context.Context) error { return c.overflow }, func(f *Fake) runs {
+			return func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+				res, err := f.Exec(ctx, ref, cmd)
+				res.Stdout = res.Stdout[:len(res.Stdout)/2]
+				return res, err
+			}
+		}, "at the cap"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.hold(guestClaim(t, tt.twist))(t.Context())
+			if (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("%v, want %q", err, tt.want)
+			}
 		})
 	}
 }

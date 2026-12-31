@@ -179,6 +179,12 @@ func TestErrorEnvelopes(t *testing.T) {
 	if f := provider.AsFault(exec()); f == nil || f.Kind != provider.FaultTerminal {
 		t.Errorf("truncated: %+v", f)
 	}
+	providertest.RefusesLongOutput(t, a, provider.Ref{ID: "i"}, func(stdout string) {
+		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			providertest.WriteJSON(w, 200, map[string]any{"exit_code": 0, "stdout": stdout, "stderr": "", "truncated": false})
+			return true
+		}
+	})
 }
 
 func TestListIsStreamedAndMustBeComplete(t *testing.T) {
