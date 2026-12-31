@@ -31,7 +31,7 @@ go test -race -count=1 ./...
 | Cross-OS check                           | `GOOS=linux GOARCH=amd64 go vet ./...` and `GOOS=linux GOARCH=arm64 go vet ./...`                       |
 | Dependency check                         | `test "$(go list -m all \| wc -l)" -eq 1`                                                               |
 | You changed `internal/patch`             | `go test -fuzz=FuzzInspect -fuzztime=30s ./internal/patch`                                              |
-| You changed a provider Adapter (paid)    | `go test -tags live -v ./internal/provider/providertest` (against a disposable test account only)       |
+| You changed a provider Adapter (paid)    | `make live BURST_LIVE_CONFIG=FILE` (against a disposable test account only)                             |
 
 ## Rules
 

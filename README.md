@@ -10,7 +10,7 @@ One static Go binary. No daemon, no open port, no vendor CLI, and zero third-par
   <a href="https://scorecard.dev/viewer/?uri=github.com/serhii12/burst"><img src="https://api.scorecard.dev/projects/github.com/serhii12/burst/badge" alt="OpenSSF Scorecard"></a>
 </p>
 
-**Contents:** [What you can count on](#what-you-can-count-on) · [Quick start](#quick-start) · [Set up an account](#set-up-an-account) · [Use](#use) · [How a job moves](#how-a-job-moves) · [Patch review](#patch-review) · [The reaper](#the-reaper) · [Multi-host pools & host policy](#multi-host-pools--host-policy) · [For developers](#for-developers) · [Status](#status) · [Contributing](#contributing) · [License](#license)
+**Contents:** [What you can count on](#what-you-can-count-on) · [Quick start](#quick-start) · [Set up an account](#set-up-an-account) · [Use](#use) · [How a job moves](#how-a-job-moves) · [Patch review](#patch-review) · [The reaper](#the-reaper) · [Multi-host pools & host policy](#multi-host-pools--host-policy) · [For developers](#for-developers) · [Live checks](#live-checks-make-live) · [Contributing](#contributing) · [License](#license)
 
 ## What you can count on
 
@@ -89,7 +89,8 @@ burst run --no-patch --setup "pnpm i" -- pnpm lint       # run checks only, no p
 burst wave --shards 20 --no-patch -- ./shard.sh {i} {n}  # 20 sandboxes in parallel ({i}=1..20)
 burst wave --jobs jobs.jsonl --parallel 10               # run a list of jobs
 burst status                                             # list active and recent leases
-burst apply LEASE --check && burst apply LEASE           # verify, then apply patch locally
+burst apply LEASE --check                                # show what the patch would change
+burst apply LEASE                                        # then apply it to your tree
 burst apply LEASE --3way                                 # 3-way apply if local tree moved
 burst cancel LEASE                                       # or --wave ID, or --all
 burst collect LEASE                                      # recover a job after a local crash
@@ -107,7 +108,9 @@ Use `"command"` instead of `"argv"` for a bash line.
 
 - **Export:** sends `HEAD` plus staged and unstaged changes to tracked files. Pass `--include PATH` for untracked files.
 - **Per-job env:** `--env-file PATH` sends variables made for that job only. `burst` refuses its own keys and personal login tokens.
-- **Output:** job stdout goes to stdout; status lines go to stderr. Pass `--json` for NDJSON events.
+- **Output:** job stdout goes to stdout; status lines go to stderr.
+- **JSON output:** `--json` prints one object per line. A run ends with a `done` record. A failure before that ends with `{"event":"error","exit":4,"code":"usage","message":"...","next":"burst run -h"}`. `next` names a `burst` command that helps. It's a hint, and no permission to spend money or to apply a patch.
+- **Coding agents:** [skills/burst/SKILL.md](skills/burst/SKILL.md) teaches an agent when to ask before it spends money or applies a patch. If you want, `npx skills add serhii12/burst` installs that skill. It doesn't install the `burst` binary.
 - **Signals:** first Ctrl-C stops the job, collects results, and deletes the VM. Second Ctrl-C aborts cleanup immediately and exits `3`.
 - **Crash recovery:** `burst collect LEASE` finishes the job, fetches logs/patches, and deletes the VM (within the 15-minute orphan window before `reap` claims it). Do not move or delete the local repo before `burst apply`, because patch verification reads unchanged files from its Git objects.
 
@@ -204,15 +207,26 @@ Read [AGENTS.md](AGENTS.md) before changing code. `internal/archtest` mechanical
 
 `internal/provider/providertest` runs one shared conformance suite against the in-memory Fake, OpenAPI-validated simulated clouds, and (under `-tags live`) real paid accounts.
 
-## Status
+## Live checks (`make live`)
 
-All unit, race, fuzz, architecture, and simulated-cloud contract tests pass on macOS (CI runs them on both Ubuntu and macOS). **No paid cloud account has been called live yet.** Before relying on unattended waves, run `make live` on a disposable test account to verify:
+CI runs the unit, race, and architecture tests on macOS and Linux, and a fuzz run on Linux. Each Adapter also passes one shared conformance suite against a simulated cloud, whose requests and replies are checked against the pinned OpenAPI document of the vendor (Agent37 publishes none, so its rules come from its docs).
 
-- Detached jobs survive the end of `Exec` on each cloud (covered by `make live`).
-- Stock Heaven images include a non-root user (otherwise set `guest_user` or use a custom snapshot).
-- `ubuntu` can access Docker on `agent37-ubuntu` when using `wait_docker`.
-- Boat always returns `holdsCreatorLogins` on your plan (missing field fails closed and deletes the VM).
-- Unpublished provider request limits on Heaven and Agent37.
+`make live` runs that same suite on real accounts and never takes a cached result. Run it on a disposable project with a spending cap before your first unattended wave:
+
+```bash
+make live BURST_LIVE_CONFIG=~/.config/burst/config.json   # paid: one small VM per profile
+```
+
+On each cloud in your config it checks that:
+
+- a detached job survives the end of `Exec`, and a command over its time limit stops together with its children
+- output comes home byte for byte, and output over the cap is an error
+- the isolation holds: Boat's `holdsCreatorLogins` and network rules and InstaBox's `vault` and network policy are read back, and a profile that closes the network can't reach the metadata address or a public one
+- files, ownership labels, lists, and the proven deletion of the VM work under the real request limits of the cloud
+
+Then run one `burst run --profile NAME -- true` per profile. It also proves the guest user and, with `wait_docker`, Docker.
+
+The [verification table](docs/providers.md#verification-status) shows the state of each cloud.
 
 ## Contributing
 
