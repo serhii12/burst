@@ -531,6 +531,21 @@ func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
 		{"no patch", []string{"apply", open.ID, "--json"}, nil, 4, "not_found", "burst status"},
 		{"no config", []string{"status", "--json", "--config", none}, nil, 4, "config", "burst doctor"},
 		{"unknown profile", run("--json", "--profile", "zz", "--", "x"), nil, 4, "config", "burst doctor"},
+		{"a key as the ttl", run("--json", "--ttl", providertest.Key, "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"a key as the ttl for a person", run("--ttl="+providertest.Key, "--", "x"), nil, 4, "", ""},
+		{"a key as a number", run("--json", "--attempts", providertest.Key, "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"a key as a flag", run("--json", "--"+providertest.Key, "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"a key as a command", []string{providertest.Key, "--json"}, nil, 4, "unknown_command", "burst help"},
+		{"a key as a topic", []string{"print", providertest.Key, "--json"}, nil, 4, "usage", "burst help"},
+		{"a key as the profile", run("--json", "--profile", providertest.Key, "--", "x"), nil, 4, "config", "burst doctor"},
+		{"a key as the profile for a person", run("--profile", providertest.Key, "--", "x"), nil, 4, "", ""},
+		{"a key as the name", run("--json", "--name", providertest.Key, "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"a key as the name and in the job", run("--json", "--name", providertest.Key, "--", "echo", providertest.Key), nil, 4, "usage", "burst run -h"},
+		{"a key in the name of a bad job", run("--json", "--name", "x"+providertest.Key, "--ttl", "10m", "--timeout", "9m", "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"a key as the lease", []string{"status", providertest.Key, "--json"}, nil, 4, "not_found", "burst status"},
+		{"a key as the wave", []string{"cancel", "--wave", providertest.Key, "--json"}, nil, 4, "not_found", "burst status"},
+		{"a key as the config", []string{"status", "--json", "--config", filepath.Join(h.home, providertest.Key)}, nil, 4, "config", "burst doctor"},
+		{"a key as the repo", []string{"run", "--json", "--repo", filepath.Join(h.home, providertest.Key), "--", "x"}, nil, 4, "export", ""},
 		{"no repo", []string{"run", "--json", "--repo", h.home, "--", "x"}, nil, 4, "export", ""},
 		{"a secret in the tree", run("--json", "--", "true"), secret, 4, "export", ""},
 		{"too large after the export", run("--json", "--", "true"), small, 4, "export", ""},
@@ -546,6 +561,9 @@ func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
 			code, out, errs := h.run(tt.args...)
 			if code != tt.exit || !strings.HasPrefix(errs, "burst: ") && !strings.Contains(errs, "\nburst: ") {
 				t.Errorf("exit %d\n%s", code, errs)
+			}
+			if strings.Contains(out+errs, providertest.Key) {
+				t.Errorf("the key is in %q or %q", out, errs)
 			}
 			all := records(t, out)
 			if tt.code == "" {
@@ -578,8 +596,21 @@ func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
 			safeNext(t, grammar, next)
 		})
 	}
+	if code, out, errs := h.run("doctor", "--config", filepath.Join(h.home, providertest.Key)); code != 4 || strings.Contains(out+errs, providertest.Key) {
+		t.Errorf("doctor: %d %q %q", code, out, errs)
+	}
 	if code, out, errs := h.run("run", "--json", "-h"); code != 0 || out != "" || !strings.Contains(errs, "-parallel") && !strings.Contains(errs, "-attempts") {
 		t.Errorf("help is no failure: %d %q", code, out)
+	}
+}
+
+// TestAKeyIsHiddenInEachSpelling: one key can start with another one, and an error can quote it.
+func TestAKeyIsHiddenInEachSpelling(t *testing.T) {
+	short, long := `sk"0123456789\abcdef`, `sk"0123456789\abcdef-long`
+	a := &app{}
+	a.remember([]fsx.Secret{fsx.NewSecret(short), fsx.NewSecret(long)})
+	if got := a.hide(fmt.Sprintf("%s %q %s %q", short, short, long, long)); got != `[redacted] "[redacted]" [redacted] "[redacted]"` {
+		t.Errorf("%q", got)
 	}
 }
 

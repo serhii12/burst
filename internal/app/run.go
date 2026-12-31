@@ -255,9 +255,13 @@ func (a *app) plan(ctx context.Context, j jobFlags, rd ready, tasks func(engine.
 	if err != nil {
 		return nil, 0, err
 	}
-	for _, t := range all {
+	for i, t := range all {
 		if err := a.checkTask(t, ttl, rd.keys); err != nil {
-			return nil, 0, fmt.Errorf("job %q: %w", t.Name, err)
+			name := strconv.Quote(t.Name)
+			if _, hit := source.HoldsToken(t.Name, rd.keys.all()); hit {
+				name = strconv.Itoa(i + 1)
+			}
+			return nil, 0, fmt.Errorf("job %s: %w", name, err)
 		}
 	}
 	return all, ttl, nil
@@ -324,9 +328,9 @@ func (a *app) checkTask(t engine.Task, ttl time.Duration, keys secrets) error {
 			return err
 		}
 	}
-	text := strings.Join(append([]string{t.Job.Command, t.Job.Setup}, t.Job.Argv...), "\n")
+	text := strings.Join(append([]string{t.Name, t.Job.Command, t.Job.Setup}, t.Job.Argv...), "\n")
 	if rule, hit := source.HoldsToken(text, keys.all()); hit {
-		return fmt.Errorf("the command line holds a secret (%s), use --env-file", rule)
+		return fmt.Errorf("the name or the command line holds a secret (%s), use --env-file", rule)
 	}
 	return nil
 }

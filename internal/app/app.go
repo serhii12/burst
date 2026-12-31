@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/serhii12/burst/internal/engine"
+	"github.com/serhii12/burst/internal/fsx"
 	"github.com/serhii12/burst/internal/lease"
 	"github.com/serhii12/burst/internal/patch"
 	"github.com/serhii12/burst/internal/provider"
@@ -55,6 +57,8 @@ type app struct {
 
 	mu     sync.Mutex // guards the two writers and closed
 	closed bool       // the last JSON record is out
+
+	hidden []string // the keys in each spelling, the longest first
 }
 
 const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up.
@@ -144,7 +148,7 @@ func Main(ctx context.Context, env Env) int {
 	cmd, ok := commands[name]
 	if !ok {
 		a.json = wantsJSON(nil, env.Args)
-		return a.fail(name, 0, &usageError{&codedError{code: "unknown_command", next: "burst help", err: fmt.Errorf("unknown command %q, run: burst help", name)}})
+		return a.fail(name, 0, &usageError{&codedError{code: "unknown_command", next: "burst help", err: errors.New("unknown command, run: burst help")}})
 	}
 	code, err := cmd(ctx, args)
 	switch {
@@ -159,7 +163,9 @@ func Main(ctx context.Context, env Env) int {
 // fail reports the error of a command and returns the exit code. A program that reads JSON hears
 // of it in the last record, which is this one unless the command has written its own.
 func (a *app) fail(command string, code int, err error) int {
-	a.errorf("%v", err)
+	a.recall()
+	text := a.hide(engine.Printable(err.Error()))
+	a.errorf("%s", text)
 	if _, ok := errors.AsType[*usageError](err); ok {
 		code = engine.ExitUsage
 	}
@@ -169,7 +175,7 @@ func (a *app) fail(command string, code int, err error) int {
 	a.mu.Unlock()
 	if !silent {
 		word, next := explain(command, code, err)
-		last(a, errorLine{Event: "error", Exit: code, Code: word, Message: summarize(err), Next: next})
+		last(a, errorLine{Event: "error", Exit: code, Code: word, Message: summarize(errors.New(text)), Next: next})
 	}
 	return code
 }
@@ -223,7 +229,46 @@ func summarize(err error) string {
 func (a *app) errorf(format string, args ...any) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	fmt.Fprintf(a.Stderr, "burst: %s\n", engine.Printable(fmt.Sprintf(format, args...)))
+	fmt.Fprintf(a.Stderr, "burst: %s\n", a.hide(engine.Printable(fmt.Sprintf(format, args...))))
+}
+
+// remember makes hide know more keys.
+func (a *app) remember(keys []fsx.Secret) {
+	for _, k := range keys {
+		quoted := strconv.Quote(k.Reveal()) // an error often quotes what was typed
+		a.hidden = append(a.hidden, k.Reveal(), quoted[1:len(quoted)-1])
+	}
+	slices.SortFunc(a.hidden, func(x, y string) int { return len(y) - len(x) })
+}
+
+// recall remembers the keys of the config, because a command can fail before it loads them. A
+// config with a mistake still names them.
+func (a *app) recall() {
+	for _, at := range slices.Compact([]string{a.config, a.configPath()}) {
+		path, err := filepath.Abs(at)
+		if at == "" || err != nil {
+			continue
+		}
+		c, _ := loadConfig(path, runsJobs)
+		c.dir = filepath.Dir(path)
+		files := slices.Collect(maps.Values(c.ReapKeys.Files))
+		for _, account := range c.Accounts {
+			files = append(files, account.KeyFile)
+		}
+		for _, file := range files {
+			if k, err := c.secret(file); err == nil {
+				a.remember([]fsx.Secret{k})
+			}
+		}
+	}
+}
+
+// hide takes the known keys out of text. A user can type one where burst wants something else.
+func (a *app) hide(text string) string {
+	for _, key := range a.hidden {
+		text = strings.ReplaceAll(text, key, fsx.Secret{}.String())
+	}
+	return text
 }
 
 func (a *app) printf(format string, args ...any) {
@@ -325,18 +370,37 @@ func parse(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 			break
 		}
 	}
+	out, total := f.Output(), len(args)
+	f.SetOutput(io.Discard) // the flag package repeats what was typed, and that can be a key
+	defer f.SetOutput(out)
 	for len(args) > 0 {
 		if err := f.Parse(args); err != nil {
+			f.SetOutput(out)
+			f.Usage()
 			if errors.Is(err, flag.ErrHelp) {
 				return nil, nil, err
 			}
-			return nil, nil, &usageError{coded(codeUsage, "", err)}
+			return nil, nil, badFlag(f, total-f.NArg(), err)
 		}
 		if args = f.Args(); len(args) > 0 {
 			pos, args = append(pos, args[0]), args[1:]
 		}
 	}
 	return pos, tail, nil
+}
+
+// badFlag names a flag only when the command has it. Of anything else it tells the place, at.
+func badFlag(f *flag.FlagSet, at int, err error) error {
+	text, known := err.Error(), ""
+	f.VisitAll(func(x *flag.Flag) {
+		if strings.Contains(text, " -"+x.Name+": ") || strings.HasSuffix(text, ": -"+x.Name) {
+			known = x.Name
+		}
+	})
+	if known != "" {
+		return badUsage("--%s needs a valid value", known)
+	}
+	return badUsage("argument %d is no flag of this command", at)
 }
 
 // list is a flag that may be given many times.
@@ -423,6 +487,7 @@ func (a *app) start(ctx context.Context, size provider.Size, u use) (ready, erro
 // assemble builds the engine. Commands that run jobs refuse a partial one.
 func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) (ready, error) {
 	keys, ring, partial, err := c.loadSecrets()
+	a.remember(keys.all())
 	if err != nil {
 		return ready{}, &usageError{err}
 	}

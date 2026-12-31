@@ -86,7 +86,7 @@ func (a *app) print(ctx context.Context, args []string) (int, error) {
 	}
 	text, ok := map[string]string{"cron": cronFile, "cron-reaper": cronReaperFile, "reaper-config": reaperConfig, "launchd": launchdFile, "systemd": systemdFile, "config-example": exampleConfig}[args[0]]
 	if !ok {
-		return 0, badUsage("burst print doesn't know %q", args[0])
+		return 0, badUsage("burst print doesn't know this topic, run: burst help")
 	}
 	_, err := fmt.Fprint(a.Stdout, text)
 	return engine.ExitOK, err
@@ -226,7 +226,7 @@ func (v *visit) say(level, name, format string, args ...any) {
 // advise also names the command that helps. The text for a person says so already.
 func (v *visit) advise(level, name, next, format string, args ...any) {
 	v.bad = v.bad || level == "fail"
-	c := check{Name: name, Level: level, Detail: engine.Printable(fmt.Sprintf(format, args...)), Next: next}
+	c := check{Name: name, Level: level, Detail: v.a.hide(engine.Printable(fmt.Sprintf(format, args...))), Next: next}
 	if v.a.json {
 		last(v.a, c)
 	} else {
@@ -260,6 +260,9 @@ func (a *app) doctor(ctx context.Context, args []string) (int, error) {
 		v.judge("git", err, "2.40 or newer")
 	}
 	rd, err := a.startDefault(ctx, u)
+	if err != nil {
+		a.recall()
+	}
 	v.judge("config", err, "%s is private and valid", a.config)
 	if err != nil {
 		return engine.ExitUsage, nil

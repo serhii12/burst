@@ -40,7 +40,7 @@ func parseDuration(s string) (time.Duration, error) {
 	}
 	v, err := time.ParseDuration(text)
 	if err != nil || v < 0 || v > 10*365*24*time.Hour/unit {
-		return 0, fmt.Errorf("%q is not a valid duration", s)
+		return 0, errors.New("not a valid duration, want one such as 45m") // without s, which can be a key
 	}
 	return v * unit, nil
 }
