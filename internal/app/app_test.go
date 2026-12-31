@@ -593,19 +593,22 @@ func TestAnEarlyInterruptIsNoDenial(t *testing.T) {
 	}
 }
 
-// TestAResultAndAnErrorDontRace needs the race detector to fail.
+// TestAResultAndAnErrorDontRace needs the race detector to fail. Only some orders of the two show
+// a race, so it tries many.
 func TestAResultAndAnErrorDontRace(t *testing.T) {
 	t.Parallel()
-	var out output
-	a := &app{Env: Env{Stdout: &out, Stderr: io.Discard}, json: true}
-	v := &visit{a: a}
-	var both sync.WaitGroup
-	both.Go(func() { v.say("ok", "x", "y") })
-	both.Go(func() { a.fail("doctor", 1, errors.New("x")) })
-	both.Wait()
-	before := out.String()
-	if a.fail("doctor", 1, errors.New("x")); out.String() != before {
-		t.Errorf("an error record follows the result: %q", out.String())
+	for range 200 {
+		var out output
+		a := &app{Env: Env{Stdout: &out, Stderr: io.Discard}, json: true}
+		v := &visit{a: a}
+		var both sync.WaitGroup
+		both.Go(func() { a.fail("doctor", 1, errors.New("x")) })
+		both.Go(func() { v.say("ok", "x", "y") })
+		both.Wait()
+		before := out.String()
+		if a.fail("doctor", 1, errors.New("x")); out.String() != before {
+			t.Fatalf("an error record follows the result: %q", out.String())
+		}
 	}
 }
 
