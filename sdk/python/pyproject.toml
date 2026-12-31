@@ -1,0 +1,22 @@
+# scripts/wheels.py reads this file and makes one wheel for each platform, with the binary in
+# it. There is no build backend and no sdist, because a package without a binary can't work.
+[project]
+name = "burst-sandbox"
+version = "0.0.0"
+description = "Run jobs in throwaway cloud sandboxes and always clean up. The burst command with typed methods."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/serhii12/burst"
+
+[project.scripts]
+burst-sandbox = "burst_sandbox.__main__:main"
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+mypy_path = "src"
+files = ["src", "tests", "scripts"]

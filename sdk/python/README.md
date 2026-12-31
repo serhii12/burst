@@ -1,0 +1,44 @@
+# burst-sandbox
+
+Run a job in a throwaway cloud sandbox and always clean up. This package brings the [`burst`](https://github.com/serhii12/burst) binary and typed methods for it, for threads and for asyncio. It has no dependency.
+
+```python
+from burst_sandbox import Burst
+
+b = Burst()
+got = b.run(["pytest", "-q"], timeout="10m", on_event=lambda e: print(e.get("text", ""), end="") if e["event"] == "log" else None)
+
+if got.debt:
+    b.reap()  # a sandbox may still exist and cost money
+if got.result and "patch" in got.result:
+    b.apply(got.result["lease"], check=True)
+```
+
+```python
+from burst_sandbox import AsyncBurst
+
+async with asyncio.timeout(600):  # the sandbox is gone before TimeoutError is raised
+    got = await AsyncBurst().run(["pytest", "-q"])
+```
+
+You need Python 3.11 or newer, Git 2.40 or newer, macOS or Linux, and a config. `uvx burst-sandbox init` makes one, and the [README of burst](https://github.com/serhii12/burst#readme) explains it.
+
+| Method | Returns, next to `exit`, `debt` and `problem` |
+|---|---|
+| `run(command, ...)` | `result`, `wave` |
+| `wave(jobs, ...)` or `wave(shards=, command=, ...)` | `results`, `wave` |
+| `collect(lease, ...)` | `result`, `wave` |
+| `status(lease)` or `status(wave=)` | `leases` |
+| `cancel(lease)`, `cancel(wave=)` or `cancel(all=True)` | |
+| `apply(lease, ...)` | `verdict` |
+| `reap(...)` | `report` |
+| `doctor(...)` | `checks` |
+
+- **An exit code is an answer.** A job that fails gives `exit=1`, and nothing is raised. `problem` says why the command itself failed, with a `code` from a closed list and a `next` command that helps.
+- **`debt=True` means money.** A sandbox may still exist. `reap` deletes it.
+- **A `BurstError` is a failure of the SDK:** a wrong argument, no binary, a broken stream, or an `on_event` that raised. It still has `exit`, `debt` and `results`.
+- **Stop a call** of `Burst` from another thread with a `Stop`: `stop()` stops the jobs, brings their work home, and deletes the sandboxes, and `abort()` gives up on that too. For `AsyncBurst`, cancel the task, and cancel it again to give up. When a sandbox may still exist after that, you get a `BurstError` with `debt=True` in place of `CancelledError`. The SDK never kills `burst`, because then nobody deletes the sandboxes.
+- **Ctrl-C:** while a call of `Burst` runs in the main thread, a `SIGINT` or `SIGTERM` stops its jobs, and your process lives on. With `handle_signals=False`, `KeyboardInterrupt` is raised as always, but after the cleanup. `AsyncBurst` leaves the signals to your loop. `asyncio.run` turns a Ctrl-C into a cancel. For a `SIGTERM`, call `loop.add_signal_handler(signal.SIGTERM, task.cancel)`.
+- **A slow `on_event`** gets a queue of 4096 events or 16 MiB. After that the jobs are stopped.
+
+The records have the types of [schemas/v1.json](https://github.com/serhii12/burst/blob/main/schemas/v1.json).

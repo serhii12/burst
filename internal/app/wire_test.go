@@ -1068,6 +1068,7 @@ const madeFrom = `Made from schemas/v1.json by "BURST_UPDATE=1 go test ./interna
 func TestSDKRecords(t *testing.T) {
 	d := readSchema(t)
 	golden(t, "../../sdk/typescript/src/records.gen.ts", []byte(typescript(d)))
+	golden(t, "../../sdk/python/src/burst_sandbox/_records.py", []byte(python(d)))
 }
 
 func words(raw []json.RawMessage) []string {
@@ -1152,4 +1153,77 @@ func quoted(list []string) string {
 		out = append(out, strconv.Quote(s))
 	}
 	return strings.Join(out, ", ")
+}
+
+// python prints each definition after the ones that it needs, because a class can't name a
+// later one.
+func python(d *schema) string {
+	var b strings.Builder
+	var typed func(s *schema) string
+	typed = func(s *schema) string {
+		switch {
+		case s.Ref != "":
+			name, _ := d.resolve(s.Ref)
+			return name
+		case s.Const != nil:
+			return "Literal[" + string(s.Const) + "]"
+		case s.Enum != nil:
+			return "Literal[" + strings.Join(words(s.Enum), ", ") + "]"
+		case s.Type == "array":
+			return "list[" + typed(s.Items) + "]"
+		}
+		return map[string]string{"string": "str", "integer": "int", "boolean": "bool"}[s.Type]
+	}
+	done := map[string]bool{}
+	var print func(name string)
+	print = func(name string) {
+		s := d.Defs.get(name)
+		if done[name] {
+			return
+		}
+		done[name] = true
+		for _, p := range s.Properties {
+			for x := p.s; x != nil; x = x.Items {
+				if x.Ref != "" {
+					need, _ := d.resolve(x.Ref)
+					print(need)
+				}
+			}
+		}
+		if s.Type != "object" {
+			fmt.Fprintf(&b, "\n# %s\n", s.Description)
+			choices := words(s.Enum)
+			for _, form := range s.OneOf {
+				choices = append(choices, string(form.Const))
+			}
+			fmt.Fprintf(&b, "%s = Literal[\n    %s,\n]\n", name, strings.Join(choices, ",\n    "))
+			return
+		}
+		fmt.Fprintf(&b, "\n\nclass %s(TypedDict):\n    \"\"\"%s\"\"\"\n\n", name, s.Description)
+		for _, p := range s.Properties {
+			if p.s.Description != "" {
+				fmt.Fprintf(&b, "    # %s\n", p.s.Description)
+			}
+			kind := typed(p.s)
+			if !slices.Contains(s.Required, p.name) {
+				kind = "NotRequired[" + kind + "]"
+			}
+			fmt.Fprintf(&b, "    %s: %s\n", p.name, kind)
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b, "# %s\n\nfrom typing import Final, Literal, NotRequired, TypedDict\n", madeFrom)
+	for _, m := range d.Defs {
+		print(m.name)
+	}
+	var names []string
+	var required strings.Builder
+	for _, form := range d.OneOf {
+		name, s := d.resolve(form.Ref)
+		names = append(names, name)
+		fmt.Fprintf(&required, "    %q: (%s),\n", name, quoted(s.Required))
+	}
+	fmt.Fprintf(&b, "\n# %s\nWireRecord = (\n    %s\n)\n", d.Description, strings.Join(names, "\n    | "))
+	fmt.Fprintf(&b, "\n# The fields that each record always has.\nREQUIRED: Final[dict[str, tuple[str, ...]]] = {\n%s}\n", required.String())
+	return b.String()
 }

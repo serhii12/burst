@@ -25,5 +25,5 @@ If you are a coding agent, read these in order:
 - `internal/patch/`: stage-1 grammar validator, throwaway-index inspection, policy checks, and manual apply
 - `internal/httpx/`: pacing, retry/uncertainty reducer, strict duplicate-key JSON verification, and pagination guards
 - `internal/fsx/`, `internal/gitx/`: atomic filesystem/lock primitives and Git wrappers
-- `sdk/typescript/`: thin TypeScript SDK that bundles the binary and types every `--json` record
+- `sdk/typescript/`, `sdk/python/`: thin SDKs that bundle the binary and type every `--json` record (sync and asyncio in Python)
 - `internal/archtest/`: AST + `go/types` mechanical enforcement of DAG, zero-dep, typing, and comment rules

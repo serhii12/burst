@@ -20,3 +20,12 @@ updates:
     groups:
       typescript-sdk:
         patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /sdk/python
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      python-sdk:
+        patterns: ["*"]

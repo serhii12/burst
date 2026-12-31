@@ -63,8 +63,8 @@ jobs:
       fail-fast: false
       matrix:
         include: # the oldest version that each SDK takes, and a new one
-          - { os: ubuntu-latest, node: "22.x" }
-          - { os: macos-latest, node: "26.x" }
+          - { os: ubuntu-latest, node: "22.x", python: "3.11" }
+          - { os: macos-latest, node: "26.x", python: "3.15" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -80,6 +80,10 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
       - name: Build the binaries that the SDKs are tested with
         run: |
           go build -o "$RUNNER_TEMP/burst" ./cmd/burst
@@ -93,6 +97,21 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm run check
           npm test
+
+      - name: Python dev tools, outside of the checkout
+        run: |
+          python -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install --quiet --require-hashes --only-binary :all: -r sdk/python/requirements-dev.txt
+
+      - name: Check the schema with an independent validator
+        run: |
+          "$RUNNER_TEMP/tools/bin/python" schemas/check.py
+
+      - name: Python SDK (types, tests, wheels)
+        working-directory: sdk/python
+        run: |
+          "$RUNNER_TEMP/tools/bin/mypy"
+          python -m unittest discover -s tests
 
   secrets:
     runs-on: ubuntu-latest

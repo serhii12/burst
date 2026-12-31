@@ -188,10 +188,11 @@ make dist     # static binaries for darwin/arm64, linux/amd64, linux/arm64
 make live BURST_LIVE_CONFIG=~/.config/burst/config.json   # paid live check (1 VM/profile)
 ```
 
-`sdk/typescript` is a thin SDK over the binary. It has no runtime dependency, and its tests run the real `burst` and one with a cloud in memory:
+`sdk/typescript` and `sdk/python` are thin SDKs over the binary. They have no runtime dependency, and their tests run the real `burst` and one with a cloud in memory. Neither is published yet:
 
 ```bash
-cd sdk/typescript && npm ci --ignore-scripts && npm run check && npm test
+(cd sdk/typescript && npm ci --ignore-scripts && npm run check && npm test)
+(cd sdk/python && python3 -m unittest discover -s tests)
 ```
 
 Read [AGENTS.md](AGENTS.md) before changing code. `internal/archtest` mechanically enforces the import DAG, zero third-party deps, strict typing, zero globals/`init()`, context propagation, and comment hygiene.

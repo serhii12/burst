@@ -42,6 +42,7 @@ The most common defect here is fixing only the one provider, mode, or OS you tes
 - **Provider changes:** when touching the `Provider` Seam, pagination, JSON decoding, fault mapping, or owner labels, check **all four Adapters** (`boat`, `heaven`, `instabox`, `agent37`), `fake`, `providertest.Conformance`, and `docs/providers.md`.
 - **Reaper & deletion changes:** verify both **Mode A** (local leases + `burst reap`) and **Mode B** (`burst reap --stateless` with write-ahead receipts), plus `burst collect` and `burst doctor`.
 - **CLI & contract changes:** check human output, `--json` NDJSON records, exit codes (`0/1/2/3/4/130`), and `README.md`. Every record lives in `internal/app/wire.go` and in `schemas/v1.json`. `BURST_UPDATE=1 go test ./internal/app` rewrites what is made from them.
+- **SDK changes:** `sdk/typescript` and `sdk/python` keep one set of limits, rules, and argument checks, so change both. Neither may get a runtime dependency, an install script, or a `SIGKILL`: only a living `burst` deletes its sandboxes.
 - **Cross-OS changes:** check both macOS (`darwin`) and Linux (`linux/amd64`, `linux/arm64`) — especially `flock`, atomic renames, permissions, and POSIX guest scripts.
 
 ## Design Language (Deep Modules)
@@ -102,6 +103,7 @@ CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -o /dev/null ./cmd/burst
 CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -o /dev/null ./cmd/burst
 ```
 
+- When changing `sdk/`, `schemas/`, or a `--json` record, also run `npm ci --ignore-scripts && npm run check && npm test` in `sdk/typescript` and `python3 -m unittest discover -s tests` in `sdk/python`.
 - When changing `internal/patch`, also run `go test -fuzz=FuzzInspect -fuzztime=30s ./internal/patch`.
 
 ## Pull requests & commits
