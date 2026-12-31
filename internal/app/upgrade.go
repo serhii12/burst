@@ -170,7 +170,7 @@ func howToUpgrade(manager string) string {
 // them the installed binary is still the old one.
 func releaseProblem(ctx context.Context, manager string, err error) (int, error) {
 	if ctx.Err() != nil {
-		return engine.ExitInterrupted, &codedError{code: "interrupted", err: errors.New("interrupted, nothing was replaced")}
+		return engine.ExitInterrupted, &codedError{code: interrupted, err: errors.New("interrupted, nothing was replaced")}
 	}
 	next := howToUpgrade(manager)
 	if errors.Is(err, release.ErrManaged) && next != "" {

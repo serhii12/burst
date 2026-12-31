@@ -459,8 +459,7 @@ func (a *app) summary(wave string, results []engine.Result, code int) {
 		a.errorf("%s", describe(l))
 	}
 	if a.json {
-		line(a, doneLine{"done", wave, code})
-		a.closed = true
+		answer(a, doneLine{"done", wave, code})
 	} else if debt {
 		a.errorf("a sandbox may still exist and cost money. Run: burst reap")
 	}

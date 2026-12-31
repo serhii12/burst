@@ -475,6 +475,7 @@ func TestEveryEarlyFailureGivesOneRecord(t *testing.T) {
 		code, next string
 	}{
 		"unknown command":  {[]string{"fly", "--json"}, "unknown_command", "burst help"},
+		"json in front":    {[]string{"--json", "fly"}, "unknown_command", "burst help"},
 		"bad flag":         {[]string{"run", "--json", "--nope", "--", "x"}, "usage", "burst run -h"},
 		"bad flag first":   {[]string{"run", "--nope", "--json", "--", "x"}, "usage", "burst run -h"},
 		"no job":           {[]string{"run", "--json"}, "usage", "burst run -h"},
@@ -493,7 +494,7 @@ func TestEveryEarlyFailureGivesOneRecord(t *testing.T) {
 			t.Errorf("%s: exit %d %q", name, code, errs)
 		}
 		oneProblem(t, name, out, 4, tt.code, tt.next)
-		if i := slices.IndexFunc(tt.args, func(a string) bool { return strings.Contains(a, "json") && !strings.Contains(a, ".json") }); name != "print" { // print has no flags, so --json is one argument too many
+		if i := slices.IndexFunc(tt.args, func(a string) bool { return strings.Contains(a, "json") && !strings.Contains(a, ".json") }); name != "print" && i > 0 { // print has no flags, so --json is one argument too many
 			if _, out, plain := h.run(slices.Delete(slices.Clone(tt.args), i, i+1)...); out != "" || plain != errs {
 				t.Errorf("%s: without --json it says %q and %q, with it %q", name, out, plain, errs)
 			}
@@ -521,6 +522,90 @@ func TestEveryEarlyFailureGivesOneRecord(t *testing.T) {
 			t.Errorf("%v: %d %s", args, code, errs)
 		}
 		oneProblem(t, args[0], out, 4, "policy_denied", "")
+	}
+}
+
+func TestARefusedFlagIsNeverRepeated(t *testing.T) {
+	t.Parallel()
+	h := &host{t: t, home: t.TempDir(), policy: "/nonexistent", tag: "v1.2.9", exe: "/usr/local/bin/burst"}
+	const link = "https://me:hunter2@example.com/x?sig=secret"
+	for name, tt := range map[string]struct {
+		args []string
+		want string // on stderr
+	}{
+		"boolean":           {[]string{"run", "--json", "--no-patch=" + link, "--", "x"}, "--no-patch has a bad value, see: burst run -h"},
+		"after a good flag": {[]string{"run", "--json", "--name", "a", "--include", "b", "--strict", "--ttl", link, "--", "x"}, "--ttl has a bad value, see: burst run -h"},
+		"number":            {[]string{"wave", "--json", "--shards", link}, "--shards has a bad value, see: burst wave -h"},
+		"after an argument": {[]string{"collect", "x", "--json", "--wait=" + link}, "--wait has a bad value, see: burst collect -h"},
+		"without a value":   {[]string{"run", "--json", "--name"}, "--name needs a value, see: burst run -h"},
+		"unknown":           {[]string{"demo", "--json", "--nope=" + link}, "unknown flag --nope, see: burst demo -h"},
+		"unknown link":      {[]string{"version", "--json", "--" + link}, "unknown flag, see: burst version -h"},
+		"bad syntax":        {[]string{"upgrade", "--json", "--=" + link}, "unknown flag, see: burst upgrade -h"},
+		"command":           {[]string{link, "--json"}, "unknown command, run: burst help"},
+	} {
+		code, out, errs := h.run(tt.args...)
+		if code != 4 || errs != "burst: "+tt.want+"\n" {
+			t.Errorf("%s: exit %d, stderr %q, want only %q", name, code, errs, tt.want)
+		}
+		if all := records(t, out); len(all) != 1 || all[0]["message"] != tt.want {
+			t.Errorf("%s: %q", name, out)
+		}
+	}
+	// This one is an argument, and only the record hides it.
+	if _, out, _ := h.run("print", link, "--json"); strings.Contains(out, "hunter2") {
+		t.Errorf("the record shows %s", out)
+	}
+	if p := problem("run", 2, errors.New("open "+link+" failed")); p.Message != "open (URL) failed" {
+		t.Errorf("message %q", p.Message)
+	}
+	if code, out, errs := h.run("upgrade", "-h"); code != 0 || out != "" || !strings.HasPrefix(errs, "Usage of burst upgrade:\n") || strings.Count(errs, "-json") != 1 {
+		t.Errorf("-h: %d %q %q", code, out, errs)
+	}
+}
+
+func TestAnEarlyInterruptIsNoDenial(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	h := &host{t: t, home: dir, policy: "/nonexistent", tag: "v1.2.9", exe: "/usr/local/bin/burst"}
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	for _, args := range [][]string{{"run", "--", "x"}, {"wave", "--shards", "1", "--", "x"}, {"status"}, {"cancel", "x"}, {"collect", "x"}, {"apply", "x"}, {"reap"}, {"doctor"}, {"init"}, {"prune"}, {"demo"}, {"upgrade"}, {"version", "--check"}} {
+		if code, out, errs := h.runCtx(ctx, nil, args...); code != 130 || out != "" || errs == "" {
+			t.Errorf("%v: exit %d %q %q", args, code, out, errs)
+		}
+		_, out, _ := h.runCtx(ctx, nil, slices.Insert(slices.Clone(args), 1, "--json")...)
+		oneProblem(t, args[0], out, 130, "interrupted", "")
+	}
+
+	a := &app{Env: Env{policyPath: "/nonexistent"}, policy: hostPolicy{ForbidRoots: []string{dir}}}
+	for what, err := range map[string]error{"admit": a.admit(ctx), "allowed": a.allowed(ctx, "--out", dir)} {
+		if p := problem("run", 130, err); !errors.Is(err, context.Canceled) || p.Code != "interrupted" {
+			t.Errorf("%s: %v gives %+v", what, err, p)
+		}
+	}
+	// A real refusal stays one, also after Ctrl-C.
+	h.policy = filepath.Join(dir, "policy.json")
+	os.WriteFile(h.policy, fmt.Appendf(nil, `{"forbid_users":["%d"]}`, os.Geteuid()), 0o644)
+	if code, out, _ := h.run("status", "--json"); code != 4 {
+		t.Errorf("exit %d", code)
+	} else {
+		oneProblem(t, "denied", out, 4, "policy_denied", "")
+	}
+}
+
+// TestAResultAndAnErrorDontRace needs the race detector to fail.
+func TestAResultAndAnErrorDontRace(t *testing.T) {
+	t.Parallel()
+	var out output
+	a := &app{Env: Env{Stdout: &out, Stderr: io.Discard}, json: true}
+	v := &visit{a: a}
+	var both sync.WaitGroup
+	both.Go(func() { v.say("ok", "x", "y") })
+	both.Go(func() { a.fail("doctor", 1, errors.New("x")) })
+	both.Wait()
+	before := out.String()
+	if a.fail("doctor", 1, errors.New("x")); out.String() != before {
+		t.Errorf("an error record follows the result: %q", out.String())
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -21,7 +22,10 @@ type errorLine struct {
 	Next    string `json:"next,omitzero"` // a command that is safe to run, never prose or a URL
 }
 
-const maxMessage = 500
+const (
+	maxMessage  = 500
+	interrupted = "interrupted" // the code of a command that Ctrl-C has ended
+)
 
 // codedError names a failure for scripts. People see only the cause.
 type codedError struct {
@@ -53,11 +57,20 @@ func usageAs(code, next string, err error) error {
 func (a *app) fail(name string, code int, err error) int {
 	a.errorf("%v", err)
 	exit := max(code, engine.ExitJobFailed)
-	if _, ok := errors.AsType[*usageError](err); ok {
+	_, usage := errors.AsType[*usageError](err)
+	switch {
+	case code == engine.ExitOK && errors.Is(err, context.Canceled): // it ended before the command had a code of its own
+		exit = engine.ExitInterrupted
+	case usage:
 		exit = engine.ExitUsage
 	}
-	if a.json && !a.closed {
-		line(a, problem(name, exit, err))
+	if a.json {
+		raw := encode(problem(name, exit, err))
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if !a.closed {
+			a.Stdout.Write(raw)
+		}
 	}
 	return exit
 }
@@ -68,6 +81,8 @@ func problem(name string, exit int, err error) errorLine {
 	coded, known := errors.AsType[*codedError](err)
 	_, usage := errors.AsType[*usageError](err)
 	switch {
+	case exit == engine.ExitInterrupted && (!known || coded.code != interrupted):
+		p.Code, p.Next = interrupted, "burst status"
 	case known:
 		p.Code, p.Next = coded.code, coded.next
 	case errors.Is(err, lease.ErrBusy):
@@ -82,14 +97,19 @@ func problem(name string, exit int, err error) errorLine {
 		p.Code, p.Next = "debt", "burst reap"
 	case exit == engine.ExitInfra:
 		p.Code, p.Next = "infra", "burst doctor"
-	case exit == engine.ExitInterrupted:
-		p.Code, p.Next = "interrupted", "burst status"
 	}
 	return p
 }
 
+// short also hides each URL, because one can carry a password or a signature.
 func short(text string) string {
-	text = strings.Join(strings.Fields(engine.Printable(text)), " ")
+	words := strings.Fields(engine.Printable(text))
+	for i, w := range words {
+		if strings.Contains(w, "://") {
+			words[i] = "(URL)"
+		}
+	}
+	text = strings.Join(words, " ")
 	if len(text) > maxMessage {
 		text = strings.ToValidUTF8(text[:maxMessage], "")
 	}
@@ -101,11 +121,10 @@ func short(text string) string {
 func wantsJSON(f *flag.FlagSet, args []string) bool {
 	want := false
 	for i := 0; i < len(args) && args[i] != "--"; i++ {
-		name, ok := strings.CutPrefix(args[i], "-")
-		if !ok {
+		if !strings.HasPrefix(args[i], "-") {
 			continue
 		}
-		name, value, inline := strings.Cut(strings.TrimPrefix(name, "-"), "=")
+		name, value, inline := split(args[i])
 		if name == "json" {
 			on, err := strconv.ParseBool(value)
 			want = !inline || on && err == nil
@@ -119,6 +138,49 @@ func wantsJSON(f *flag.FlagSet, args []string) bool {
 		}
 	}
 	return want
+}
+
+// split takes one flag apart, as the flag package does.
+func split(arg string) (name, value string, inline bool) {
+	return strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+}
+
+// refusal says which flag f has refused, and never its value, which can be a URL or a secret.
+// args starts with a flag, because the flag package stops at everything else.
+func refusal(f *flag.FlagSet, args []string) error {
+	what := "a flag is wrong"
+	for i := 0; i < len(args); i++ {
+		name, value, inline := split(args[i])
+		known := f.Lookup(name)
+		if known == nil {
+			what = "unknown flag" + shown(" --", name)
+			break
+		}
+		if !inline && boolean(known.Value) {
+			continue
+		}
+		if !inline {
+			if i++; i == len(args) {
+				what = "--" + name + " needs a value"
+				break
+			}
+			value = args[i]
+		}
+		if known.Value.Set(value) != nil {
+			what = "--" + name + " has a bad value"
+			break
+		}
+	}
+	return fmt.Errorf("%s, see: %s -h", what, f.Name())
+}
+
+// shown returns name behind before, or nothing when it doesn't look like the name of a flag or
+// a command. A mistyped line can hold a secret in its place.
+func shown(before, name string) string {
+	if name == "" || len(name) > 32 || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz-") != "" {
+		return ""
+	}
+	return before + name
 }
 
 func boolean(v flag.Value) bool {
@@ -142,7 +204,7 @@ func (a *app) admit(ctx context.Context) error {
 		err = p.checkUser(os.Geteuid())
 	}
 	if err != nil {
-		return &usageError{&codedError{code: "policy_denied", err: err}}
+		return denied(err)
 	}
 	a.policy = p
 	return nil
@@ -151,7 +213,15 @@ func (a *app) admit(ctx context.Context) error {
 // allowed asks the host policy about one path.
 func (a *app) allowed(ctx context.Context, what, path string) error {
 	if err := a.policy.checkPath(ctx, what, path); err != nil {
-		return &usageError{&codedError{code: "policy_denied", err: err}}
+		return denied(err)
 	}
 	return nil
+}
+
+// denied names a refusal of the host policy. A check that Ctrl-C has stopped refused nothing.
+func denied(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return &codedError{code: interrupted, err: err}
+	}
+	return &usageError{&codedError{code: "policy_denied", err: err}}
 }

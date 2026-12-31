@@ -222,8 +222,7 @@ func (v *visit) say(level, name, format string, args ...any) {
 	v.bad = v.bad || level == "fail"
 	c := check{name, level, engine.Printable(fmt.Sprintf(format, args...))}
 	if v.a.json {
-		line(v.a, c)
-		v.a.closed = true
+		answer(v.a, c)
 	} else {
 		v.a.printf("%-4s  %s: %s\n", c.Level, c.Name, c.Detail)
 	}
@@ -255,6 +254,9 @@ func (a *app) doctor(ctx context.Context, args []string) (int, error) {
 		v.judge("git", err, "2.40 or newer")
 	}
 	rd, err := a.startDefault(ctx, u)
+	if errors.Is(err, context.Canceled) {
+		return engine.ExitOK, err
+	}
 	v.judge("config", err, "%s is private and valid", a.config)
 	if err != nil {
 		return engine.ExitUsage, nil

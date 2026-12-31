@@ -74,8 +74,7 @@ func (a *app) status(ctx context.Context, args []string) (int, error) {
 	}
 	if a.json {
 		for _, l := range leases {
-			line(a, l)
-			a.closed = true
+			answer(a, l)
 		}
 		return engine.ExitOK, err
 	}
@@ -294,8 +293,7 @@ func (a *app) apply(ctx context.Context, args []string) (int, error) {
 		Force: *force, Check: *check, ThreeWay: *threeWay,
 	})
 	if a.json {
-		line(a, verdict)
-		a.closed = true
+		answer(a, verdict)
 	} else {
 		for _, x := range verdict.Findings {
 			hint := ""
@@ -340,8 +338,7 @@ func (a *app) reap(ctx context.Context, args []string) (int, error) {
 	})
 	code := rep.ExitCode()
 	if a.json {
-		line(a, rep)
-		a.closed = true
+		answer(a, rep)
 	} else {
 		if rep.Busy && !*quiet {
 			a.errorf("another reap is running")

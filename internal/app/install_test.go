@@ -1026,6 +1026,9 @@ func TestDocsMatchTheProgram(t *testing.T) {
 			t.Errorf("burst help shows burst %s, which doesn't exist", name[1])
 		}
 	}
+	if regexp.MustCompile(`--check.*&&`).MatchString(readme) {
+		t.Error("the README applies a patch that nobody has looked at")
+	}
 	for _, target := range regexp.MustCompile(`(?m)^make ([a-z-]+)`).FindAllStringSubmatch(readme, -1) {
 		if !strings.Contains(content(t, filepath.Join(root, "Makefile")), "\n"+target[1]+":") {
 			t.Errorf("the README shows make %s", target[1])

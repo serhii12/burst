@@ -118,7 +118,8 @@ burst run --no-patch --setup "pnpm i" -- pnpm lint       # run checks only, no p
 burst wave --shards 20 --no-patch -- ./shard.sh {i} {n}  # 20 sandboxes in parallel ({i}=1..20)
 burst wave --jobs jobs.jsonl --parallel 10               # run a list of jobs
 burst status                                             # list active and recent leases
-burst apply LEASE --check && burst apply LEASE           # verify, then apply patch locally
+burst apply LEASE --check                                # read the review, change nothing
+burst apply LEASE                                        # then put the patch into your tree
 burst apply LEASE --3way                                 # 3-way apply if local tree moved
 burst cancel LEASE                                       # or --wave ID, or --all
 burst collect LEASE                                      # recover a job after a local crash

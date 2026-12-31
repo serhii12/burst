@@ -52,9 +52,9 @@ type app struct {
 	policy hostPolicy
 	config string // --config
 	json   bool
-	closed bool // a result is on stdout, so an error record would contradict it
 
-	mu sync.Mutex // guards the two writers
+	mu     sync.Mutex // guards the two writers and closed
+	closed bool       // a result is on stdout, so an error record would contradict it
 }
 
 const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up.
@@ -127,8 +127,8 @@ func Main(ctx context.Context, env Env) int {
 	}
 	cmd, ok := commands[name]
 	if !ok {
-		a.json = wantsJSON(nil, args)
-		return a.fail(name, 0, &usageError{&codedError{code: "unknown_command", next: "burst help", err: fmt.Errorf("unknown command %q, run: burst help", name)}})
+		a.json = wantsJSON(nil, env.Args) // a flag in front of the command is unknown too
+		return a.fail(name, 0, &usageError{&codedError{code: "unknown_command", next: "burst help", err: fmt.Errorf("unknown command%s, run: burst help", shown(" ", name))}})
 	}
 	code, err := cmd(ctx, args)
 	if errors.Is(err, flag.ErrHelp) {
@@ -159,13 +159,27 @@ type record interface {
 
 // line writes one NDJSON record.
 func line[T record](a *app, v T) {
+	raw := encode(v)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.Stdout.Write(raw)
+}
+
+// answer writes a record that tells the result. No error record may come after it.
+func answer[T record](a *app, v T) {
+	raw := encode(v)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.Stdout.Write(raw)
+	a.closed = true
+}
+
+func encode[T record](v T) []byte {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		raw = []byte(`{"event":"error","exit":1,"code":"error","message":"a record can't be written as JSON"}`)
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.Stdout.Write(append(raw, '\n'))
+	return append(raw, '\n')
 }
 
 // flags starts a flag set with the flags of every command.
@@ -184,12 +198,15 @@ func parse(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 			break
 		}
 	}
+	out := f.Output()
+	f.SetOutput(io.Discard) // the flag package would print a refused value there
 	for len(args) > 0 {
-		if err := f.Parse(args); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return nil, nil, err
-			}
-			return nil, nil, &usageError{err}
+		if err := f.Parse(args); errors.Is(err, flag.ErrHelp) {
+			f.SetOutput(out)
+			f.Usage()
+			return nil, nil, err
+		} else if err != nil {
+			return nil, nil, &usageError{refusal(f, args)}
 		}
 		if args = f.Args(); len(args) > 0 {
 			pos, args = append(pos, args[0]), args[1:]
