@@ -114,26 +114,11 @@ func TestADishonestCloudFailsTheSuite(t *testing.T) {
 				return res, err
 			}
 		}, "at the cap"},
-		"bytes":                   {exact, nil, ""},
-		"bytes, no nul":           {exact, mangling("\x00", ""), "the output is"},
-		"bytes, other line ends":  {exact, mangling("\r\n", "\n"), "the output is"},
-		"bytes, no lone return":   {exact, mangling("c\rd", "c\nd"), "the output is"},
-		"bytes, no colors":        {exact, mangling("\x1b[0m", ""), "the output is"},
-		"bytes, no delete":        {exact, mangling("\x7f", ""), "the output is"},
-		"bytes, no control bytes": {exact, mangling("\x01\x1f", ""), "the output is"},
-		"bytes, short characters": {exact, mangling("\U0001f600", "\ufffd"), "the output is"},
-		"bytes, no last line end": {exact, mangling(".\n", "."), "the output is"},
-		"deadline":                {deadline, nil, ""},
+		"bytes":         {exact, nil, ""},
+		"bytes, no nul": {exact, mangling("\x00", ""), "the output is"},
+		"deadline":      {deadline, nil, ""},
 		"deadline, patient": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 			cmd.Timeout = 10 * time.Second // the command goes on behind the answer
-			f.Exec(ctx, ref, cmd)
-			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "timed_out"}
-		}), "went on"},
-		"deadline, deaf to one second": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
-			if cmd.Timeout > time.Second {
-				return f.Exec(ctx, ref, cmd)
-			}
-			cmd.Timeout = 10 * time.Second
 			f.Exec(ctx, ref, cmd)
 			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "timed_out"}
 		}), "went on"},

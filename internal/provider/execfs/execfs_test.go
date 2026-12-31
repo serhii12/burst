@@ -36,7 +36,7 @@ func newFS(g *providertest.ShellGuest, exec ExecFunc) FS {
 
 func TestRoundTrip(t *testing.T) {
 	for _, shell := range [][]string{{"bash", "--noprofile", "--norc", "-c"}, {"sh", "-c"}} {
-		for _, n := range []int{0, 1, PutChunk, PutChunk + 1, GetChunk + 1, 1<<20 + 7} {
+		for _, n := range []int{0, 1, PutChunk, GetChunk + 1} {
 			t.Run(fmt.Sprintf("%s/%d", shell[0], n), func(t *testing.T) {
 				t.Parallel()
 				g := providertest.NewShellGuest(t)

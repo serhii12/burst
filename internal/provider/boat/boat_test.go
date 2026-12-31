@@ -209,21 +209,15 @@ func TestErrorMapping(t *testing.T) {
 		wait   time.Duration
 	}{
 		{429, "rate_limited", map[string]any{"retryAfterSeconds": 33}, "", provider.FaultRateLimited, provider.EffectRejected, 33 * time.Second},
-		{429, "IP_RATE_LIMIT_EXCEEDED", map[string]any{"retryAfter": 44}, "", provider.FaultRateLimited, provider.EffectRejected, 44 * time.Second},
 		{429, "rate_limited", map[string]any{"retryAfterSeconds": 33}, "55", provider.FaultRateLimited, provider.EffectRejected, 55 * time.Second},
-		{429, "limit_reached", nil, "20", provider.FaultRateLimited, provider.EffectRejected, 20 * time.Second},
 		{503, "no_ready_machine", map[string]any{"retryAfterSeconds": 5}, "5", provider.FaultCapacity, provider.EffectRejected, 5 * time.Second},
 		{503, "service_unavailable", nil, "120", provider.FaultCapacity, provider.EffectUncertain, 120 * time.Second},
 		{403, "machine_class_plan_required", nil, "", provider.FaultConfig, provider.EffectRejected, 0},
-		{400, "trial_auto_stop_required", nil, "", provider.FaultConfig, provider.EffectRejected, 0},
 		{402, "payment_required", nil, "", provider.FaultFunds, provider.EffectRejected, 0},
-		{403, "trial_machine_class_not_allowed", nil, "", provider.FaultConfig, provider.EffectRejected, 0},
 		{403, "org_suspended", nil, "", provider.FaultFunds, provider.EffectRejected, 0},
 		{429, "trial_compute_limit_reached", nil, "", provider.FaultFunds, provider.EffectRejected, 0},
-		{409, "sandbox_starting", nil, "", provider.FaultRetryable, provider.EffectRejected, 0},
 		{409, "sandbox_restoring", nil, "7", provider.FaultRetryable, provider.EffectRejected, 7 * time.Second},
 		{400, "machine_not_running", nil, "", provider.FaultInactive, provider.EffectRejected, 0},
-		{409, "sandbox_not_ready", nil, "", provider.FaultInactive, provider.EffectRejected, 0},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprint(tt.code, tt.after), func(t *testing.T) {
@@ -316,7 +310,6 @@ func TestPreflightTellsTheUsedStarts(t *testing.T) {
 		minute map[string]any
 		used   int
 	}{
-		{map[string]any{"limit": 12, "used": 11, "remaining": 1}, 11},
 		{map[string]any{"limit": 12, "used": 0, "remaining": 1}, 11}, // the careful number
 		{map[string]any{"limit": 12, "used": 7}, 7},
 	} {

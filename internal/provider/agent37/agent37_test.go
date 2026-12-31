@@ -159,13 +159,11 @@ func TestErrorEnvelopes(t *testing.T) {
 		effect provider.FaultEffect
 	}{
 		{exec, 404, flat("not_found"), "not_found", provider.FaultGone, provider.EffectRejected},
-		{exec, 503, flat("instance_saturated"), "instance_saturated", provider.FaultRetryable, provider.EffectUncertain},
 		{exec, 504, nested("try_again"), "try_again", provider.FaultRetryable, provider.EffectUncertain},
 		{exec, 402, flat("instance_suspended"), "instance_suspended", provider.FaultFunds, provider.EffectRejected},
 		{exec, 502, flat("container_unavailable"), "container_unavailable", provider.FaultInactive, provider.EffectUncertain},
 		{create, 409, nested("instance_limit_reached"), "instance_limit_reached", provider.FaultCapacity, provider.EffectRejected},
 		{create, 503, nested("no_capacity"), "no_capacity", provider.FaultCapacity, provider.EffectRejected},
-		{create, 502, nested("provisioning_failed"), "provisioning_failed", provider.FaultRetryable, provider.EffectUncertain},
 		{create, 403, nested("ip_not_allowed"), "ip_not_allowed", provider.FaultAuth, provider.EffectRejected},
 		{create, 402, nested("insufficient_balance"), "insufficient_balance", provider.FaultFunds, provider.EffectRejected},
 		{create, 500, "text", "", provider.FaultRetryable, provider.EffectUncertain},

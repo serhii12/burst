@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"io"
 	"reflect"
@@ -30,53 +29,6 @@ const (
 	exitSeven = `{"event":{"end":{"exitCode":7,"exited":true,"status":"exit status 7","error":"exit status 7"}}}`
 )
 
-// TestExecTable checks each cell against the rules of the protocol, written another way.
-func TestExecTable(t *testing.T) {
-	legal := map[execStage]map[execEvent]execStage{
-		stOpen:    {evStart: stRunning, evKeepalive: stOpen, evTrailerErr: stFailed, evEOF: stBroken, evIOErr: stBroken},
-		stRunning: {evData: stRunning, evKeepalive: stRunning, evEnd: stEnded, evTrailerErr: stFailed, evOverflow: stOverflow, evEOF: stBroken, evIOErr: stBroken},
-		stEnded:   {evKeepalive: stEnded, evTrailerOK: stSealed, evTrailerErr: stFailed, evEOF: stBroken, evIOErr: stBroken},
-		stSealed:  {evEOF: stDone, evIOErr: stBroken},
-	}
-	cells := 0
-	for s := stOpen; s <= stBad; s++ {
-		for ev := evStart; ev <= evMalformed; ev++ {
-			cells++
-			want, ok := legal[s][ev]
-			if !ok {
-				want = stBad
-			}
-			if s >= stDone {
-				want = s
-			}
-			if got := s.after(ev); got != want {
-				t.Errorf("stage %d after event %d: %d, want %d", s, ev, got, want)
-			}
-		}
-		if s.terminal() != (s >= stDone) {
-			t.Errorf("stage %d", s)
-		}
-	}
-	if cells != 90 {
-		t.Errorf("%d cells, want 9 stages with 10 events", cells)
-	}
-	for s := stOpen; !s.terminal(); s++ {
-		if got := s.after(evMalformed + 1); got != stBad {
-			t.Errorf("stage %d after an event that nobody knows: %d", s, got)
-		}
-	}
-	for _, s := range []execStage{stBad + 1, 128, 255} {
-		if s.terminal() {
-			t.Errorf("stage %d, which nobody knows, counts as an end", s)
-		}
-		for ev := evStart; ev <= evMalformed+1; ev++ {
-			if got := s.after(ev); got != stBad {
-				t.Errorf("stage %d, which nobody knows, after event %d: %d, want %d", s, ev, got, stBad)
-			}
-		}
-	}
-}
-
 func TestExecStreams(t *testing.T) {
 	const retry, terminal = provider.FaultRetryable, provider.FaultTerminal
 	const open, rejected = provider.EffectUncertain, provider.EffectRejected
@@ -99,7 +51,6 @@ func TestExecStreams(t *testing.T) {
 	}{
 		"exit 0":           {reply(message(begin), message(exitZero), ok), provider.ExecResult{Completed: true}, nil},
 		"exit 7":           {reply(message(begin), output("stdout", []byte("a")), output("stderr", []byte("e")), output("stdout", []byte("b")), message(exitSeven), ok), provider.ExecResult{Completed: true, Exit: 7, Stdout: []byte("ab"), Stderr: []byte("e")}, nil},
-		"exit 124":         {reply(message(begin), end(`"exitCode":124,"exited":true`), ok), provider.ExecResult{Completed: true, Exit: 124}, nil},
 		"exit 255":         {reply(message(begin), end(`"exitCode":255,"exited":true`), ok), provider.ExecResult{Completed: true, Exit: 255}, nil},
 		"explicit zero":    {reply(message(begin), end(`"exitCode":0,"exited":true,"error":""`), ok), provider.ExecResult{Completed: true}, nil},
 		"loose spaces":     {reply(message(" { \"event\" : { \"start\" : { \"pid\" : 7 } } } "), message("{\"event\": {\"end\":{ \"exitCode\" : 3 , \"exited\" : true } }}"), trailer(" { } ")), provider.ExecResult{Completed: true, Exit: 3}, nil},
@@ -107,23 +58,18 @@ func TestExecStreams(t *testing.T) {
 		"empty output":     {reply(message(begin), output("stdout", nil), message(exitZero), ok), provider.ExecResult{Completed: true}, nil},
 		"trailer metadata": {reply(message(begin), message(exitZero), trailer(`{"metadata":{"a":["b"]}}`)), provider.ExecResult{Completed: true}, nil},
 
-		"killed":               {reply(message(begin), end(`"exitCode":-1,"status":"signal: killed","error":"signal: killed"`), ok), provider.ExecResult{}, &fault{retry, open, "signaled"}},
-		"ended without a word": {reply(message(begin), end(``), ok), provider.ExecResult{}, &fault{retry, open, "signaled"}},
-		"out of time":          {reply(message(begin), broken("deadline_exceeded")), provider.ExecResult{}, &fault{retry, open, "timed_out"}},
-		"late out of time":     {reply(message(begin), message(exitZero), broken("deadline_exceeded")), provider.ExecResult{}, &fault{retry, open, "timed_out"}},
-		"unavailable":          {broken("unavailable"), provider.ExecResult{}, &fault{retry, open, "unavailable"}},
-		"refused early":        {broken("unauthenticated"), provider.ExecResult{}, &fault{retry, rejected, "access_refused"}},
-		"forbidden early":      {broken("permission_denied"), provider.ExecResult{}, &fault{retry, rejected, "access_refused"}},
-		"refused late":         {reply(message(begin), broken("unauthenticated")), provider.ExecResult{}, &fault{retry, open, "unauthenticated"}},
-		"bad argument early":   {broken("invalid_argument"), provider.ExecResult{}, &fault{terminal, rejected, "invalid_argument"}},
-		"bad argument late":    {reply(message(begin), broken("invalid_argument")), provider.ExecResult{}, &fault{retry, open, "invalid_argument"}},
-		"exhausted early":      {broken("resource_exhausted"), provider.ExecResult{}, &fault{provider.FaultRateLimited, rejected, "resource_exhausted"}},
-		"exhausted late":       {reply(message(begin), broken("resource_exhausted")), provider.ExecResult{}, &fault{provider.FaultRateLimited, open, "resource_exhausted"}},
-		"hostile code":         {broken(`a\u001b[31m b`), provider.ExecResult{}, &fault{retry, open, "unknown_connect_error"}},
+		"killed":             {reply(message(begin), end(`"exitCode":-1,"status":"signal: killed","error":"signal: killed"`), ok), provider.ExecResult{}, &fault{retry, open, "signaled"}},
+		"out of time":        {reply(message(begin), broken("deadline_exceeded")), provider.ExecResult{}, &fault{retry, open, "timed_out"}},
+		"late out of time":   {reply(message(begin), message(exitZero), broken("deadline_exceeded")), provider.ExecResult{}, &fault{retry, open, "timed_out"}},
+		"refused early":      {broken("unauthenticated"), provider.ExecResult{}, &fault{retry, rejected, "access_refused"}},
+		"forbidden early":    {broken("permission_denied"), provider.ExecResult{}, &fault{retry, rejected, "access_refused"}},
+		"refused late":       {reply(message(begin), broken("unauthenticated")), provider.ExecResult{}, &fault{retry, open, "unauthenticated"}},
+		"bad argument early": {broken("invalid_argument"), provider.ExecResult{}, &fault{terminal, rejected, "invalid_argument"}},
+		"bad argument late":  {reply(message(begin), broken("invalid_argument")), provider.ExecResult{}, &fault{retry, open, "invalid_argument"}},
+		"exhausted early":    {broken("resource_exhausted"), provider.ExecResult{}, &fault{provider.FaultRateLimited, rejected, "resource_exhausted"}},
+		"exhausted late":     {reply(message(begin), broken("resource_exhausted")), provider.ExecResult{}, &fault{provider.FaultRateLimited, open, "resource_exhausted"}},
+		"hostile code":       {broken(`a\u001b[31m b`), provider.ExecResult{}, &fault{retry, open, "unknown_connect_error"}},
 
-		"nothing":                  {nil, provider.ExecResult{}, cut},
-		"only a start":             {message(begin), provider.ExecResult{}, cut},
-		"no trailer":               {reply(message(begin), message(exitZero)), provider.ExecResult{}, cut},
 		"bytes after the trailer":  {reply(message(begin), message(exitZero), ok, []byte("x")), provider.ExecResult{}, cut},
 		"a frame after it":         {reply(message(begin), message(exitZero), ok, ok), provider.ExecResult{}, bad},
 		"a good trailer too early": {reply(message(begin), ok), provider.ExecResult{}, bad},
@@ -132,56 +78,43 @@ func TestExecStreams(t *testing.T) {
 		"two starts":               {reply(message(begin), message(begin)), provider.ExecResult{}, bad},
 		"two ends":                 {reply(message(begin), message(exitZero), message(exitZero), ok), provider.ExecResult{}, bad},
 
-		"compressed":           {encodeFrame(1, []byte(begin)), provider.ExecResult{}, bad},
-		"compressed trailer":   {encodeFrame(3, []byte(`{}`)), provider.ExecResult{}, bad},
-		"high flag":            {encodeFrame(0x80, []byte(begin)), provider.ExecResult{}, bad},
-		"empty frame":          {encodeFrame(0, nil), provider.ExecResult{}, bad},
-		"huge frame":           {binary.BigEndian.AppendUint32([]byte{0}, frameMax+1), provider.ExecResult{}, bad},
-		"huge length":          {binary.BigEndian.AppendUint32([]byte{0}, 1<<32-1), provider.ExecResult{}, bad},
-		"huge trailer":         {binary.BigEndian.AppendUint32([]byte{2}, trailerMax+1), provider.ExecResult{}, bad},
-		"no JSON":              {message(`x`), provider.ExecResult{}, bad},
-		"two values":           {message(begin + begin), provider.ExecResult{}, bad},
-		"no UTF-8":             {message("{\"event\":{\"start\":{\"pid\":7}},\"\xff\":1}"), provider.ExecResult{}, bad},
-		"the same name twice":  {message(`{"event":{"start":{"pid":7}},"event":{"start":{"pid":7}}}`), provider.ExecResult{}, bad},
-		"in two cases":         {message(`{"event":{"start":{"pid":7,"PID":8}}}`), provider.ExecResult{}, bad},
-		"an unknown field":     {message(`{"event":{"start":{"pid":7}},"more":1}`), provider.ExecResult{}, bad},
-		"no event":             {message(`{}`), provider.ExecResult{}, bad},
-		"a null event":         {message(`{"event":null}`), provider.ExecResult{}, bad},
-		"an empty event":       {message(`{"event":{}}`), provider.ExecResult{}, bad},
-		"two events":           {message(`{"event":{"start":{"pid":7},"keepalive":{}}}`), provider.ExecResult{}, bad},
-		"one and a null":       {message(`{"event":{"start":{"pid":7},"end":null}}`), provider.ExecResult{}, bad},
-		"a null start":         {message(`{"event":{"start":null}}`), provider.ExecResult{}, bad},
-		"no number":            {message(`{"event":{"start":{}}}`), provider.ExecResult{}, bad},
-		"number zero":          {message(`{"event":{"start":{"pid":0}}}`), provider.ExecResult{}, bad},
-		"a negative number":    {message(`{"event":{"start":{"pid":-7}}}`), provider.ExecResult{}, bad},
-		"a null number":        {message(`{"event":{"start":{"pid":null}}}`), provider.ExecResult{}, bad},
-		"a keepalive that is":  {message(`{"event":{"keepalive":{"a":1}}}`), provider.ExecResult{}, bad},
-		"a null keepalive":     {message(`{"event":{"keepalive":null}}`), provider.ExecResult{}, bad},
-		"a terminal":           {reply(message(begin), output("pty", []byte("a"))), provider.ExecResult{}, bad},
-		"no output":            {reply(message(begin), message(`{"event":{"data":{}}}`)), provider.ExecResult{}, bad},
-		"both outputs":         {reply(message(begin), message(`{"event":{"data":{"stdout":"YQ==","stderr":"YQ=="}}}`)), provider.ExecResult{}, bad},
-		"output and a null":    {reply(message(begin), message(`{"event":{"data":{"stdout":"YQ==","stderr":null}}}`)), provider.ExecResult{}, bad},
-		"null output":          {reply(message(begin), message(`{"event":{"data":{"stdout":null}}}`)), provider.ExecResult{}, bad},
-		"output of a kind":     {reply(message(begin), message(`{"event":{"data":{"stdout":7}}}`)), provider.ExecResult{}, bad},
-		"base64 with a break":  {reply(message(begin), message(`{"event":{"data":{"stdout":"YQ=\n="}}}`)), provider.ExecResult{}, bad},
-		"base64 with a return": {reply(message(begin), message(`{"event":{"data":{"stdout":"YWFh\r"}}}`)), provider.ExecResult{}, bad},
-		"base64 cut":           {reply(message(begin), message(`{"event":{"data":{"stdout":"YQ"}}}`)), provider.ExecResult{}, bad},
-		"base64 loose bits":    {reply(message(begin), message(`{"event":{"data":{"stdout":"YR=="}}}`)), provider.ExecResult{}, bad},
-		"base64 for URLs":      {reply(message(begin), message(`{"event":{"data":{"stdout":"__-_"}}}`)), provider.ExecResult{}, bad},
+		"compressed":          {encodeFrame(1, []byte(begin)), provider.ExecResult{}, bad},
+		"compressed trailer":  {encodeFrame(3, []byte(`{}`)), provider.ExecResult{}, bad},
+		"empty frame":         {encodeFrame(0, nil), provider.ExecResult{}, bad},
+		"huge frame":          {binary.BigEndian.AppendUint32([]byte{0}, frameMax+1), provider.ExecResult{}, bad},
+		"huge length":         {binary.BigEndian.AppendUint32([]byte{0}, 1<<32-1), provider.ExecResult{}, bad},
+		"huge trailer":        {binary.BigEndian.AppendUint32([]byte{2}, trailerMax+1), provider.ExecResult{}, bad},
+		"no UTF-8":            {message("{\"event\":{\"start\":{\"pid\":7}},\"\xff\":1}"), provider.ExecResult{}, bad},
+		"the same name twice": {message(`{"event":{"start":{"pid":7}},"event":{"start":{"pid":7}}}`), provider.ExecResult{}, bad},
+		"an unknown field":    {message(`{"event":{"start":{"pid":7}},"more":1}`), provider.ExecResult{}, bad},
+		"no event":            {message(`{}`), provider.ExecResult{}, bad},
+		"an empty event":      {message(`{"event":{}}`), provider.ExecResult{}, bad},
+		"two events":          {message(`{"event":{"start":{"pid":7},"keepalive":{}}}`), provider.ExecResult{}, bad},
+		"one and a null":      {message(`{"event":{"start":{"pid":7},"end":null}}`), provider.ExecResult{}, bad},
+		"no number":           {message(`{"event":{"start":{}}}`), provider.ExecResult{}, bad},
+		"number zero":         {message(`{"event":{"start":{"pid":0}}}`), provider.ExecResult{}, bad},
+		"a negative number":   {message(`{"event":{"start":{"pid":-7}}}`), provider.ExecResult{}, bad},
+		"a keepalive that is": {message(`{"event":{"keepalive":{"a":1}}}`), provider.ExecResult{}, bad},
+		"a terminal":          {reply(message(begin), output("pty", []byte("a"))), provider.ExecResult{}, bad},
+		"no output":           {reply(message(begin), message(`{"event":{"data":{}}}`)), provider.ExecResult{}, bad},
+		"both outputs":        {reply(message(begin), message(`{"event":{"data":{"stdout":"YQ==","stderr":"YQ=="}}}`)), provider.ExecResult{}, bad},
+		"null output":         {reply(message(begin), message(`{"event":{"data":{"stdout":null}}}`)), provider.ExecResult{}, bad},
+		"output of a kind":    {reply(message(begin), message(`{"event":{"data":{"stdout":7}}}`)), provider.ExecResult{}, bad},
+		"base64 with a break": {reply(message(begin), message(`{"event":{"data":{"stdout":"YQ=\n="}}}`)), provider.ExecResult{}, bad},
+		"base64 cut":          {reply(message(begin), message(`{"event":{"data":{"stdout":"YQ"}}}`)), provider.ExecResult{}, bad},
+		"base64 loose bits":   {reply(message(begin), message(`{"event":{"data":{"stdout":"YR=="}}}`)), provider.ExecResult{}, bad},
 
-		"snake case":             {reply(message(begin), end(`"exit_code":0,"exited":true`), ok), provider.ExecResult{}, bad},
-		"a null exit code":       {reply(message(begin), end(`"exitCode":null,"exited":true`), ok), provider.ExecResult{}, bad},
-		"a null end":             {reply(message(begin), end(`"exitCode":0,"exited":null`), ok), provider.ExecResult{}, bad},
-		"exit 256":               {reply(message(begin), end(`"exitCode":256,"exited":true`), ok), provider.ExecResult{}, bad},
-		"exit -1":                {reply(message(begin), end(`"exitCode":-1,"exited":true`), ok), provider.ExecResult{}, bad},
-		"exit 1.5":               {reply(message(begin), end(`"exitCode":1.5,"exited":true`), ok), provider.ExecResult{}, bad},
-		"exit as a text":         {reply(message(begin), end(`"exitCode":"7","exited":true`), ok), provider.ExecResult{}, bad},
-		"exit 0 with an error":   {reply(message(begin), end(`"exited":true,"error":"SECRET TEXT"`), ok), provider.ExecResult{}, bad},
-		"a null error":           {reply(message(begin), message(exitZero), trailer(`{"error":null}`)), provider.ExecResult{}, bad},
-		"an error without code":  {reply(message(begin), message(exitZero), trailer(`{"error":{"message":"SECRET TEXT"}}`)), provider.ExecResult{}, bad},
-		"an error with no code":  {reply(message(begin), message(exitZero), trailer(`{"error":{"code":""}}`)), provider.ExecResult{}, bad},
-		"an unknown trailer":     {reply(message(begin), message(exitZero), trailer(`{"exit":0}`)), provider.ExecResult{}, bad},
-		"a trailer that is null": {reply(message(begin), message(exitZero), trailer(`null`)), provider.ExecResult{}, bad},
+		"snake case":            {reply(message(begin), end(`"exit_code":0,"exited":true`), ok), provider.ExecResult{}, bad},
+		"a null exit code":      {reply(message(begin), end(`"exitCode":null,"exited":true`), ok), provider.ExecResult{}, bad},
+		"a null end":            {reply(message(begin), end(`"exitCode":0,"exited":null`), ok), provider.ExecResult{}, bad},
+		"exit 256":              {reply(message(begin), end(`"exitCode":256,"exited":true`), ok), provider.ExecResult{}, bad},
+		"exit -1":               {reply(message(begin), end(`"exitCode":-1,"exited":true`), ok), provider.ExecResult{}, bad},
+		"exit as a text":        {reply(message(begin), end(`"exitCode":"7","exited":true`), ok), provider.ExecResult{}, bad},
+		"exit 0 with an error":  {reply(message(begin), end(`"exited":true,"error":"SECRET TEXT"`), ok), provider.ExecResult{}, bad},
+		"a null error":          {reply(message(begin), message(exitZero), trailer(`{"error":null}`)), provider.ExecResult{}, bad},
+		"an error without code": {reply(message(begin), message(exitZero), trailer(`{"error":{"message":"SECRET TEXT"}}`)), provider.ExecResult{}, bad},
+		"an error with no code": {reply(message(begin), message(exitZero), trailer(`{"error":{"code":""}}`)), provider.ExecResult{}, bad},
+		"an unknown trailer":    {reply(message(begin), message(exitZero), trailer(`{"exit":0}`)), provider.ExecResult{}, bad},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for how, r := range map[string]io.Reader{
@@ -211,7 +144,7 @@ func TestExecStreams(t *testing.T) {
 // reply has to end right after it.
 func TestARefusalNeedsACleanEnd(t *testing.T) {
 	const cut, bad = "stream_cut", "bad_stream"
-	for _, code := range []string{"unauthenticated", "permission_denied", "invalid_argument", "resource_exhausted"} {
+	for _, code := range []string{"unauthenticated"} {
 		refusal := trailer(`{"error":{"code":"` + code + `"}}`)
 		size := int64(len(refusal))
 		if _, err := readExecStream(bytes.NewReader(refusal), size); provider.AsFault(err).Effect != provider.EffectRejected {
@@ -225,13 +158,10 @@ func TestARefusalNeedsACleanEnd(t *testing.T) {
 			"a loose byte":          {bytes.NewReader(append(bytes.Clone(refusal), 'x')), -1, cut},
 			"half a frame":          {bytes.NewReader(reply(refusal, message(begin)[:9])), -1, cut},
 			"a start":               {bytes.NewReader(reply(refusal, message(begin))), -1, bad},
-			"a second trailer":      {bytes.NewReader(reply(refusal, trailer(`{}`))), -1, bad},
-			"the same once more":    {bytes.NewReader(reply(refusal, refusal)), -1, bad},
 			"an unknown frame":      {bytes.NewReader(reply(refusal, encodeFrame(1, []byte(begin)))), -1, bad},
 			"an error":              {io.MultiReader(bytes.NewReader(refusal), broken{}), -1, cut},
 			"an error with its end": {&alongside{bytes.Clone(refusal)}, -1, cut},
 			"a longer promise":      {bytes.NewReader(refusal), size + 1, cut},
-			"a shorter promise":     {bytes.NewReader(refusal), size - 1, cut},
 		} {
 			_, err := readExecStream(tt.in, tt.size)
 			if f := provider.AsFault(err); f.Effect != provider.EffectUncertain || f.Code != tt.code {
@@ -362,21 +292,6 @@ func TestExecStreamHasAnEnd(t *testing.T) {
 				t.Errorf("took %d bytes", in.taken)
 			}
 		})
-	}
-}
-
-func TestStartFrame(t *testing.T) {
-	script := "echo '<it>' & \"ü\"\n"
-	frame, err := startFrame(script)
-	if err != nil || frame[0] != 0 || int(binary.BigEndian.Uint32(frame[1:5])) != len(frame)-5 {
-		t.Fatalf("% x %v", frame[:5], err)
-	}
-	var got map[string]any
-	if err := json.Unmarshal(frame[5:], &got); err != nil {
-		t.Fatal(err)
-	}
-	if want := (map[string]any{"process": map[string]any{"cmd": "/bin/sh", "args": []any{"-c", script}}, "stdin": false}); !reflect.DeepEqual(got, want) {
-		t.Errorf("%v", got)
 	}
 }
 

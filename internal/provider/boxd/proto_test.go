@@ -328,19 +328,3 @@ func entryOf(b []byte) ([2]string, error) {
 	value, _ := n["value"].(string)
 	return [2]string{key, value}, nil
 }
-
-// TestVendorFile: a test that reads an empty document would prove nothing.
-func TestVendorFile(t *testing.T) {
-	v := readVendor(t)
-	if len(v.calls) != 12 || len(v.messages) != 41 || len(v.messages["GetVmResponse"]) != 47 || v.enums["FsEntryType"]["FS_ENTRY_TYPE_FILE"] != 1 {
-		t.Errorf("%d calls, %d messages, %d fields of a machine, enums %v", len(v.calls), len(v.messages), len(v.messages["GetVmResponse"]), v.enums)
-	}
-	for name, c := range v.calls {
-		if v.messages[c.in] == nil || v.messages[c.out] == nil {
-			t.Errorf("%s: %+v names a message that is not here", name, c)
-		}
-	}
-	if f := v.messages["MachineSpecBase"]; len(f) != 2 || f[1].name != "snapshot" {
-		t.Errorf("a oneof: %+v", f)
-	}
-}

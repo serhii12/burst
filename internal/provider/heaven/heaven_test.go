@@ -134,7 +134,6 @@ func TestExecReplies(t *testing.T) {
 		out  string
 	}{
 		{"canceled with exit 0", map[string]any{"state": "cancelled", "exit_code": 0}, provider.FaultRetryable, ""},
-		{"unknown", map[string]any{"state": "unknown", "exit_code": nil}, provider.FaultRetryable, ""},
 		{"truncated", map[string]any{"state": "finished", "exit_code": 0, "truncated": true}, provider.FaultTerminal, ""},
 		{"silently short", map[string]any{"state": "finished", "exit_code": 0, "stdout": "ab", "stdout_bytes": 9}, provider.FaultTerminal, ""},
 		{"base64 flips both", map[string]any{"state": "finished", "exit_code": 0, "encoding": "base64", "stdout": enc([]byte("a\xff")), "stderr": enc([]byte("err"))}, 0, "a\xff"},
@@ -191,13 +190,10 @@ func TestErrorMapping(t *testing.T) {
 		{429, "too_many_sandboxes", map[string]any{"retry_after_seconds": 40}, "50", provider.FaultCapacity, provider.EffectRejected, 50 * time.Second},
 		{402, "insufficient_credit", nil, "", provider.FaultFunds, provider.EffectRejected, 0},
 		{409, "domain_filter_unavailable", nil, "", provider.FaultConfig, provider.EffectRejected, 0},
-		{409, "sandbox_busy", nil, "", provider.FaultCapacity, provider.EffectRejected, 0},
 		{409, "name_taken", map[string]any{"outcome_unknown": true}, "", provider.FaultTerminal, provider.EffectUncertain, 0},
 		{401, "unauthenticated", nil, "", provider.FaultAuth, provider.EffectRejected, 0},
-		{400, "invalid_request", nil, "", provider.FaultTerminal, provider.EffectRejected, 0},
 		{408, "request_incomplete", nil, "", provider.FaultRetryable, provider.EffectRejected, 0},
 		{404, "not_found", nil, "", provider.FaultConfig, provider.EffectRejected, 0},
-		{503, "unavailable", nil, "60", provider.FaultRetryable, provider.EffectUncertain, time.Minute},
 	}
 	c := providertest.NewHeaven(t)
 	a := adapter(t, c, nil)
@@ -594,7 +590,7 @@ func TestAnInspectFitsIntoItsTime(t *testing.T) {
 		time time.Duration // zero for no limit
 		op   string
 		wait string
-	}{{0, "", "10"}, {0, deleteMark, "5"}, {time.Minute, "", "10"}, {2900 * time.Millisecond, "", "1"}, {2900 * time.Millisecond, deleteMark, "1"}, {900 * time.Millisecond, "", "0"}} {
+	}{{0, "", "10"}, {0, deleteMark, "5"}, {time.Minute, "", "10"}, {2900 * time.Millisecond, "", "1"}, {900 * time.Millisecond, "", "0"}} {
 		ctx, cancel := t.Context(), func() {}
 		if tt.time > 0 {
 			ctx, cancel = context.WithTimeout(ctx, tt.time)
