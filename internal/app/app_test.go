@@ -2311,7 +2311,20 @@ func TestDocsMatchTheBinary(t *testing.T) {
 		}
 		return string(raw)
 	}
-	for _, name := range []string{"README.md", "llms.txt", "docs/providers.md", "skills/burst/SKILL.md"} {
+	for _, name := range []string{
+		"README.md",
+		"llms.txt",
+		"docs/providers.md",
+		"docs/status.md",
+		"docs/providers/README.md",
+		"docs/providers/agent37.md",
+		"docs/providers/boat.md",
+		"docs/providers/boxd.md",
+		"docs/providers/e2b.md",
+		"docs/providers/heaven.md",
+		"docs/providers/instabox.md",
+		"skills/burst/SKILL.md",
+	} {
 		checked, findings := checkDocs(read(name), g)
 		if checked == 0 {
 			t.Errorf("%s has no command of burst, so nothing was checked", name)
