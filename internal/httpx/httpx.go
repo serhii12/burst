@@ -129,8 +129,8 @@ type Meta struct {
 // Adapter reads Body to find the provider code.
 type StatusError struct {
 	Status int
-	Header http.Header
-	Body   []byte // nil when it was over the limit or broke off
+	Header http.Header // after a request with a credential only Retry-After and Date
+	Body   []byte      // without the credential, nil when it was over the limit or broke off
 	// PriorUncertain is set when an earlier try of the same call may have
 	// reached the provider, so a clean refusal now proves nothing.
 	PriorUncertain bool
@@ -272,10 +272,45 @@ func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Respons
 		if err != nil || int64(len(raw)) > c.maxErr {
 			raw = nil // the first part alone can look like a clear reply
 		}
-		return nil, &StatusError{Status: resp.StatusCode, Header: resp.Header, Body: raw}
+		header := resp.Header
+		if c.auth != nil && !r.NoAuth {
+			raw, header = c.scrub(raw, header)
+		}
+		return nil, &StatusError{Status: resp.StatusCode, Header: header, Body: raw}
 	}
 	resp.Body = &pacedBody{ReadCloser: resp.Body, release: sync.OnceFunc(release)}
 	return resp, nil
+}
+
+const minCredential = 8 // shorter texts, such as "Bearer", are no secret
+
+// scrub takes the credential of c out of an error reply, because a cloud may echo it. Of the
+// headers it keeps the two that a caller reads.
+func (c *Client) scrub(raw []byte, from http.Header) ([]byte, http.Header) {
+	kept := http.Header{}
+	for _, name := range []string{"Retry-After", "Date"} {
+		if v := from.Values(name); len(v) > 0 {
+			kept[name] = v
+		}
+	}
+	probe := http.Header{}
+	c.auth(probe)
+	delete(probe, "X-Boat-Org") // a public name, and a part of honest messages
+	for _, values := range probe {
+		for _, v := range values {
+			for _, secret := range append([]string{v}, strings.Fields(v)...) {
+				if len(secret) < minCredential {
+					continue
+				}
+				if strings.ContainsFunc(secret, func(r rune) bool { return r < 0x20 || strings.ContainsRune(`"\<>&`, r) }) {
+					return nil, kept // JSON can spell it in several ways
+				}
+				raw = bytes.ReplaceAll(raw, []byte(secret), []byte("[redacted]"))
+				raw = bytes.ReplaceAll(raw, []byte(strings.ReplaceAll(secret, "/", `\/`)), []byte("[redacted]"))
+			}
+		}
+	}
+	return raw, kept
 }
 
 // turn waits for the Pacer. The check of ctx has the last word, because it may
