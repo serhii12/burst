@@ -1,0 +1,15 @@
+title = "burst gitleaks config"
+
+[extend]
+useDefault = true
+
+# Synthetic test tokens that exist solely to verify internal/source secret detection
+# and fake-provider test fixtures.
+[[allowlists]]
+description = "Synthetic secret-scanner and test-fixture tokens"
+paths = [
+  '''^internal/source/scan_test\.go$''',
+  '''^internal/app/.*_test\.go$''',
+  '''^internal/provider/.*_test\.go$''',
+  '''^internal/engine/.*_test\.go$''',
+]

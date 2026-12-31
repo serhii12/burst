@@ -1,0 +1,55 @@
+name: Bug report
+description: Something does not work, or the docs say something that is not true
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Found a security problem? Do not write it here. [Report it in private](https://github.com/serhii12/burst/security/advisories/new).
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can I see it too?
+      description: Commands and config (with all keys removed) to reproduce the issue. For a mistake in the docs, name the page and line.
+      placeholder: |
+        1. burst run --profile boat-fast -- ...
+        2. ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which area?
+      options:
+        - Boat adapter
+        - Heaven adapter
+        - InstaBox adapter
+        - Agent37 adapter
+        - Engine / Reaper / Admission gate
+        - Source export / Patch quarantine
+        - CLI / Config / Policy
+        - Docs
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Output of `burst version`, `go version`, and your OS/arch (e.g. macOS arm64, Ubuntu 24.04 amd64).
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output
+      description: The error, exit code, or `--json` events. Remove all API keys, URLs, and private paths first. Everyone can read this.
+      render: text

@@ -1,0 +1,19 @@
+// Package archtest checks the import DAG and the hygiene rules of this module.
+//
+// It has no code of its own. Everything is in its test, which reads the source
+// with go/parser and go/types and needs nothing but the standard library.
+//
+// The layers, from the bottom: provider (faults, accounts, owners), then fsx,
+// gitx and httpx, then the domain packages and the Adapters, then engine, and app
+// on top. The rulebook asks for a foundation without domain imports, while the
+// master spec lets httpx import provider. The spec is locked, so httpx may do it.
+// No cycle can start there, because provider imports the standard library only.
+//
+// Each function that touches files, sleeps or starts a process takes a context and
+// looks at it. Package fsx is the exception, because the master spec fixes its
+// Interface. So are tests and the exact forms that package io demands, such as
+// Read([]byte) (int, error).
+//
+// Each file is type-checked for a platform that builds it, so a rule means the same
+// in the files of Linux, of macOS and of the paid tests.
+package archtest

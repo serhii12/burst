@@ -1,0 +1,23 @@
+# Compiled binaries and build artifacts
+/burst
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Local env and OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
+
+# Editor and temporary state
+.idea/
+.vscode/
+*.swp
+*.swo

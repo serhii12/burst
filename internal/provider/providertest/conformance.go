@@ -1,0 +1,495 @@
+package providertest
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/serhii12/burst/internal/provider"
+)
+
+const (
+	lookups    = 5                // lists that may stay empty after a lost create reply
+	sendMargin = 30 * time.Second // no command leaves this close to the expiry
+)
+
+// Harness is one Adapter under test. The same suite runs on the Fake, on every
+// Adapter against its simulated cloud, and with -tags live on the real clouds.
+type Harness struct {
+	Provider provider.Provider
+	Keys     *provider.Keyring
+	Pool     string
+	TTL      time.Duration
+	Poll     time.Duration // pause between Inspect calls
+	Sizes    []int         // file sizes to move
+}
+
+// TestKeyring returns a keyring with one fixed key.
+func TestKeyring(t testing.TB) *provider.Keyring {
+	t.Helper()
+	k, err := provider.NewKeyring("k1", map[string][]byte{"k1": bytes.Repeat([]byte{7}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// claim is the sandbox that one run of the suite pays for. It knows every ID that
+// the cloud ever named, so that a broken step can't leave a machine behind.
+type claim struct {
+	h      Harness
+	owner  provider.Owner
+	ref    provider.Ref
+	extra  []provider.Ref // machines that only a replay or a list has named
+	unsure bool           // a create may have made a machine without telling its ID
+	// everNameless is set once a list has shown one of them without its ID. No later list
+	// and no error takes that back.
+	everNameless bool
+}
+
+func (c *claim) spec() provider.Spec {
+	return provider.Spec{Owner: c.owner, Attempt: 1, Size: provider.SizeSmall, TTL: c.h.TTL}
+}
+
+// create asks twice with one key, which must give one sandbox.
+func (c *claim) create(ctx context.Context) error {
+	c.unsure = true
+	obs, err := c.h.Provider.Create(ctx, c.spec())
+	c.ref = obs.Ref
+	if err != nil {
+		c.unsure = lostID(obs, err)
+		return err
+	}
+	if c.ref.ID == "" {
+		return errors.New("the reply has no ID")
+	}
+	c.unsure = false
+	again, err := c.h.Provider.Create(ctx, c.spec())
+	if again.Ref.ID != "" && again.Ref.ID != c.ref.ID {
+		c.extra = append(c.extra, again.Ref)
+	}
+	c.unsure = lostID(again, err)
+	if err != nil || again.Ref.ID != c.ref.ID {
+		return errors.Join(fmt.Errorf("a replay gave %q, want %q", again.Ref.ID, c.ref.ID), err)
+	}
+	return nil
+}
+
+// lostID reports whether a create may have made a machine that nobody named.
+func lostID(obs provider.Observation, err error) bool {
+	return err != nil && obs.Ref.ID == "" && provider.AsFault(err).Effect != provider.EffectRejected
+}
+
+func pause(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// boot waits until the sandbox is ready, and proves that it is the right one
+// before anything runs in it.
+func (c *claim) boot(ctx context.Context) error {
+	for {
+		obs, err := c.h.Provider.Inspect(ctx, c.ref)
+		switch {
+		case err != nil:
+			return err
+		case obs.Ref.ID != c.ref.ID:
+			return fmt.Errorf("the answer about sandbox %s names %q", c.ref.ID, obs.Ref.ID)
+		case obs.Phase == provider.PhaseFailed || obs.Phase == provider.PhaseGone:
+			return fmt.Errorf("the sandbox is %s (%s)", obs.Phase, obs.Reason)
+		case obs.Phase == provider.PhaseReady:
+			c.ref = obs.Ref
+			c.ref.NotAfter = c.owner.Expires.Add(-sendMargin)
+			if obs.Owner != c.owner {
+				return fmt.Errorf("the owner is %+v, want %+v", obs.Owner, c.owner)
+			}
+			return c.h.Keys.Verify(obs.Owner)
+		}
+		if err := pause(ctx, c.h.Poll); err != nil {
+			return err
+		}
+	}
+}
+
+// scan lists the machines of this lease and counts them. All must carry the exact proof.
+// It remembers each one at once, because the list can still break after that row.
+func (c *claim) scan(ctx context.Context) (rows int, err error) {
+	for sb, err := range c.h.Provider.List(ctx, c.h.Pool) {
+		switch {
+		case err != nil:
+			return rows, fmt.Errorf("lease %s may have a sandbox: %w", c.owner.Lease, err)
+		case sb.RawLabels[provider.LabelLease] != c.owner.Lease || sb.Phase == provider.PhaseGone:
+			continue
+		case sb.Owner != c.owner:
+			return rows, fmt.Errorf("sandbox %s names lease %s without its proof, look at it yourself", sb.ID, c.owner.Lease)
+		case sb.ID == "":
+			c.everNameless = true
+		case sb.ID != c.ref.ID && !slices.ContainsFunc(c.extra, func(r provider.Ref) bool { return r.ID == sb.ID }):
+			c.extra = append(c.extra, provider.Ref{ID: sb.ID})
+		}
+		rows++
+	}
+	return rows, nil
+}
+
+// reconcile finds the machine of a create whose reply got lost. A list can lag,
+// so an empty one is asked for again, and proves nothing in the end.
+func (c *claim) reconcile(ctx context.Context) error {
+	for try := range lookups {
+		if err := pause(ctx, time.Duration(try)*c.h.Poll); err != nil {
+			return fmt.Errorf("lease %s may have a sandbox: %w", c.owner.Lease, err)
+		}
+		rows, err := c.scan(ctx)
+		if err != nil {
+			return err
+		}
+		// In the end the list may know the first machine and no second one. One without an
+		// ID can't be deleted, so it stays a doubt.
+		if !c.everNameless && (len(c.extra) > 0 || rows > 0 && try == lookups-1) {
+			c.unsure = false
+			return nil
+		}
+	}
+	if c.everNameless {
+		return fmt.Errorf("lease %s has a sandbox that the cloud lists without an ID, look at it yourself", c.owner.Lease)
+	}
+	return fmt.Errorf("lease %s may still get a sandbox, %d lists don't show it", c.owner.Lease, lookups)
+}
+
+// remove deletes everything that this run made, and touches nothing without the
+// exact proof of this run. It stays an error while a machine may be unknown.
+func (c *claim) remove(ctx context.Context) error {
+	var errs []error
+	if c.unsure {
+		errs = append(errs, c.reconcile(ctx))
+	}
+	for i, ref := range append([]provider.Ref{c.ref}, c.extra...) {
+		if ref.ID == "" {
+			continue
+		}
+		gone, err := c.vet(ctx, ref.ID)
+		if err == nil && !gone {
+			err = c.wipe(ctx, ref, fmt.Sprintf("%s-d%d", c.owner.Lease, i))
+		}
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// vet asks the cloud whose a machine is, with some patience for an outage. It gives no
+// error only for one that is gone, or that carries the exact proof of this run.
+func (c *claim) vet(ctx context.Context, id string) (gone bool, err error) {
+	for try := range lookups {
+		if err := pause(ctx, time.Duration(try)*c.h.Poll); err != nil {
+			return false, fmt.Errorf("whose is sandbox %s: %w", id, err)
+		}
+		var obs provider.Observation
+		obs, err = c.h.Provider.Inspect(ctx, provider.Ref{ID: id})
+		switch {
+		case err == nil && obs.Ref.ID == id && obs.Phase == provider.PhaseGone:
+			return true, nil
+		case obs.Ref.ID == id && obs.Owner == c.owner && c.h.Keys.Verify(obs.Owner) == nil:
+			return false, nil
+		case err == nil || !provider.AsFault(err).Outage():
+			return false, errors.Join(fmt.Errorf("sandbox %s stays, an answer about %q doesn't prove lease %s, look at it yourself", id, obs.Ref.ID, c.owner.Lease), err)
+		}
+	}
+	return false, fmt.Errorf("whose is sandbox %s: %w", id, err)
+}
+
+// wipe deletes a machine and waits for the proof.
+func (c *claim) wipe(ctx context.Context, ref provider.Ref, key string) error {
+	obs, err := c.h.Provider.Delete(ctx, ref, key)
+	for err == nil && obs.Phase == provider.PhaseRemoving && obs.Ref.ID == ref.ID && ctx.Err() == nil {
+		time.Sleep(c.h.Poll)
+		obs, err = c.h.Provider.Inspect(ctx, obs.Ref)
+	}
+	if err != nil || obs.Phase != provider.PhaseGone || obs.Ref.ID != ref.ID {
+		return errors.Join(fmt.Errorf("sandbox %s is %s, by an answer about %q", ref.ID, obs.Phase, obs.Ref.ID), err)
+	}
+	return nil
+}
+
+// Conformance checks the contract of the provider Seam.
+func Conformance(t *testing.T, h Harness) {
+	p, ctx := h.Provider, t.Context()
+	tr := p.Traits()
+	if tr.Provider == "" || tr.Account.Provider != tr.Provider || tr.Account.AccountID == "" || tr.MaxTTL <= 0 || tr.MaxSourceBytes <= 0 || tr.Backstop == provider.BackstopNone {
+		t.Errorf("traits %+v", tr)
+	}
+	if h.TTL == 0 {
+		h.TTL = 15 * time.Minute
+	}
+	if h.Poll == 0 {
+		h.Poll = 5 * time.Millisecond
+	}
+	if h.Sizes == nil {
+		h.Sizes = []int{0, 1, 1 << 20, 1<<20 + 1, 20 << 20}
+	}
+	info, err := p.Preflight(ctx)
+	if err != nil || info.Account != tr.Account {
+		t.Fatalf("preflight: %+v %v", info, err)
+	}
+	c := &claim{h: h}
+	c.owner, err = h.Keys.Sign(provider.Owner{Provider: tr.Provider, AccountID: tr.Account.AccountID, Pool: h.Pool, Lease: provider.NewLeaseID(), Expires: time.Now().Add(h.TTL)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The cleanup is in place before the first request that costs money.
+	remove := func() (clean bool) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		err := c.remove(ctx)
+		if err != nil {
+			t.Errorf("delete: %v", err)
+		}
+		return err == nil
+	}
+	t.Cleanup(func() { remove() })
+	if err := c.create(ctx); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	ready, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	if err := c.boot(ready); err != nil {
+		t.Fatalf("boot: %v", err)
+	}
+	owner, ref := c.owner, c.ref
+	var seq atomic.Int64
+	run := func(script string) provider.ExecResult {
+		t.Helper()
+		res, err := p.Exec(ctx, ref, provider.Command{CallID: fmt.Sprintf("%s-%d", owner.Lease, seq.Add(1)), Script: script, Timeout: 60 * time.Second})
+		if err != nil || !res.Completed {
+			t.Fatalf("exec %.60q: %+v %v", script, res, err)
+		}
+		return res
+	}
+	if ref.WorkDir == "" {
+		ref.WorkDir = strings.TrimSpace(string(run(`printf %s "$HOME/burst"`).Stdout))
+	}
+	run("mkdir -p '" + ref.WorkDir + "'")
+
+	t.Run("List", func(t *testing.T) {
+		sb, ok, err := provider.Find(ctx, p, h.Pool, owner.Lease)
+		if err != nil || !ok || sb.ID != ref.ID || sb.Owner != owner || sb.RawLabels[provider.LabelVersion] != "1" {
+			t.Errorf("%+v %v %v", sb, ok, err)
+		}
+		if _, ok, err := provider.Find(ctx, p, provider.NewPoolID(), owner.Lease); ok || err != nil {
+			t.Errorf("another pool sees the sandbox (%v)", err)
+		}
+	})
+	t.Run("Exec", func(t *testing.T) {
+		if res := run("echo out; echo err >&2; exit 7"); res.Exit != 7 || string(res.Stdout) != "out\n" || !strings.Contains(string(res.Stderr), "err") {
+			t.Errorf("%+v", res)
+		}
+		// The same script with a new call ID must run again.
+		count := "echo x >> '" + ref.WorkDir + "/count'; wc -l < '" + ref.WorkDir + "/count' | tr -d ' '"
+		if a, b := run(count), run(count); string(a.Stdout) != "1\n" || string(b.Stdout) != "2\n" {
+			t.Errorf("counts %q %q", a.Stdout, b.Stdout)
+		}
+		if res := run(fmt.Sprintf("head -c %d /dev/zero | tr '\\0' x", provider.MaxExecOutput)); len(res.Stdout) != provider.MaxExecOutput {
+			t.Errorf("large output has %d bytes", len(res.Stdout))
+		}
+		if res := run(`printf '%s' 'it'\''s "q" $HOME \ ü'`); string(res.Stdout) != `it's "q" $HOME \ ü` {
+			t.Errorf("quoting: %q", res.Stdout)
+		}
+		for _, bad := range []provider.Command{{Script: "true", Timeout: time.Second}, {CallID: "l-1", Timeout: time.Second}, {CallID: "l-1", Script: "true"}, {CallID: "l-1", Script: strings.Repeat("x", provider.MaxCommandBytes+1), Timeout: time.Second}} {
+			if _, err := p.Exec(ctx, ref, bad); provider.AsFault(err) == nil || provider.AsFault(err).Effect != provider.EffectRejected {
+				t.Errorf("a bad command was sent: %v", err)
+			}
+		}
+	})
+	t.Run("DetachedJobSurvivesExec", func(t *testing.T) {
+		f := ref.WorkDir + "/late"
+		run(`bash -c 'for f in /dev/fd/*; do n=${f##*/}; case $n in 0|1|2|*[!0-9]*) ;; *) eval "exec $n>&-" ;; esac; done
+if command -v setsid >/dev/null; then s=setsid; else s=; set -m; fi
+nohup $s sh -c "sleep 1; echo alive > $1" </dev/null >/dev/null 2>&1 &' x '` + f + `'`)
+		for range 50 {
+			if res := run("cat '" + f + "' 2>/dev/null; true"); string(res.Stdout) == "alive\n" {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Error("the job died with the exec call")
+	})
+	t.Run("Files", func(t *testing.T) {
+		for _, n := range h.Sizes {
+			want := make([]byte, n)
+			rand.NewChaCha8([32]byte{byte(n)}).Read(want)
+			path := fmt.Sprintf("%s/f%d", ref.WorkDir, n)
+			if err := p.Put(ctx, ref, path, bytes.NewReader(want), int64(n)); err != nil {
+				t.Errorf("put %d: %v", n, err)
+				continue
+			}
+			var got bytes.Buffer
+			if size, err := p.Get(ctx, ref, path, &got, int64(n)); err != nil || size != int64(n) || !bytes.Equal(got.Bytes(), want) {
+				t.Errorf("get %d: %d %v", n, size, err)
+			}
+			if n > 0 {
+				if _, err := p.Get(ctx, ref, path, &bytes.Buffer{}, int64(n-1)); err == nil {
+					t.Errorf("get %d ignored the limit", n)
+				}
+			}
+		}
+		if _, err := p.Get(ctx, ref, ref.WorkDir+"/missing", &bytes.Buffer{}, 10); err == nil {
+			t.Error("read a missing file")
+		}
+	})
+	t.Run("PathJail", func(t *testing.T) {
+		for _, path := range []string{"/etc/passwd", ref.WorkDir, ref.WorkDir + "/../x", ref.WorkDir + "x/y", "relative", ""} {
+			if err := p.Put(ctx, ref, path, bytes.NewReader(nil), 0); provider.AsFault(err) == nil || provider.AsFault(err).Effect != provider.EffectRejected {
+				t.Errorf("put %q: %v", path, err)
+			}
+			if _, err := p.Get(ctx, ref, path, &bytes.Buffer{}, 1); provider.AsFault(err) == nil || provider.AsFault(err).Effect != provider.EffectRejected {
+				t.Errorf("get %q: %v", path, err)
+			}
+		}
+	})
+	t.Run("Cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := p.Exec(ctx, ref, provider.Command{CallID: "x-1", Script: "true", Timeout: time.Second}); provider.AsFault(err) == nil || provider.AsFault(err).Kind != provider.FaultCanceled {
+			t.Errorf("exec: %v", err)
+		}
+		for _, err := range p.List(ctx, h.Pool) {
+			if err == nil {
+				t.Error("list went on after cancel")
+			}
+			break
+		}
+	})
+	t.Run("Delete", func(t *testing.T) {
+		if !remove() {
+			return // it may not be ours, so no other request may touch it
+		}
+		if err := c.wipe(ctx, ref, owner.Lease+"-again"); err != nil { // idempotent
+			t.Errorf("a repeated delete: %v", err)
+		}
+		remove()
+		if _, err := p.Exec(ctx, ref, provider.Command{CallID: owner.Lease + "-999", Script: "true", Timeout: time.Second}); provider.AsFault(err) == nil || !slices.Contains([]provider.FaultKind{provider.FaultGone, provider.FaultInactive}, provider.AsFault(err).Kind) {
+			t.Errorf("exec after delete: %v", err)
+		}
+		if _, ok, err := provider.Find(ctx, p, h.Pool, owner.Lease); ok || err != nil {
+			t.Errorf("still listed (%v)", err)
+		}
+	})
+}
+
+// UnclearErrors are bodies of error replies in which no code counts. code is one that
+// the cloud uses for a sandbox that still exists, gone one for a deleted sandbox.
+func UnclearErrors(code, gone string) []string {
+	return []string{
+		`{"code":"` + code + `","Code":"` + gone + `"}`,
+		`{"code":"` + gone + `","code":"` + code + `"}`,
+		`{"error":{"code":"` + code + `","CODE":"` + gone + `"}}`,
+		`{"error":{"code":"` + code + `"},"Error":{"code":"` + gone + `"}}`,
+		`{"error":{"code":"` + gone + `"}`,
+		`{"error":{"code":"` + gone + `"}} {}`,
+		`<html>` + gone + `</html>`,
+		``,
+		`{}` + strings.Repeat(" ", 64<<10-2) + `{}`, // the first 64 KiB alone look clear
+	}
+}
+
+// ProvesNothing wants no gone, no refusal and a fault that may pass, from a Create, an
+// Inspect and a Delete that got one of these bodies. answer sends it with any status.
+func ProvesNothing(t *testing.T, p provider.Provider, ref provider.Ref, code, gone string, answer func(status int, body string)) {
+	t.Helper()
+	k := p.Traits().Account
+	owner, err := TestKeyring(t).Sign(provider.Owner{Provider: k.Provider, AccountID: k.AccountID, Pool: provider.NewPoolID(), Lease: provider.NewLeaseID(), Expires: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []int{http.StatusConflict, http.StatusNotFound, http.StatusGone, http.StatusBadRequest} {
+		for _, body := range UnclearErrors(code, gone) {
+			answer(status, body)
+			for _, r := range []provider.Ref{ref, {ID: ref.ID, DeleteOp: "bdop_" + strings.Repeat("0", 32)}} {
+				obs, err := p.Inspect(t.Context(), r)
+				if f := provider.AsFault(err); f == nil || obs.Phase == provider.PhaseGone || f.Kind != provider.FaultRetryable || f.Effect != provider.EffectUncertain {
+					t.Errorf("inspect %+v, HTTP %d %.80s: %s %+v", r, status, body, obs.Phase, f)
+				}
+			}
+			obs, err := p.Delete(t.Context(), ref, "k")
+			if f := provider.AsFault(err); f == nil || obs.Phase == provider.PhaseGone || f.Kind != provider.FaultRetryable || f.Effect != provider.EffectUncertain {
+				t.Errorf("delete, HTTP %d %.80s: %s %+v", status, body, obs.Phase, f)
+			}
+			obs, err = p.Create(t.Context(), provider.Spec{Owner: owner, Attempt: 1, Size: provider.SizeSmall, TTL: time.Hour})
+			if f := provider.AsFault(err); f == nil || obs.Ref.ID != "" || f.Kind != provider.FaultRetryable || f.Effect != provider.EffectUncertain {
+				t.Errorf("create, HTTP %d %.80s: %+v %+v", status, body, obs, f)
+			}
+		}
+	}
+}
+
+// RefusesReply wants an error for a reply about a deletion that names another sandbox, or
+// none. named is the ID in the reply, and the Adapter must hand on just that.
+func RefusesReply(t *testing.T, about, named string, obs provider.Observation, err error) {
+	t.Helper()
+	f := provider.AsFault(err)
+	if f == nil || obs.Phase == provider.PhaseGone || obs.Ref.ID != named || f.Kind == provider.FaultGone || f.Effect != provider.EffectUncertain || f.Code != "wrong_sandbox" {
+		t.Errorf("%s, a reply about %q: %+v %+v", about, named, obs, f)
+	}
+}
+
+// ProvesDeletion checks a reply about the right sandbox. When it is a proof, it wants phase.
+// Else it wants an error that is no outage, leaves all open and never says gone.
+func ProvesDeletion(t *testing.T, about string, proof bool, phase provider.Phase, obs provider.Observation, err error) {
+	t.Helper()
+	if proof {
+		if err != nil || obs.Phase != phase {
+			t.Errorf("%s: %+v %v", about, obs, err)
+		}
+		return
+	}
+	f := provider.AsFault(err)
+	if f == nil || obs.Phase == provider.PhaseGone || obs.Phase == provider.PhaseRemoving || f.Kind == provider.FaultGone || f.Effect != provider.EffectUncertain || f.Outage() {
+		t.Errorf("%s: %+v %+v", about, obs, f)
+	}
+}
+
+// FaultyTransport breaks chosen requests on their way to a real or simulated
+// cloud.
+type FaultyTransport struct {
+	Base http.RoundTripper
+	// Before can answer request n (from 1) without sending it.
+	Before func(n int, r *http.Request) (*http.Response, error)
+	// After can drop the reply of request n, although it had its effect.
+	After func(n int, r *http.Request) error
+
+	n atomic.Int64
+}
+
+// RoundTrip implements http.RoundTripper.
+func (f *FaultyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	n := int(f.n.Add(1))
+	if f.Before != nil {
+		if resp, err := f.Before(n, r); resp != nil || err != nil {
+			if r.Body != nil {
+				r.Body.Close()
+			}
+			return resp, err
+		}
+	}
+	resp, err := f.Base.RoundTrip(r)
+	if err == nil && f.After != nil {
+		if cut := f.After(n, r); cut != nil {
+			resp.Body.Close()
+			return nil, cut
+		}
+	}
+	return resp, err
+}

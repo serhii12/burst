@@ -1,0 +1,24 @@
+name: Idea
+description: A new provider Adapter, workflow improvement, or design change
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do, and what is in the way?
+      description: Start with the problem. There may be more than one way to solve it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should change?
+    validations:
+      required: true
+
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?
+      description: Note whether this keeps zero third-party Go dependencies and fits the 9-method Provider Seam.

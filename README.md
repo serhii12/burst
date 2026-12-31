@@ -1,0 +1,223 @@
+# burst
+
+Run a job in a throwaway cloud sandbox and always clean up. `burst` sends your working tree to a fresh VM, runs one command (or a parallel wave of jobs), brings back logs and a quarantined patch, and deletes the machine. It knows four clouds: **Heaven**, **Boat**, **InstaBox**, and **Agent37 VMs**.
+
+One static Go binary. No daemon, no open port, no vendor CLI, and zero third-party Go packages.
+
+<p>
+  <a href="https://github.com/serhii12/burst/actions/workflows/ci.yml"><img src="https://github.com/serhii12/burst/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/serhii12/burst"><img src="https://api.scorecard.dev/projects/github.com/serhii12/burst/badge" alt="OpenSSF Scorecard"></a>
+</p>
+
+**Contents:** [What you can count on](#what-you-can-count-on) · [Quick start](#quick-start) · [Set up an account](#set-up-an-account) · [Use](#use) · [How a job moves](#how-a-job-moves) · [Patch review](#patch-review) · [The reaper](#the-reaper) · [Multi-host pools & host policy](#multi-host-pools--host-policy) · [For developers](#for-developers) · [Status](#status) · [Contributing](#contributing) · [License](#license)
+
+## What you can count on
+
+- **No secret leaves by accident.** The source export drops `.env`, keys, submodules, and symlinks, then scans every file before upload. A hit stops the run before any VM exists. The `provider.Provider` Seam has no option to pass host credentials or cloud keys into a sandbox.
+- **Every returned patch is hostile until proven clean.** Stage-1 grammar checks and a throwaway Git index inspect every file path, mode, and change. `burst` never applies a patch by itself, never stages, and never commits.
+- **Machines die.** Three layers clean them up: the run itself, `burst reap` (from any host in the pool), and the cloud's own timer.
+- **Two answers, not one.** Every job reports how your command ended *and* whether the machine is gone. If a machine may still exist, the exit code is `3`, whatever else happened.
+
+## Quick start
+
+You need **Go 1.27** or newer and **Git 2.40** or newer on macOS or Linux.
+
+### 1. Install
+
+```bash
+go install github.com/serhii12/burst/cmd/burst@latest
+```
+
+Or build a static binary from source:
+
+```bash
+git clone https://github.com/serhii12/burst.git
+cd burst
+CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o /tmp/burst ./cmd/burst
+sudo install -m 0755 /tmp/burst /usr/local/bin/burst
+```
+
+Prebuilt tarballs with `SHA256SUMS` and GitHub build provenance attestations are also published on [Releases](https://github.com/serhii12/burst/releases) for `darwin/arm64`, `darwin/amd64`, `linux/amd64`, and `linux/arm64`.
+
+### 2. Initialize config and pool key
+
+```bash
+burst init
+```
+
+This creates `~/.config/burst/config.json`, `config.example.json`, and an HMAC reap key at `~/.config/burst/secrets/reap-k1.key` (`0600`).
+
+### 3. Add a cloud key and verify
+
+1. Put one provider API key in `~/.config/burst/secrets/<name>.key` (mode `0600`, single line).
+2. Add the matching account and profile in `~/.config/burst/config.json` (copy from `config.example.json`).
+3. Check everything before spending a cent:
+
+```bash
+burst doctor
+```
+
+### 4. Run your first job
+
+```bash
+burst run -- pnpm test
+```
+
+## Set up an account
+
+Use a dedicated project or workspace that does nothing except burst jobs, with a hard spending cap.
+
+[docs/providers.md](docs/providers.md) lists links, exact API key scopes, rate limits, and quirks for every cloud. The short version:
+
+| Cloud | `account_id` | Needs | What the cloud does alone |
+|---|---|---|---|
+| **InstaBox** | Workspace ID | `template_id` or `snapshot_id` | Deletes the machine at the deadline, in any state |
+| **Heaven** | Project UUID | Key with `create`, `idle`, `pause`, `status`, `exec`, `result`, `files`, `delete` (`fork` for snapshots) | Stops at the deadline; storage is free |
+| **Boat** | `team_...` ID (and same `org` in options; personal accounts omit `org`) | `from` requires $100 plan; network rules require $500 plan | Stops and erases the disk |
+| **Agent37** | Any stable name (same on every host) | `type`, `region`, and automatic top-up turned off (network closed by default) | Sleeps after 5 idle minutes, deletes about an hour later |
+
+Set `"policy": { "require_native_delete": true }` in `config.json` to allow only clouds that delete machines by themselves (today, InstaBox).
+
+Set `patch_dir` if you want an extra copy of every returned patch saved outside `~/.local/state/burst/leases/`.
+
+## Use
+
+```bash
+burst run -- pnpm test                                   # run one job, bring back log + patch
+burst run --no-patch --setup "pnpm i" -- pnpm lint       # run checks only, no patch
+burst wave --shards 20 --no-patch -- ./shard.sh {i} {n}  # 20 sandboxes in parallel ({i}=1..20)
+burst wave --jobs jobs.jsonl --parallel 10               # run a list of jobs
+burst status                                             # list active and recent leases
+burst apply LEASE --check && burst apply LEASE           # verify, then apply patch locally
+burst apply LEASE --3way                                 # 3-way apply if local tree moved
+burst cancel LEASE                                       # or --wave ID, or --all
+burst collect LEASE                                      # recover a job after a local crash
+burst reap                                               # clean up expired or orphaned VMs
+burst prune --older 14d                                  # remove old finished leases
+```
+
+One line of `jobs.jsonl`:
+
+```json
+{"name":"lint","argv":["pnpm","exec","eslint","src"],"timeout":"10m","reports":["out/junit.xml"],"no_patch":true}
+```
+
+Use `"command"` instead of `"argv"` for a bash line.
+
+- **Export:** sends `HEAD` plus staged and unstaged changes to tracked files. Pass `--include PATH` for untracked files.
+- **Per-job env:** `--env-file PATH` sends variables made for that job only. `burst` refuses its own keys and personal login tokens.
+- **Output:** job stdout goes to stdout; status lines go to stderr. Pass `--json` for NDJSON events.
+- **Signals:** first Ctrl-C stops the job, collects results, and deletes the VM. Second Ctrl-C aborts cleanup immediately and exits `3`.
+- **Crash recovery:** `burst collect LEASE` finishes the job, fetches logs/patches, and deletes the VM (within the 15-minute orphan window before `reap` claims it). Do not move or delete the local repo before `burst apply`, because patch verification reads unchanged files from its Git objects.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every job passed and every machine is gone |
+| `1` | A job failed, exceeded its log limit, or returned a rejected patch (for `reap`: an alert) |
+| `2` | The cloud failed; all machines are confirmed gone |
+| `3` | A machine may still exist — run `burst reap` (for `reap`: pending deletion, broken list, or orphaned receipt) |
+| `4` | Bad usage, config, or host policy; nothing was created |
+| `130` | Interrupted cleanly; all machines are confirmed gone |
+
+Files follow XDG directories (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`):
+
+| What | Default location |
+|---|---|
+| Config and keys | `~/.config/burst` |
+| Leases, logs, patches, deletion receipts | `~/.local/state/burst` |
+| Secret-scan cache | `~/.cache/burst/scan` |
+
+## How a job moves
+
+1. **Export & scan:** packs `HEAD` + local edits into a throwaway Git index, drops secrets/symlinks/submodules, and scans every byte before any network call.
+2. **Admit:** checks host policy, account quotas, cooldowns, and existing cleanup debt (stopping with `3` if cleanup debt occupies available slots).
+3. **Create & tag:** boots a fresh VM tagged with HMAC-signed ownership labels (`burst.pool`, `burst.lease`, `burst.exp`, `burst.sig`).
+4. **Run & poll:** uploads the archive, launches a detached POSIX job, and streams logs via byte-offset polling so dropped exec connections never kill the job.
+5. **Quarantine & delete:** downloads logs/reports/patch, verifies the patch in a throwaway Git index, checks the owner labels once more, persists a write-ahead deletion receipt, and deletes the VM until confirmed gone. A VM with foreign or missing labels stays, and the exit code is `3`. The labels from the boot count only while the cloud is down. Any other unclear answer stops the delete.
+
+## Patch review
+
+`burst apply` enforces three tiers:
+
+- **Always refused:** paths escaping the repo, `.git/` paths, submodules, and case-insensitive filename collisions.
+- **Refused unless enabled in config:** symlinks and binary diffs.
+- **Requires `--allow-path PATH`:** CI workflows, Git hooks, agent/editor configs, `.env`, and key files.
+- **Requires `--force`:** scripts, lockfiles, `package.json`, `AGENTS.md`, new executables, Unicode bidi tricks, or patches that skipped binary/nested content.
+
+## The reaper
+
+`burst reap` lists each account once and reconciles machines against your pool's HMAC key:
+
+- Deletes machines that are past their deadline, unhealthy, or whose owning process died.
+- Never deletes a machine with missing or invalid `burst.sig` labels, or a lease seen twice — those raise alerts instead. Every signed row counts, even one that is unhealthy, already gone, or has no ID. So do receipts, local leases and `Inspect` answers, also under `--stateless`.
+- Never believes an answer that names another machine ID or none, or an error reply that is cut, over 64 KiB, or ambiguous JSON. None of them proves that a machine is gone. Neither does a finished operation, unless it is the very deletion that was asked for.
+- Never treats a broken or duplicate-key paginated list as complete (deletes nothing and exits `3`).
+- Never deletes or closes a missing-from-list lease without calling `Inspect` first to verify current ownership or confirm `gone`.
+- Works in a strict order: first every due `DELETE` for a listed machine, then a look at the hidden ones in turns, then the confirmations. One slow VM never starves the sweep.
+- Asks all hidden machines at once before the first `DELETE`, because one of them may carry the labels of a due one. That takes 2.5 seconds at most, and nothing when no machine is hidden. One that doesn't answer in that time can't raise the alert.
+- Writes a deletion receipt to `~/.local/state/burst/deletions` *before* sending `DELETE` and keeps it until the VM is confirmed gone (including under `--stateless`). It also stays after a broken list, and while a local lease that never learned its VM is still open. When a VM gets the labels of another lease, each lease keeps a receipt of its own. A receipt that was changed on disk counts as damaged, and the sweep exits `3`.
+
+### Scheduling `burst reap`
+
+Run `burst reap` every minute on an always-on host (or optionally on macOS):
+
+```bash
+burst print launchd        # macOS LaunchAgent plist
+burst print cron           # Linux /etc/cron.d snippet
+burst print systemd        # Linux systemd service + timer
+burst print reaper-config  # minimal config for a dedicated low-privilege reaper user
+```
+
+**Dedicated reaper user (optional, strongest setup):** run `burst reap --stateless` as a separate Linux user (e.g. `burst-ctl`) holding list+delete-only cloud keys that your normal dev/agent user cannot read. Share the same `pool` ID and `reap-k1.key`, then verify with `burst doctor --reaper --config /etc/burst/reaper/config.json`.
+
+**Rotating the reap key:** add the new key file under `reap_keys.files` on every host, switch `active` to it, and drop the old key after 24 hours.
+
+## Multi-host pools & host policy
+
+- **Share a pool across laptop and server:** run `burst init --pool <POOL_ID>` on the second host and copy `secrets/reap-k1.key` (`0600`). Either host can now reap sandboxes left behind if the other goes offline. Keep `reap-k1.key` and provider API keys in a password manager.
+- **Optional host policy (`/etc/burst/policy.json`):** on a shared Linux machine, root can create `/etc/burst/policy.json` to block specific usernames or directory trees from running `burst`. If the file does not exist, `burst` runs normally; if it exists and is unreadable or invalid, `burst` fails closed with exit `4`.
+
+## For developers
+
+```bash
+make          # gofmt, go vet, race test suite + archtest
+make fuzz     # 60s fuzz run on internal/patch
+make dist     # static binaries for darwin/arm64, linux/amd64, linux/arm64
+make live BURST_LIVE_CONFIG=~/.config/burst/config.json   # paid live check (1 VM/profile)
+```
+
+Read [AGENTS.md](AGENTS.md) before changing code. `internal/archtest` mechanically enforces the import DAG, zero third-party deps, strict typing, zero globals/`init()`, context propagation, and comment hygiene.
+
+| Module | What its Implementation hides |
+|---|---|
+| `internal/provider` | The single 9-method `Provider` Seam, fault taxonomy, and HMAC owner proof |
+| `internal/provider/{heaven,boat,instabox,agent37}` | One Adapter per cloud with all wire-format quirks |
+| `internal/provider/execfs` | Chunked file transfer over an exec channel |
+| `internal/guest` | Detached POSIX job scripts and strict output parsers |
+| `internal/source` | Isolated Git export and streaming secret scanner |
+| `internal/patch` | Stage-1 grammar validator, throwaway-index quarantine, and manual apply |
+| `internal/lease` | Atomic JSON leases, `flock` locks, quotas, and deletion receipts |
+| `internal/engine` | Admission gate, run/recovery lifecycle, waves, deletion settlement, and reaper |
+| `internal/{fsx,httpx,gitx}` | Durable files/locks, bounded HTTPS + retry/pacer, sealed Git helpers |
+| `internal/app` | CLI dispatch, config validation, and optional host policy |
+
+`internal/provider/providertest` runs one shared conformance suite against the in-memory Fake, OpenAPI-validated simulated clouds, and (under `-tags live`) real paid accounts.
+
+## Status
+
+All unit, race, fuzz, architecture, and simulated-cloud contract tests pass on macOS (CI runs them on both Ubuntu and macOS). **No paid cloud account has been called live yet.** Before relying on unattended waves, run `make live` on a disposable test account to verify:
+
+- Detached jobs survive the end of `Exec` on each cloud (covered by `make live`).
+- Stock Heaven images include a non-root user (otherwise set `guest_user` or use a custom snapshot).
+- `ubuntu` can access Docker on `agent37-ubuntu` when using `wait_docker`.
+- Boat always returns `holdsCreatorLogins` on your plan (missing field fails closed and deletes the VM).
+- Unpublished provider request limits on Heaven and Agent37.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md).
+
+## License
+
+[Apache-2.0](LICENSE)

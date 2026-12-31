@@ -1,0 +1,2206 @@
+{
+ "components": {
+  "schemas": {
+   "Cost": {
+    "properties": {
+     "per_hour_micros": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "settled": {
+      "type": "boolean"
+     },
+     "so_far_micros": {
+      "format": "int64",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "per_hour_micros",
+     "settled",
+     "so_far_micros"
+    ],
+    "type": "object"
+   },
+   "CreateRequest": {
+    "additionalProperties": false,
+    "dependentRequired": {
+     "template": [
+      "template_digest"
+     ],
+     "template_digest": [
+      "template"
+     ]
+    },
+    "dependentSchemas": {
+     "snapshot": {
+      "properties": {
+       "nested": false,
+       "outbound": false,
+       "size": false,
+       "template": false,
+       "template_digest": false
+      }
+     }
+    },
+    "properties": {
+     "budget_micros": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "idle_timeout_seconds": {
+      "maximum": 31536000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "labels": {
+      "additionalProperties": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxProperties": 32,
+      "propertyNames": {
+       "pattern": "^[a-zA-Z0-9_.-]{1,64}$",
+       "type": "string"
+      },
+      "type": "object"
+     },
+     "name": {
+      "pattern": "^[a-z][a-z0-9-]{0,62}$",
+      "type": "string"
+     },
+     "nested": {
+      "type": "boolean"
+     },
+     "outbound": {
+      "maxLength": 1024,
+      "pattern": "^(off|integrations|domains:(\\*\\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(,(\\*\\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*)$",
+      "type": "string"
+     },
+     "queue_timeout_seconds": {
+      "maximum": 86400,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "size": {
+      "enum": [
+       "small",
+       "medium",
+       "large"
+      ],
+      "type": "string"
+     },
+     "snapshot": {
+      "pattern": "^[a-z][a-z0-9-]{0,62}$",
+      "type": "string"
+     },
+     "stop_after_seconds": {
+      "maximum": 31535999,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "template": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+     },
+     "template_digest": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+     },
+     "wait_seconds": {
+      "maximum": 20,
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "type": "object"
+   },
+   "Direct": {
+    "properties": {
+     "expires_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "ticket": {
+      "type": "string"
+     },
+     "url": {
+      "format": "uri",
+      "type": "string"
+     }
+    },
+    "required": [
+     "expires_at",
+     "ticket",
+     "url"
+    ],
+    "type": "object"
+   },
+   "ErrorResponse": {
+    "properties": {
+     "error": {
+      "$ref": "#/components/schemas/Problem"
+     }
+    },
+    "required": [
+     "error"
+    ],
+    "type": "object"
+   },
+   "ExecRequest": {
+    "additionalProperties": false,
+    "dependentSchemas": {
+     "stdin_timeout_seconds": {
+      "properties": {
+       "stdin_open": {
+        "enum": [
+         true
+        ]
+       }
+      },
+      "required": [
+       "stdin_open"
+      ]
+     }
+    },
+    "properties": {
+     "command": {
+      "maxLength": 65536,
+      "minLength": 1,
+      "type": "string"
+     },
+     "cwd": {
+      "maxLength": 4096,
+      "type": "string"
+     },
+     "encoding": {
+      "enum": [
+       "utf-8",
+       "base64"
+      ],
+      "type": "string"
+     },
+     "env": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     },
+     "execution_timeout_seconds": {
+      "maximum": 86400,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "job": {
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "type": "string"
+     },
+     "stdin": {
+      "type": "string"
+     },
+     "stdin_open": {
+      "type": "boolean"
+     },
+     "stdin_timeout_seconds": {
+      "maximum": 86400,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "wait_seconds": {
+      "maximum": 20,
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "command"
+    ],
+    "type": "object"
+   },
+   "Job": {
+    "properties": {
+     "encoding": {
+      "anyOf": [
+       {
+        "enum": [
+         "utf-8",
+         "base64"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "string"
+       }
+      ]
+     },
+     "exit_code": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "finished_at": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "job": {
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "type": "string"
+     },
+     "next": {
+      "pattern": "^[0-9]{1,19}$",
+      "type": "string"
+     },
+     "reason": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Reason"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "sandbox": {
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "type": "string"
+     },
+     "started_at": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "state": {
+      "anyOf": [
+       {
+        "enum": [
+         "running",
+         "finished",
+         "cancelled",
+         "unknown"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "string"
+       }
+      ]
+     },
+     "stderr": {
+      "type": "string"
+     },
+     "stderr_bytes": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "stdout": {
+      "type": "string"
+     },
+     "stdout_bytes": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "truncated": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "encoding",
+     "exit_code",
+     "finished_at",
+     "job",
+     "next",
+     "reason",
+     "sandbox",
+     "started_at",
+     "state",
+     "stderr",
+     "stderr_bytes",
+     "stdout",
+     "stdout_bytes",
+     "truncated"
+    ],
+    "type": "object"
+   },
+   "Problem": {
+    "properties": {
+     "code": {
+      "anyOf": [
+       {
+        "enum": [
+         "invalid_request",
+         "unauthenticated",
+         "insufficient_credit",
+         "spending_cap_reached",
+         "budget_reached",
+         "permission_missing",
+         "forbidden",
+         "not_found",
+         "path_not_found",
+         "method_not_allowed",
+         "request_incomplete",
+         "name_taken",
+         "idempotency_key_reused",
+         "wrong_state",
+         "sandbox_busy",
+         "sandbox_outdated",
+         "snapshot_uploading",
+         "snapshot_unavailable",
+         "save_failed",
+         "memory_saved",
+         "memory_unusable",
+         "file_refused",
+         "path_exists",
+         "not_a_directory",
+         "directory_not_empty",
+         "text_not_found",
+         "text_not_unique",
+         "file_changed",
+         "outcome_unknown",
+         "size_unavailable",
+         "cannot_be_placed",
+         "domain_filter_unavailable",
+         "snapshot_lost",
+         "disk_lost",
+         "changed",
+         "too_large",
+         "too_many_requests",
+         "too_many_starts",
+         "too_many_sandboxes",
+         "too_many_snapshots",
+         "unavailable"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "string"
+       }
+      ]
+     },
+     "field": {
+      "type": "string"
+     },
+     "idempotency_key": {
+      "type": "string"
+     },
+     "limit": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "message": {
+      "type": "string"
+     },
+     "missing_micros": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "outcome_unknown": {
+      "type": "boolean"
+     },
+     "permission": {
+      "type": "string"
+     },
+     "retry_after_seconds": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "run": {
+      "type": "string"
+     },
+     "state": {
+      "anyOf": [
+       {
+        "enum": [
+         "queued",
+         "starting",
+         "running",
+         "pausing",
+         "stopping",
+         "deleting",
+         "paused",
+         "stopped",
+         "deleted",
+         "failed"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "string"
+       }
+      ]
+     }
+    },
+    "required": [
+     "code",
+     "message"
+    ],
+    "type": "object"
+   },
+   "Project": {
+    "properties": {
+     "cap_micros": {
+      "format": "int64",
+      "minimum": 0,
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "id": {
+      "format": "uuid",
+      "type": "string"
+     },
+     "idle_timeout_seconds": {
+      "format": "int64",
+      "maximum": 31536000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "name": {
+      "type": "string"
+     },
+     "personal": {
+      "type": "boolean"
+     },
+     "role": {
+      "type": "string"
+     },
+     "workspace": {
+      "type": "string"
+     },
+     "workspace_id": {
+      "format": "uuid",
+      "type": "string"
+     },
+     "workspace_role": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "name",
+     "role",
+     "cap_micros",
+     "idle_timeout_seconds"
+    ],
+    "type": "object"
+   },
+   "ProjectInfo": {
+    "properties": {
+     "actions": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "project": {
+      "$ref": "#/components/schemas/Project"
+     },
+     "projects": {
+      "items": {
+       "$ref": "#/components/schemas/Project"
+      },
+      "type": "array"
+     },
+     "selected": {
+      "format": "uuid",
+      "type": "string"
+     }
+    },
+    "required": [
+     "actions",
+     "project",
+     "projects",
+     "selected"
+    ],
+    "type": "object"
+   },
+   "Reason": {
+    "properties": {
+     "code": {
+      "type": "string"
+     },
+     "message": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "code",
+     "message"
+    ],
+    "type": "object"
+   },
+   "Sandbox": {
+    "properties": {
+     "cost": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Cost"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "created_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "idle_pause_at": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "idle_timeout_seconds": {
+      "format": "int64",
+      "minimum": 0,
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "labels": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     },
+     "name": {
+      "pattern": "^[a-z][a-z0-9-]{0,62}$",
+      "type": "string"
+     },
+     "nested": {
+      "type": "boolean"
+     },
+     "queue_expires_at": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "queued_at": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "reason": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Reason"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "restarted_at": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "run": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "sandbox": {
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "type": "string"
+     },
+     "size": {
+      "anyOf": [
+       {
+        "enum": [
+         "small",
+         "medium",
+         "large"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "string"
+       }
+      ]
+     },
+     "started_at": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "state": {
+      "anyOf": [
+       {
+        "enum": [
+         "queued",
+         "starting",
+         "running",
+         "pausing",
+         "stopping",
+         "deleting",
+         "paused",
+         "stopped",
+         "deleted",
+         "failed"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "string"
+       }
+      ]
+     },
+     "stop_at": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "stopped_at": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "template": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "template_digest": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "cost",
+     "created_at",
+     "idle_pause_at",
+     "idle_timeout_seconds",
+     "labels",
+     "name",
+     "nested",
+     "queue_expires_at",
+     "queued_at",
+     "reason",
+     "run",
+     "sandbox",
+     "size",
+     "started_at",
+     "state",
+     "stop_at",
+     "stopped_at",
+     "template",
+     "template_digest"
+    ],
+    "type": "object"
+   },
+   "SandboxPage": {
+    "properties": {
+     "next_cursor": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "sandboxes": {
+      "items": {
+       "$ref": "#/components/schemas/Sandbox"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "next_cursor",
+     "sandboxes"
+    ],
+    "type": "object"
+   },
+   "Snapshot": {
+    "properties": {
+     "bytes": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "created_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "nested": {
+      "type": "boolean"
+     },
+     "sandbox": {
+      "type": "string"
+     },
+     "size": {
+      "anyOf": [
+       {
+        "enum": [
+         "small",
+         "medium",
+         "large"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "string"
+       }
+      ]
+     },
+     "snapshot": {
+      "pattern": "^[a-z][a-z0-9-]{0,62}$",
+      "type": "string"
+     },
+     "source_run": {
+      "type": "string"
+     },
+     "state": {
+      "anyOf": [
+       {
+        "enum": [
+         "ready",
+         "deleted",
+         "lost"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "string"
+       }
+      ]
+     }
+    },
+    "required": [
+     "bytes",
+     "created_at",
+     "nested",
+     "sandbox",
+     "size",
+     "snapshot",
+     "source_run",
+     "state"
+    ],
+    "type": "object"
+   },
+   "SnapshotList": {
+    "properties": {
+     "snapshots": {
+      "items": {
+       "$ref": "#/components/schemas/Snapshot"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "snapshots"
+    ],
+    "type": "object"
+   },
+   "TransferRequest": {
+    "additionalProperties": false,
+    "properties": {
+     "data": {
+      "contentEncoding": "base64",
+      "type": "string"
+     },
+     "run": {
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "type": "string"
+     },
+     "transfer": {
+      "$ref": "#/components/schemas/TransferStep"
+     }
+    },
+    "required": [
+     "transfer"
+    ],
+    "type": "object"
+   },
+   "TransferResult": {
+    "properties": {
+     "changed": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "committed": {
+      "type": "boolean"
+     },
+     "data": {
+      "contentEncoding": "base64",
+      "type": "string"
+     },
+     "digest": {
+      "type": "string"
+     },
+     "direct": {
+      "$ref": "#/components/schemas/Direct"
+     },
+     "directory": {
+      "type": "boolean"
+     },
+     "entries": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "executable": {
+      "type": "boolean"
+     },
+     "files": {
+      "format": "int64",
+      "minimum": 0,
+      "type": "integer"
+     },
+     "growing": {
+      "type": "boolean"
+     },
+     "offset": {
+      "format": "int64",
+      "minimum": 0,
+      "type": "integer"
+     },
+     "run": {
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "type": "string"
+     },
+     "size": {
+      "format": "int64",
+      "minimum": 0,
+      "type": "integer"
+     },
+     "skipped": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "run",
+     "size",
+     "offset"
+    ],
+    "type": "object"
+   },
+   "TransferStep": {
+    "additionalProperties": false,
+    "properties": {
+     "digest": {
+      "type": "string"
+     },
+     "direction": {
+      "enum": [
+       "upload",
+       "download",
+       "unpack",
+       "pack"
+      ],
+      "type": "string"
+     },
+     "executable": {
+      "type": "boolean"
+     },
+     "id": {
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "type": "string"
+     },
+     "offset": {
+      "format": "int64",
+      "minimum": 0,
+      "type": "integer"
+     },
+     "path": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "type": "string"
+     },
+     "size": {
+      "format": "int64",
+      "minimum": 0,
+      "type": "integer"
+     },
+     "step": {
+      "enum": [
+       "start",
+       "mkdir",
+       "status",
+       "chunk",
+       "commit",
+       "abort"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "direction",
+     "step",
+     "path"
+    ],
+    "type": "object"
+   },
+   "UploadResult": {
+    "properties": {
+     "bytes": {
+      "format": "int64",
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "bytes"
+    ],
+    "type": "object"
+   },
+   "Wallet": {
+    "properties": {
+     "available_micros": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "cap_micros": {
+      "format": "int64",
+      "minimum": 0,
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "funded_micros": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "held_micros": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "shared": {
+      "type": "boolean"
+     },
+     "spent_micros": {
+      "format": "int64",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "available_micros",
+     "cap_micros",
+     "funded_micros",
+     "held_micros",
+     "shared",
+     "spent_micros"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "info": {
+  "title": "Heaven Sandboxes",
+  "version": "2.0.0",
+  "x-slice": "only the operations burst calls; prose stripped; fetched 2026-12-31"
+ },
+ "openapi": "3.1.0",
+ "paths": {
+  "/v2/project": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ProjectInfo"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "idempotency": "read",
+     "permissions": []
+    }
+   }
+  },
+  "/v2/project/wallet": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Wallet"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "idempotency": "read",
+     "permissions": [
+      {
+       "any_of": [
+        "wallet"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "/v2/runs/{run}": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "run",
+      "required": true,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "wait_seconds",
+      "required": false,
+      "schema": {
+       "maximum": 20,
+       "minimum": 0,
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Sandbox"
+        }
+       }
+      }
+     },
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Sandbox"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "follow": {
+      "fallback": {
+       "operation": "sandbox_status",
+       "with": {
+        "id": "sandbox"
+       }
+      },
+      "operation": "sandbox_run",
+      "state": "state",
+      "while": [
+       "queued",
+       "starting",
+       "pausing",
+       "stopping",
+       "deleting"
+      ],
+      "with": {
+       "run": "run"
+      }
+     },
+     "idempotency": "read",
+     "permissions": [
+      {
+       "any_of": [
+        "status"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "/v2/runs/{run}/cancel": {
+   "post": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "header",
+      "name": "Idempotency-Key",
+      "required": false,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "run",
+      "required": true,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+       }
+      }
+     },
+     "required": false
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Sandbox"
+        }
+       }
+      }
+     },
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Sandbox"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "follow": {
+      "fallback": {
+       "operation": "sandbox_status",
+       "with": {
+        "id": "sandbox"
+       }
+      },
+      "operation": "sandbox_run",
+      "state": "state",
+      "while": [
+       "queued",
+       "starting",
+       "pausing",
+       "stopping",
+       "deleting"
+      ],
+      "with": {
+       "run": "run"
+      }
+     },
+     "idempotency": "key",
+     "permissions": [
+      {
+       "any_of": [
+        "cancel"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "/v2/sandboxes": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "state",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "label",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "maximum": 200,
+       "minimum": 1,
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "cursor",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SandboxPage"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "idempotency": "read",
+     "page": {
+      "cursor": "cursor",
+      "items": "sandboxes",
+      "last": "null",
+      "limit": "limit",
+      "next": "next_cursor"
+     },
+     "permissions": [
+      {
+       "any_of": [
+        "status"
+       ]
+      }
+     ]
+    }
+   },
+   "post": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "header",
+      "name": "Idempotency-Key",
+      "required": false,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CreateRequest"
+       }
+      }
+     },
+     "required": false
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Sandbox"
+        }
+       }
+      }
+     },
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Sandbox"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "follow": {
+      "fallback": {
+       "operation": "sandbox_status",
+       "with": {
+        "id": "sandbox"
+       }
+      },
+      "goals": [
+       "running"
+      ],
+      "operation": "sandbox_run",
+      "state": "state",
+      "while": [
+       "queued",
+       "starting",
+       "pausing",
+       "stopping",
+       "deleting"
+      ],
+      "with": {
+       "run": "run"
+      }
+     },
+     "idempotency": "key",
+     "permissions": [
+      {
+       "any_of": [
+        "create"
+       ]
+      },
+      {
+       "any_of": [
+        "fork"
+       ],
+       "when": {
+        "field": "snapshot"
+       }
+      },
+      {
+       "any_of": [
+        "idle"
+       ],
+       "when": {
+        "field": "idle_timeout_seconds"
+       }
+      },
+      {
+       "any_of": [
+        "status"
+       ],
+       "when": {
+        "above": 0,
+        "field": "idle_timeout_seconds"
+       }
+      },
+      {
+       "any_of": [
+        "pause"
+       ],
+       "when": {
+        "above": 0,
+        "field": "idle_timeout_seconds",
+        "nested": false
+       }
+      },
+      {
+       "any_of": [
+        "stop"
+       ],
+       "when": {
+        "above": 0,
+        "field": "idle_timeout_seconds",
+        "nested": true
+       }
+      },
+      {
+       "any_of": [
+        "pause"
+       ],
+       "when": {
+        "above": 0,
+        "field": "idle_timeout_seconds",
+        "nested": true,
+        "with": "snapshot"
+       }
+      }
+     ]
+    }
+   }
+  },
+  "/v2/sandboxes/{id}": {
+   "delete": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "header",
+      "name": "Idempotency-Key",
+      "required": false,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "wait_seconds",
+      "required": false,
+      "schema": {
+       "maximum": 20,
+       "minimum": 0,
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Sandbox"
+        }
+       }
+      }
+     },
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Sandbox"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "follow": {
+      "fallback": {
+       "operation": "sandbox_status",
+       "with": {
+        "id": "sandbox"
+       }
+      },
+      "goals": [
+       "deleted",
+       "failed"
+      ],
+      "operation": "sandbox_run",
+      "state": "state",
+      "while": [
+       "queued",
+       "starting",
+       "pausing",
+       "stopping",
+       "deleting"
+      ],
+      "with": {
+       "run": "run"
+      }
+     },
+     "idempotency": "key",
+     "permissions": [
+      {
+       "any_of": [
+        "delete"
+       ]
+      }
+     ]
+    }
+   },
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "wait_seconds",
+      "required": false,
+      "schema": {
+       "maximum": 20,
+       "minimum": 0,
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Sandbox"
+        }
+       }
+      }
+     },
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Sandbox"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "follow": {
+      "fallback": {
+       "operation": "sandbox_status",
+       "with": {
+        "id": "sandbox"
+       }
+      },
+      "operation": "sandbox_run",
+      "state": "state",
+      "while": [
+       "queued",
+       "starting",
+       "pausing",
+       "stopping",
+       "deleting"
+      ],
+      "with": {
+       "run": "run"
+      }
+     },
+     "idempotency": "read",
+     "permissions": [
+      {
+       "any_of": [
+        "status"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "/v2/sandboxes/{id}/exec": {
+   "post": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "header",
+      "name": "Idempotency-Key",
+      "required": false,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ExecRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "follow": {
+      "operation": "sandbox_result",
+      "state": "state",
+      "while": [
+       "running"
+      ],
+      "with": {
+       "id": "sandbox",
+       "job": "job"
+      }
+     },
+     "full_read": {
+      "operation": "sandbox_logs",
+      "when": "truncated",
+      "with": {
+       "id": "sandbox",
+       "job": "job"
+      }
+     },
+     "idempotency": "key",
+     "max_bytes": {
+      "stdin": 1048576
+     },
+     "permissions": [
+      {
+       "any_of": [
+        "exec"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "/v2/sandboxes/{id}/files": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "path",
+      "required": true,
+      "schema": {
+       "maxLength": 4096,
+       "minLength": 1,
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "format": "binary",
+         "type": "string"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "idempotency": "read",
+     "permissions": [
+      {
+       "any_of": [
+        "files"
+       ]
+      }
+     ]
+    }
+   },
+   "post": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "header",
+      "name": "Idempotency-Key",
+      "required": false,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "path",
+      "required": true,
+      "schema": {
+       "maxLength": 4096,
+       "minLength": 1,
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "format": "binary",
+        "type": "string"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/UploadResult"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "idempotency": "key",
+     "permissions": [
+      {
+       "any_of": [
+        "files"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "/v2/sandboxes/{id}/jobs/{job}": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "job",
+      "required": true,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "wait_seconds",
+      "required": false,
+      "schema": {
+       "maximum": 20,
+       "minimum": 0,
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "follow": {
+      "operation": "sandbox_result",
+      "state": "state",
+      "while": [
+       "running"
+      ],
+      "with": {
+       "id": "sandbox",
+       "job": "job"
+      }
+     },
+     "full_read": {
+      "operation": "sandbox_logs",
+      "when": "truncated",
+      "with": {
+       "id": "sandbox",
+       "job": "job"
+      }
+     },
+     "idempotency": "read",
+     "permissions": [
+      {
+       "any_of": [
+        "result"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "/v2/sandboxes/{id}/transfer": {
+   "post": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     },
+     {
+      "in": "header",
+      "name": "Heaven-Direct",
+      "schema": {
+       "const": "1",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}$",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TransferRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TransferResult"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "idempotency": "fields",
+     "max_bytes": {
+      "data": 524288
+     },
+     "permissions": [
+      {
+       "any_of": [
+        "files"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "/v2/snapshots": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "project",
+      "schema": {
+       "format": "uuid",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SnapshotList"
+        }
+       }
+      }
+     },
+     "default": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      }
+     }
+    },
+    "x-heaven": {
+     "idempotency": "read",
+     "permissions": [
+      {
+       "any_of": [
+        "fork"
+       ]
+      }
+     ]
+    }
+   }
+  }
+ },
+ "servers": [
+  {
+   "url": "https://heaven.dev"
+  }
+ ]
+}

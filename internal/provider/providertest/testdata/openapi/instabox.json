@@ -1,0 +1,3162 @@
+{
+ "components": {
+  "parameters": {
+   "ConfirmDelete": {
+    "in": "header",
+    "name": "X-Confirm-Delete",
+    "required": false,
+    "schema": {
+     "type": "string"
+    }
+   },
+   "IdempotencyKey": {
+    "in": "header",
+    "name": "Idempotency-Key",
+    "required": true,
+    "schema": {
+     "maxLength": 200,
+     "minLength": 1,
+     "pattern": "^[\\x21-\\x7e]+$",
+     "type": "string"
+    }
+   },
+   "MachineID": {
+    "in": "path",
+    "name": "id",
+    "required": true,
+    "schema": {
+     "pattern": "^m_[a-z2-7]{26}$",
+     "type": "string"
+    }
+   },
+   "MachineRef": {
+    "in": "path",
+    "name": "id",
+    "required": true,
+    "schema": {
+     "pattern": "^(m_[a-z2-7]{26}|[A-Za-z0-9][A-Za-z0-9-]{0,62})$",
+     "type": "string"
+    }
+   }
+  },
+  "responses": {
+   "BadRequest": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/ErrorBody"
+      }
+     }
+    }
+   },
+   "Conflict": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/ErrorBody"
+      }
+     }
+    }
+   },
+   "Internal": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/ErrorBody"
+      }
+     }
+    }
+   },
+   "NotFound": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/ErrorBody"
+      }
+     }
+    }
+   },
+   "OperationAccepted": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Operation"
+      }
+     }
+    }
+   },
+   "PaymentRequired": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/ErrorBody"
+      }
+     }
+    }
+   },
+   "PermissionDenied": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/ErrorBody"
+      }
+     }
+    }
+   },
+   "QuotaExceeded": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/ErrorBody"
+      }
+     }
+    }
+   },
+   "Unauthenticated": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/ErrorBody"
+      }
+     }
+    }
+   },
+   "Unavailable": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/ErrorBody"
+      }
+     }
+    },
+    "headers": {
+     "Retry-After": {
+      "schema": {
+       "minimum": 1,
+       "type": "integer"
+      }
+     }
+    }
+   }
+  },
+  "schemas": {
+   "AutoSuspendAfterSeconds": {
+    "type": "integer"
+   },
+   "CreateMachineRequest": {
+    "additionalProperties": false,
+    "properties": {
+     "acceptMinimumLease": {
+      "type": "boolean"
+     },
+     "agentAccounts": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     },
+     "agentLogins": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "appModel": {
+      "type": "string"
+     },
+     "appServices": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "appTemplateId": {
+      "type": "string"
+     },
+     "archiveSeconds": {
+      "maximum": 86400,
+      "minimum": 60,
+      "type": "integer"
+     },
+     "autoSuspendAfterSeconds": {
+      "$ref": "#/components/schemas/AutoSuspendAfterSeconds"
+     },
+     "deleteAfterSeconds": {
+      "maximum": 86400,
+      "minimum": 60,
+      "type": "integer"
+     },
+     "desiredState": {
+      "enum": [
+       "running",
+       "stopped"
+      ],
+      "type": "string"
+     },
+     "directSecrets": {
+      "items": {
+       "$ref": "#/components/schemas/DirectSecret"
+      },
+      "maxItems": 64,
+      "type": "array"
+     },
+     "env": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "maxProperties": 128,
+      "type": "object"
+     },
+     "envSecrets": {
+      "default": [],
+      "items": {
+       "$ref": "#/components/schemas/SecretName"
+      },
+      "type": "array"
+     },
+     "failFast": {
+      "default": false,
+      "type": "boolean"
+     },
+     "gpu": {
+      "type": "string"
+     },
+     "guestUser": {
+      "maxLength": 32,
+      "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
+      "type": "string"
+     },
+     "identities": {
+      "items": {
+       "$ref": "#/components/schemas/IdentityName"
+      },
+      "maxItems": 4,
+      "type": "array"
+     },
+     "imageId": {
+      "deprecated": true,
+      "type": "string"
+     },
+     "macPerMinute": {
+      "type": "boolean"
+     },
+     "maxRunMinutes": {
+      "$ref": "#/components/schemas/MaxRunMinutes"
+     },
+     "memMiB": {
+      "minimum": 1,
+      "type": "integer"
+     },
+     "metadata": {
+      "$ref": "#/components/schemas/Metadata"
+     },
+     "model": {
+      "deprecated": true,
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "networkPolicy": {
+      "$ref": "#/components/schemas/NetworkPolicy"
+     },
+     "orgId": {
+      "type": "string"
+     },
+     "persistentDiskGiB": {
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pool": {
+      "type": "string"
+     },
+     "queue": {
+      "$ref": "#/components/schemas/QueueRequest"
+     },
+     "rootDiskGiB": {
+      "minimum": 1,
+      "type": "integer"
+     },
+     "secrets": {
+      "$ref": "#/components/schemas/SecretSelection"
+     },
+     "snapshotId": {
+      "type": "string"
+     },
+     "templateId": {
+      "type": "string"
+     },
+     "templateVersion": {
+      "type": "string"
+     },
+     "vault": {
+      "type": "boolean"
+     },
+     "vcpus": {
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "type": "object"
+   },
+   "DirectSecret": {
+    "properties": {
+     "env": {
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+      "type": "string"
+     },
+     "file": {
+      "maxLength": 255,
+      "type": "string"
+     },
+     "secret": {
+      "$ref": "#/components/schemas/SecretName"
+     }
+    },
+    "required": [
+     "secret"
+    ],
+    "type": "object"
+   },
+   "DiskWarning": {
+    "properties": {
+     "level": {
+      "enum": [
+       "ok",
+       "high",
+       "critical",
+       "full"
+      ],
+      "type": "string"
+     },
+     "message": {
+      "type": "string"
+     },
+     "mount": {
+      "type": "string"
+     },
+     "noSpace": {
+      "type": "boolean"
+     },
+     "usedPct": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "mount",
+     "usedPct",
+     "level",
+     "message"
+    ],
+    "type": "object"
+   },
+   "Error": {
+    "properties": {
+     "at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "code": {
+      "enum": [
+       "unauthenticated",
+       "missing_key",
+       "malformed_key",
+       "invalid_key",
+       "expired_key",
+       "revoked_key",
+       "session_expired",
+       "missing_scope",
+       "permission_denied",
+       "account_disabled",
+       "not_found",
+       "bad_request",
+       "feature_disabled",
+       "unknown_field",
+       "operation_conflict",
+       "idempotency_conflict",
+       "machine_not_running",
+       "restore_unavailable",
+       "delete_confirmation_required",
+       "fork_unavailable",
+       "machine_cooldown",
+       "max_run_disabled",
+       "desktop_not_running",
+       "disk_too_small",
+       "grow_needs_stop",
+       "resize_restart_off",
+       "private_ports_unavailable",
+       "quota_exceeded",
+       "no_capacity",
+       "queue_expired",
+       "host_unavailable",
+       "metrics_unavailable",
+       "logs_unavailable",
+       "read_timeout",
+       "restore_failed",
+       "internal",
+       "authorization_pending",
+       "slow_down",
+       "expired_token",
+       "access_denied",
+       "invalid_grant",
+       "invite_required",
+       "card_required",
+       "invite_invalid",
+       "invite_email_mismatch",
+       "api_key_expired",
+       "api_key_revoked",
+       "insufficient_scope",
+       "orca_unsupported",
+       "runtime_not_ready",
+       "spec_not_allowed",
+       "template_not_allowed",
+       "template_limit",
+       "template_job_only",
+       "kernel_unavailable",
+       "template_unavailable",
+       "invalid_guest_user",
+       "vault_unavailable",
+       "vault_retired",
+       "credit_exhausted",
+       "spend_limit_reached",
+       "minimum_lease_required",
+       "subscription_required",
+       "payment_method_required",
+       "early_allowance_ended",
+       "rate_limited",
+       "concurrency_limit",
+       "queue_limit",
+       "payment_failed",
+       "missing_parent",
+       "not_a_file",
+       "no_space",
+       "too_large",
+       "data_disk_not_browsable",
+       "support_unavailable",
+       "host_oom",
+       "vmm_crashed",
+       "guest_reboot_loop",
+       "disk_writes_lost"
+      ],
+      "type": "string"
+     },
+     "docs": {
+      "format": "uri",
+      "type": "string"
+     },
+     "docs_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "hint": {
+      "type": "string"
+     },
+     "message": {
+      "type": "string"
+     },
+     "operationId": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "payUrl": {
+      "format": "uri",
+      "type": "string"
+     },
+     "reason": {
+      "enum": [
+       "missing_key",
+       "malformed_key",
+       "invalid_key",
+       "expired_key",
+       "revoked_key",
+       "session_expired",
+       "missing_scope",
+       "abuse_egress_blocklist",
+       "abuse_network_flows",
+       "abuse_cpu",
+       "source_host_unavailable",
+       "source_host_full",
+       "source_not_local",
+       "card_declined",
+       "authentication_required",
+       "creates_per_day",
+       "starts_per_day",
+       "starts_per_hour",
+       "starts_per_minute"
+      ],
+      "type": "string"
+     },
+     "requestId": {
+      "type": "string"
+     },
+     "requiredScopes": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "retryAfterSeconds": {
+      "minimum": 1,
+      "type": "integer"
+     },
+     "retryAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "retryable": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "code",
+     "message",
+     "requestId",
+     "retryable",
+     "operationId"
+    ],
+    "type": "object"
+   },
+   "ErrorBody": {
+    "properties": {
+     "error": {
+      "$ref": "#/components/schemas/Error"
+     }
+    },
+    "required": [
+     "error"
+    ],
+    "type": "object"
+   },
+   "ExecRequest": {
+    "oneOf": [
+     {
+      "not": {
+       "required": [
+        "argv"
+       ]
+      },
+      "properties": {
+       "cmd": {
+        "minLength": 1
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     },
+     {
+      "properties": {
+       "cmd": {
+        "maxLength": 0
+       }
+      },
+      "required": [
+       "argv"
+      ]
+     }
+    ],
+    "properties": {
+     "argv": {
+      "items": {
+       "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+     },
+     "cmd": {
+      "maxLength": 65536,
+      "type": "string"
+     },
+     "cwd": {
+      "maxLength": 4096,
+      "type": "string"
+     },
+     "envs": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "maxProperties": 256,
+      "type": "object"
+     },
+     "historyCommand": {
+      "type": "string"
+     },
+     "noHistory": {
+      "type": "boolean"
+     },
+     "secretEnvs": {
+      "additionalProperties": {
+       "$ref": "#/components/schemas/SecretName"
+      },
+      "maxProperties": 64,
+      "type": "object"
+     },
+     "stdin": {
+      "type": "string"
+     },
+     "timeoutSeconds": {
+      "maximum": 600,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "type": "object"
+   },
+   "ExecResult": {
+    "properties": {
+     "diskWarning": {
+      "$ref": "#/components/schemas/DiskWarning"
+     },
+     "exitCode": {
+      "type": "integer"
+     },
+     "invalidUtf8": {
+      "type": "boolean"
+     },
+     "oomKill": {
+      "$ref": "#/components/schemas/OOMKill"
+     },
+     "oomKilled": {
+      "type": "boolean"
+     },
+     "signal": {
+      "type": "string"
+     },
+     "stderr": {
+      "type": "string"
+     },
+     "stdout": {
+      "type": "string"
+     },
+     "timedOut": {
+      "type": "boolean"
+     },
+     "truncated": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "stdout",
+     "stderr",
+     "exitCode",
+     "timedOut",
+     "truncated"
+    ],
+    "type": "object"
+   },
+   "FileWritten": {
+    "properties": {
+     "created": {
+      "type": "boolean"
+     },
+     "mode": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "sha256": {
+      "type": "string"
+     },
+     "size": {
+      "format": "int64",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "path",
+     "size",
+     "sha256",
+     "mode",
+     "created"
+    ],
+    "type": "object"
+   },
+   "IdentityName": {
+    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+    "type": "string"
+   },
+   "Machine": {
+    "properties": {
+     "abuseLock": {
+      "$ref": "#/components/schemas/MachineAbuseLock"
+     },
+     "archiveAt": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "autoSuspendAfterSeconds": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "autoSuspendedAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "ciJob": {
+      "$ref": "#/components/schemas/MachineCIJob"
+     },
+     "cooldownReason": {
+      "enum": [
+       "abuse_egress_blocklist",
+       "abuse_network_flows",
+       "abuse_cpu",
+       "abuse_proxy",
+       "abuse_lockstep",
+       "abuse_admin",
+       "abuse_ban_return",
+       "abuse_maxrun_reset",
+       "admin_hold"
+      ],
+      "type": "string"
+     },
+     "cooldownUntil": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "createdAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "createdByApp": {
+      "$ref": "#/components/schemas/OAuthAppRef"
+     },
+     "deleteAt": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "desiredState": {
+      "$ref": "#/components/schemas/MachineState"
+     },
+     "earlyAllowanceEnded": {
+      "readOnly": true,
+      "type": "boolean"
+     },
+     "envNames": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "ephemeral": {
+      "readOnly": true,
+      "type": "boolean"
+     },
+     "free": {
+      "readOnly": true,
+      "type": "boolean"
+     },
+     "gpuRuntimeExpiredMinutes": {
+      "maximum": 2147483647,
+      "minimum": 0,
+      "readOnly": true,
+      "type": "integer"
+     },
+     "guestUser": {
+      "readOnly": true,
+      "type": "string"
+     },
+     "id": {
+      "type": "string"
+     },
+     "image": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/SnapshotRef"
+       }
+      ],
+      "deprecated": true
+     },
+     "lastError": {
+      "$ref": "#/components/schemas/Error"
+     },
+     "lastOom": {
+      "$ref": "#/components/schemas/OOMKill"
+     },
+     "lease": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/MachineLease"
+       }
+      ]
+     },
+     "macPerMinute": {
+      "type": "boolean"
+     },
+     "maxRunMinutes": {
+      "$ref": "#/components/schemas/MaxRunMinutes"
+     },
+     "metadata": {
+      "$ref": "#/components/schemas/Metadata"
+     },
+     "name": {
+      "type": "string"
+     },
+     "networkPolicy": {
+      "$ref": "#/components/schemas/NetworkPolicy"
+     },
+     "oomKills": {
+      "format": "int64",
+      "readOnly": true,
+      "type": "integer"
+     },
+     "operationId": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "orgId": {
+      "readOnly": true,
+      "type": "string"
+     },
+     "queue": {
+      "$ref": "#/components/schemas/MachineQueue"
+     },
+     "readyAt": {
+      "format": "date-time",
+      "readOnly": true,
+      "type": "string"
+     },
+     "revision": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "runStartedAt": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "runtime": {
+      "$ref": "#/components/schemas/Runtime"
+     },
+     "snapshot": {
+      "$ref": "#/components/schemas/SnapshotRef"
+     },
+     "spec": {
+      "$ref": "#/components/schemas/MachineSpec"
+     },
+     "state": {
+      "$ref": "#/components/schemas/MachineState"
+     },
+     "storage": {
+      "$ref": "#/components/schemas/Storage"
+     },
+     "suspendable": {
+      "type": "boolean"
+     },
+     "template": {
+      "$ref": "#/components/schemas/TemplateRef"
+     },
+     "updatedAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "vault": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "id",
+     "name",
+     "desiredState",
+     "state",
+     "revision",
+     "operationId",
+     "template",
+     "spec",
+     "storage",
+     "runtime",
+     "autoSuspendAfterSeconds",
+     "maxRunMinutes",
+     "runStartedAt",
+     "cooldownUntil",
+     "metadata",
+     "vault",
+     "guestUser",
+     "orgId",
+     "createdAt",
+     "updatedAt"
+    ],
+    "type": "object"
+   },
+   "MachineAbuseLock": {
+    "properties": {
+     "appeal": {
+      "type": "string"
+     },
+     "at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "coreShare": {
+      "type": "number"
+     },
+     "count": {
+      "type": "integer"
+     },
+     "dst": {
+      "type": "string"
+     },
+     "explanation": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string"
+     },
+     "pool": {
+      "type": "string"
+     },
+     "port": {
+      "type": "integer"
+     },
+     "process": {
+      "type": "string"
+     },
+     "what": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "at",
+     "explanation",
+     "what",
+     "appeal"
+    ],
+    "type": "object"
+   },
+   "MachineCIJob": {
+    "properties": {
+     "jobId": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "repo": {
+      "type": "string"
+     },
+     "url": {
+      "type": "string"
+     }
+    },
+    "type": "object"
+   },
+   "MachineLease": {
+    "properties": {
+     "chargeUntil": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "hourUSD": {
+      "type": "number"
+     },
+     "id": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "minuteUSD": {
+      "type": "number"
+     },
+     "startedAt": {
+      "format": "date-time",
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "startedAt",
+     "chargeUntil",
+     "hourUSD"
+    ],
+    "type": "object"
+   },
+   "MachineList": {
+    "properties": {
+     "machines": {
+      "items": {
+       "$ref": "#/components/schemas/Machine"
+      },
+      "type": "array"
+     },
+     "nextCursor": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "machines",
+     "nextCursor"
+    ],
+    "type": "object"
+   },
+   "MachineQueue": {
+    "properties": {
+     "autoLease": {
+      "type": "boolean"
+     },
+     "autoStart": {
+      "type": "boolean"
+     },
+     "cancelling": {
+      "type": "boolean"
+     },
+     "enqueuedAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "expiresAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "gpuType": {
+      "type": "string"
+     },
+     "gpus": {
+      "minimum": 1,
+      "type": "integer"
+     },
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "enum": [
+       "create",
+       "start"
+      ],
+      "type": "string"
+     },
+     "offerExpiresAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "offerHours": {
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pool": {
+      "type": "string"
+     },
+     "position": {
+      "minimum": 1,
+      "type": "integer"
+     },
+     "state": {
+      "enum": [
+       "queued",
+       "offered",
+       "dispatched"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "kind",
+     "state",
+     "enqueuedAt",
+     "expiresAt"
+    ],
+    "type": "object"
+   },
+   "MachineSpec": {
+    "properties": {
+     "gpuType": {
+      "type": "string"
+     },
+     "gpus": {
+      "type": "integer"
+     },
+     "memMiB": {
+      "type": "integer"
+     },
+     "persistentDiskGiB": {
+      "type": "integer"
+     },
+     "rootDiskGiB": {
+      "type": "integer"
+     },
+     "vcpus": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "vcpus",
+     "memMiB",
+     "persistentDiskGiB"
+    ],
+    "type": "object"
+   },
+   "MachineState": {
+    "enum": [
+     "creating",
+     "starting",
+     "running",
+     "stopping",
+     "stopped",
+     "suspending",
+     "suspended",
+     "resuming",
+     "deleting",
+     "deleted",
+     "error"
+    ],
+    "type": "string"
+   },
+   "MaxRunMinutes": {
+    "maximum": 2147483647,
+    "minimum": -1,
+    "type": "integer"
+   },
+   "Metadata": {
+    "additionalProperties": {
+     "type": "string"
+    },
+    "type": "object"
+   },
+   "NetworkPolicy": {
+    "additionalProperties": false,
+    "properties": {
+     "allowCidrs": {
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 50,
+      "type": "array"
+     },
+     "allowDomains": {
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 100,
+      "type": "array"
+     },
+     "outbound": {
+      "enum": [
+       "restricted",
+       "open"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "outbound"
+    ],
+    "type": "object"
+   },
+   "OAuthAppRef": {
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "logo": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "publisher": {
+      "type": "string"
+     },
+     "verified": {
+      "deprecated": true,
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "id",
+     "name",
+     "verified"
+    ],
+    "type": "object"
+   },
+   "OOMKill": {
+    "properties": {
+     "anonRssBytes": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "cgroup": {
+      "type": "boolean"
+     },
+     "pid": {
+      "type": "integer"
+     },
+     "process": {
+      "type": "string"
+     },
+     "rssBytes": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "uid": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "at",
+     "pid",
+     "process",
+     "rssBytes",
+     "anonRssBytes",
+     "cgroup"
+    ],
+    "type": "object"
+   },
+   "Operation": {
+    "properties": {
+     "createdAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "error": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Error"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "forkInherited": {
+      "type": "boolean"
+     },
+     "forkMade": {
+      "enum": [
+       "source_host",
+       "stored_disks",
+       "live_save"
+      ],
+      "type": "string"
+     },
+     "id": {
+      "type": "string"
+     },
+     "machine": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/Machine"
+       }
+      ]
+     },
+     "machineId": {
+      "type": "string"
+     },
+     "phase": {
+      "type": "string"
+     },
+     "scheduledAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "state": {
+      "enum": [
+       "queued",
+       "running",
+       "succeeded",
+       "failed"
+      ],
+      "type": "string"
+     },
+     "trigger": {
+      "enum": [
+       "idle",
+       "max_run",
+       "memory_pressure",
+       "timeout",
+       "archive",
+       "delete_at",
+       "fork_idle",
+       "fork_host_lost",
+       "drain",
+       "request",
+       "wake",
+       "user_delete",
+       "user_disable",
+       "admin",
+       "admin_delete",
+       "credit",
+       "spend_cap",
+       "downgrade",
+       "subscription_ended",
+       "payment_method",
+       "members",
+       "early_allowance_ended",
+       "abuse_pool",
+       "abuse_cpu",
+       "abuse_scan",
+       "abuse_proxy",
+       "abuse_lockstep",
+       "abuse_admin",
+       "abuse_ban_return",
+       "abuse_maxrun_reset",
+       "admin_hold"
+      ],
+      "type": "string"
+     },
+     "twin": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/TwinCreate"
+       }
+      ]
+     },
+     "type": {
+      "enum": [
+       "create",
+       "start",
+       "stop",
+       "suspend",
+       "resume",
+       "delete",
+       "restore",
+       "resize",
+       "move",
+       "migrate"
+      ],
+      "type": "string"
+     },
+     "updatedAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "warnings": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "id",
+     "machineId",
+     "type",
+     "state",
+     "error",
+     "createdAt",
+     "updatedAt"
+    ],
+    "type": "object"
+   },
+   "Org": {
+    "properties": {
+     "allowedSpecs": {
+      "items": {
+       "$ref": "#/components/schemas/MachineSpec"
+      },
+      "type": "array"
+     },
+     "billing": {
+      "$ref": "#/components/schemas/OrgBilling"
+     },
+     "cardMissingAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "cardRequired": {
+      "type": "boolean"
+     },
+     "createdAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "disabledAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "enum": [
+       "personal",
+       "workspace"
+      ],
+      "type": "string"
+     },
+     "limits": {
+      "$ref": "#/components/schemas/OrgLimits"
+     },
+     "name": {
+      "type": "string"
+     },
+     "personal": {
+      "type": "boolean"
+     },
+     "purgeAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "role": {
+      "enum": [
+       "owner",
+       "admin",
+       "member"
+      ],
+      "type": "string"
+     },
+     "templatesPage": {
+      "type": "boolean"
+     },
+     "tier": {
+      "enum": [
+       "free",
+       "pro",
+       "builder",
+       "team",
+       "enterprise"
+      ],
+      "type": "string"
+     },
+     "usage": {
+      "$ref": "#/components/schemas/OrgUsage"
+     }
+    },
+    "required": [
+     "id",
+     "name",
+     "tier",
+     "kind",
+     "personal",
+     "createdAt"
+    ],
+    "type": "object"
+   },
+   "OrgBilling": {
+    "properties": {
+     "cancelAtPeriodEnd": {
+      "type": "boolean"
+     },
+     "funding": {
+      "enum": [
+       "stripe",
+       "credits"
+      ],
+      "type": "string"
+     },
+     "graceUntil": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "pastDueSince": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "paymentGrace": {
+      "$ref": "#/components/schemas/PaymentGrace"
+     },
+     "periodEnd": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "periodStart": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "scheduledTier": {
+      "enum": [
+       "pro",
+       "builder",
+       "team"
+      ],
+      "type": "string"
+     },
+     "status": {
+      "enum": [
+       "incomplete",
+       "active",
+       "past_due",
+       "canceled"
+      ],
+      "type": "string"
+     },
+     "subscribed": {
+      "type": "boolean"
+     },
+     "tier": {
+      "enum": [
+       "pro",
+       "builder",
+       "team",
+       "enterprise"
+      ],
+      "type": "string"
+     },
+     "unpaidInvoiceIds": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "status",
+     "tier",
+     "subscribed",
+     "cancelAtPeriodEnd"
+    ],
+    "type": "object"
+   },
+   "OrgCreditGrant": {
+    "properties": {
+     "expiresAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "id": {
+      "type": "string"
+     },
+     "macOSGPUCoveragePct": {
+      "type": "integer"
+     },
+     "remainingUSD": {
+      "type": "number"
+     },
+     "source": {
+      "enum": [
+       "topup",
+       "grant"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "remainingUSD",
+     "macOSGPUCoveragePct",
+     "source"
+    ],
+    "type": "object"
+   },
+   "OrgGPUUsage": {
+    "properties": {
+     "gpuHours": {
+      "type": "number"
+     },
+     "hourUSD": {
+      "type": "number"
+     },
+     "model": {
+      "type": "string"
+     },
+     "type": {
+      "type": "string"
+     },
+     "usd": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "type",
+     "gpuHours",
+     "hourUSD",
+     "usd"
+    ],
+    "type": "object"
+   },
+   "OrgLimits": {
+    "properties": {
+     "alwaysOn": {
+      "type": "boolean"
+     },
+     "earlyAllowanceEnded": {
+      "type": "boolean"
+     },
+     "extraStarts": {
+      "enum": [
+       "pay",
+       "fail"
+      ],
+      "type": "string"
+     },
+     "extraStartsDailyCapUSD": {
+      "type": "number"
+     },
+     "freeSandboxHours": {
+      "type": "number"
+     },
+     "freeSandboxes": {
+      "type": "integer"
+     },
+     "maxDiskGiB": {
+      "type": "integer"
+     },
+     "maxMachines": {
+      "type": "integer"
+     },
+     "maxMembers": {
+      "type": "integer"
+     },
+     "maxRunning": {
+      "type": "integer"
+     },
+     "maxSnapshots": {
+      "type": "integer"
+     },
+     "maxStoredGiB": {
+      "type": "integer"
+     },
+     "maxVCPUs": {
+      "type": "integer"
+     },
+     "monthlyCreditUSD": {
+      "type": "number"
+     },
+     "overageAlert": {
+      "type": "boolean"
+     },
+     "spendCapUSD": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "startsPerMinute": {
+      "type": "integer"
+     },
+     "thresholdBillingUSD": {
+      "type": "number"
+     },
+     "usageAlertPercent": {
+      "maximum": 100,
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "maxMachines",
+     "maxRunning",
+     "freeSandboxes",
+     "maxMembers",
+     "freeSandboxHours",
+     "maxSnapshots",
+     "maxStoredGiB",
+     "monthlyCreditUSD",
+     "maxVCPUs",
+     "startsPerMinute",
+     "alwaysOn",
+     "spendCapUSD"
+    ],
+    "type": "object"
+   },
+   "OrgList": {
+    "properties": {
+     "orgs": {
+      "items": {
+       "$ref": "#/components/schemas/Org"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "orgs"
+    ],
+    "type": "object"
+   },
+   "OrgMacOSUsage": {
+    "properties": {
+     "hourUSD": {
+      "type": "number"
+     },
+     "macHours": {
+      "type": "number"
+     },
+     "pool": {
+      "type": "string"
+     },
+     "usd": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "pool",
+     "macHours",
+     "hourUSD",
+     "usd"
+    ],
+    "type": "object"
+   },
+   "OrgRef": {
+    "properties": {
+     "alwaysOnAllowed": {
+      "type": "boolean"
+     },
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "enum": [
+       "personal",
+       "workspace"
+      ],
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "tier": {
+      "enum": [
+       "free",
+       "pro",
+       "builder",
+       "team",
+       "enterprise"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "name",
+     "tier",
+     "kind"
+    ],
+    "type": "object"
+   },
+   "OrgSpendLimit": {
+    "properties": {
+     "capReached": {
+      "type": "boolean"
+     },
+     "message": {
+      "type": "string"
+     },
+     "reason": {
+      "enum": [
+       "arrears",
+       "copay",
+       "credits",
+       "pastDue",
+       "cap"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "reason",
+     "message"
+    ],
+    "type": "object"
+   },
+   "OrgUsage": {
+    "properties": {
+     "allocatedDiskGiB": {
+      "type": "integer"
+     },
+     "allowanceUSD": {
+      "type": "number"
+     },
+     "autoTopUp": {
+      "type": "boolean"
+     },
+     "billableDiskGiB": {
+      "type": "number"
+     },
+     "cappedCreditsUSD": {
+      "type": "number"
+     },
+     "chargedUSD": {
+      "type": "number"
+     },
+     "costUSD": {
+      "type": "number"
+     },
+     "creditGrants": {
+      "items": {
+       "$ref": "#/components/schemas/OrgCreditGrant"
+      },
+      "type": "array"
+     },
+     "creditRemainingUSD": {
+      "type": "number"
+     },
+     "creditsExpireAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "creditsUSD": {
+      "type": "number"
+     },
+     "creditsUsedUSD": {
+      "type": "number"
+     },
+     "egressGiB": {
+      "type": "number"
+     },
+     "egressUSD": {
+      "type": "number"
+     },
+     "extraStarts": {
+      "type": "integer"
+     },
+     "extraStartsUSD": {
+      "type": "number"
+     },
+     "freeDiskGiBPerSandbox": {
+      "type": "number"
+     },
+     "freeMachines": {
+      "type": "integer"
+     },
+     "freeSandboxHours": {
+      "type": "number"
+     },
+     "gpu": {
+      "items": {
+       "$ref": "#/components/schemas/OrgGPUUsage"
+      },
+      "type": "array"
+     },
+     "gpuUSD": {
+      "type": "number"
+     },
+     "includedDiskGiB": {
+      "type": "number"
+     },
+     "machines": {
+      "type": "integer"
+     },
+     "macos": {
+      "items": {
+       "$ref": "#/components/schemas/OrgMacOSUsage"
+      },
+      "type": "array"
+     },
+     "macosUSD": {
+      "type": "number"
+     },
+     "memGiBHours": {
+      "type": "number"
+     },
+     "memUSD": {
+      "type": "number"
+     },
+     "overageUSD": {
+      "type": "number"
+     },
+     "periodEnd": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "periodStart": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "ratedUntil": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "remainingUSD": {
+      "type": "number"
+     },
+     "running": {
+      "type": "integer"
+     },
+     "runtimeUSD": {
+      "type": "number"
+     },
+     "snapshots": {
+      "type": "integer"
+     },
+     "spendLimit": {
+      "$ref": "#/components/schemas/OrgSpendLimit"
+     },
+     "starts": {
+      "$ref": "#/components/schemas/StartQuota"
+     },
+     "storageComputedAt": {
+      "deprecated": true,
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "storageGiBHours": {
+      "type": "number"
+     },
+     "storageUSD": {
+      "type": "number"
+     },
+     "storedBytes": {
+      "deprecated": true,
+      "format": "int64",
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "usageCreditsUSD": {
+      "type": "number"
+     },
+     "vcpuHours": {
+      "type": "number"
+     },
+     "vcpuUSD": {
+      "type": "number"
+     },
+     "windowsUSD": {
+      "type": "number"
+     },
+     "windowsVCPUHours": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "periodStart",
+     "periodEnd",
+     "machines",
+     "freeMachines",
+     "freeSandboxHours",
+     "running",
+     "snapshots",
+     "vcpuHours",
+     "memGiBHours",
+     "storageGiBHours",
+     "egressGiB",
+     "runtimeUSD",
+     "vcpuUSD",
+     "memUSD",
+     "storageUSD",
+     "egressUSD",
+     "costUSD",
+     "allowanceUSD",
+     "creditRemainingUSD",
+     "overageUSD",
+     "remainingUSD",
+     "ratedUntil",
+     "billableDiskGiB",
+     "allocatedDiskGiB",
+     "storedBytes",
+     "storageComputedAt",
+     "creditsUSD",
+     "creditsUsedUSD"
+    ],
+    "type": "object"
+   },
+   "PaymentGrace": {
+    "properties": {
+     "limitUSD": {
+      "type": "number"
+     },
+     "newSandboxes": {
+      "type": "boolean"
+     },
+     "until": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "usedUSD": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "until",
+     "limitUSD",
+     "usedUSD",
+     "newSandboxes"
+    ],
+    "type": "object"
+   },
+   "QueueRequest": {
+    "additionalProperties": false,
+    "properties": {
+     "autoLease": {
+      "type": "boolean"
+     },
+     "autoStart": {
+      "type": "boolean"
+     },
+     "maxWaitSeconds": {
+      "maximum": 604800,
+      "minimum": 60,
+      "type": "integer"
+     }
+    },
+    "type": "object"
+   },
+   "Runtime": {
+    "properties": {
+     "hostLastSeenAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "hostUnreachable": {
+      "type": "boolean"
+     },
+     "processesPreserved": {
+      "type": "boolean"
+     },
+     "ready": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "ready"
+    ],
+    "type": "object"
+   },
+   "SecretName": {
+    "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+    "type": "string"
+   },
+   "SecretSelection": {
+    "oneOf": [
+     {
+      "const": "all",
+      "type": "string"
+     },
+     {
+      "items": {
+       "$ref": "#/components/schemas/SecretName"
+      },
+      "type": "array"
+     }
+    ]
+   },
+   "SnapshotRef": {
+    "properties": {
+     "id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "type": "object"
+   },
+   "StartQuota": {
+    "properties": {
+     "days": {
+      "items": {
+       "$ref": "#/components/schemas/StartQuotaDay"
+      },
+      "type": "array"
+     },
+     "enforced": {
+      "type": "boolean"
+     },
+     "extraDay": {
+      "type": "integer"
+     },
+     "extraDayCapUSD": {
+      "type": "number"
+     },
+     "extraDayUSD": {
+      "type": "number"
+     },
+     "extraMonth": {
+      "type": "integer"
+     },
+     "extraMonthUSD": {
+      "type": "number"
+     },
+     "extraStartUSD": {
+      "type": "number"
+     },
+     "extraStarts": {
+      "enum": [
+       "pay",
+       "fail"
+      ],
+      "type": "string"
+     },
+     "nextStartUSD": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "startsMonth": {
+      "type": "integer"
+     },
+     "unlimited": {
+      "type": "boolean"
+     },
+     "windows": {
+      "items": {
+       "$ref": "#/components/schemas/StartQuotaWindow"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "windows",
+     "extraStartUSD",
+     "extraStarts",
+     "nextStartUSD",
+     "extraDay",
+     "extraDayUSD",
+     "extraMonth",
+     "extraMonthUSD"
+    ],
+    "type": "object"
+   },
+   "StartQuotaDay": {
+    "properties": {
+     "date": {
+      "format": "date",
+      "type": "string"
+     },
+     "extraStarts": {
+      "type": "integer"
+     },
+     "extraStartsUSD": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "date",
+     "extraStarts",
+     "extraStartsUSD"
+    ],
+    "type": "object"
+   },
+   "StartQuotaWindow": {
+    "properties": {
+     "calendar": {
+      "type": "boolean"
+     },
+     "charge": {
+      "type": "boolean"
+     },
+     "freesAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "included": {
+      "type": "integer"
+     },
+     "max": {
+      "type": "integer"
+     },
+     "used": {
+      "type": "integer"
+     },
+     "window": {
+      "enum": [
+       "day",
+       "hour",
+       "minute"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "window",
+     "included",
+     "used",
+     "charge"
+    ],
+    "type": "object"
+   },
+   "Storage": {
+    "properties": {
+     "mountPath": {
+      "type": "string"
+     },
+     "persistent": {
+      "type": "boolean"
+     },
+     "sizeGiB": {
+      "type": "integer"
+     },
+     "snapshotSeq": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "synced": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "sizeGiB",
+     "mountPath",
+     "persistent",
+     "synced"
+    ],
+    "type": "object"
+   },
+   "TemplateRef": {
+    "properties": {
+     "digest": {
+      "type": "string"
+     },
+     "id": {
+      "type": "string"
+     },
+     "kernel": {
+      "type": "string"
+     },
+     "version": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "version",
+     "digest"
+    ],
+    "type": "object"
+   },
+   "TwinCreate": {
+    "properties": {
+     "machineId": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "operationId": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "machineId",
+     "name",
+     "operationId"
+    ],
+    "type": "object"
+   },
+   "Usage": {
+    "properties": {
+     "allocatedDiskGiB": {
+      "type": "integer"
+     },
+     "computedAt": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "cost": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/OrgUsage"
+       }
+      ]
+     },
+     "exclusiveBytes": {
+      "deprecated": true,
+      "format": "int64",
+      "type": "integer"
+     },
+     "images": {
+      "deprecated": true,
+      "type": "integer"
+     },
+     "limits": {
+      "$ref": "#/components/schemas/UsageLimits"
+     },
+     "logicalBytes": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "machines": {
+      "type": "integer"
+     },
+     "org": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/OrgRef"
+       }
+      ]
+     },
+     "snapshots": {
+      "type": "integer"
+     },
+     "storage": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/UsageStorage"
+       }
+      ]
+     },
+     "storedBytes": {
+      "format": "int64",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "computedAt",
+     "logicalBytes",
+     "storedBytes",
+     "exclusiveBytes",
+     "machines",
+     "snapshots",
+     "images",
+     "limits"
+    ],
+    "type": "object"
+   },
+   "UsageLimits": {
+    "properties": {
+     "liveSnapshots": {
+      "type": "boolean"
+     },
+     "machineSpec": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/MachineSpec"
+       }
+      ]
+     },
+     "machineSpecs": {
+      "items": {
+       "$ref": "#/components/schemas/MachineSpec"
+      },
+      "type": "array"
+     },
+     "maxImages": {
+      "deprecated": true,
+      "type": "integer"
+     },
+     "maxMachines": {
+      "type": "integer"
+     },
+     "maxSnapshots": {
+      "type": "integer"
+     },
+     "maxStoredGiB": {
+      "type": "integer"
+     },
+     "orgSecrets": {
+      "type": "boolean"
+     },
+     "unlimited": {
+      "items": {
+       "enum": [
+        "maxMachines",
+        "maxSnapshots",
+        "maxImages",
+        "maxStoredGiB"
+       ],
+       "type": "string"
+      },
+      "type": [
+       "array",
+       "null"
+      ]
+     },
+     "vault": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/VaultLimits"
+       }
+      ]
+     }
+    },
+    "required": [
+     "maxMachines",
+     "maxSnapshots",
+     "maxStoredGiB",
+     "maxImages"
+    ],
+    "type": "object"
+   },
+   "UsageMachineStorage": {
+    "properties": {
+     "diskBytes": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "id": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "sizeBytes": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "snapshotBytes": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "snapshots": {
+      "type": "integer"
+     },
+     "state": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "name",
+     "state",
+     "sizeBytes",
+     "diskBytes",
+     "snapshots",
+     "snapshotBytes"
+    ],
+    "type": "object"
+   },
+   "UsageStorage": {
+    "properties": {
+     "deletedMachineSnapshotBytes": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "deletedMachineSnapshots": {
+      "type": "integer"
+     },
+     "machines": {
+      "items": {
+       "$ref": "#/components/schemas/UsageMachineStorage"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "machines",
+     "deletedMachineSnapshots",
+     "deletedMachineSnapshotBytes"
+    ],
+    "type": "object"
+   },
+   "VaultLimits": {
+    "properties": {
+     "maxBytes": {
+      "type": "integer"
+     },
+     "maxItems": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "maxItems",
+     "maxBytes"
+    ],
+    "type": "object"
+   }
+  }
+ },
+ "info": {
+  "title": "instabox API",
+  "version": "1.0.0",
+  "x-slice": "only the operations burst calls; prose stripped; fetched 2026-12-31"
+ },
+ "openapi": "3.1.0",
+ "paths": {
+  "/v1/machines": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "cursor",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "minimum": 1,
+       "type": "integer"
+      }
+     },
+     {
+      "explode": true,
+      "in": "query",
+      "name": "metadata",
+      "required": false,
+      "schema": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "style": "form"
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/MachineList"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthenticated"
+     },
+     "403": {
+      "$ref": "#/components/responses/PermissionDenied"
+     }
+    },
+    "security": [
+     {
+      "bearerAuth": []
+     },
+     {
+      "apiKey": []
+     },
+     {
+      "sessionCookie": []
+     }
+    ]
+   },
+   "post": {
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IdempotencyKey"
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/CreateMachineRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "202": {
+      "$ref": "#/components/responses/OperationAccepted"
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthenticated"
+     },
+     "402": {
+      "$ref": "#/components/responses/PaymentRequired"
+     },
+     "403": {
+      "$ref": "#/components/responses/PermissionDenied"
+     },
+     "409": {
+      "$ref": "#/components/responses/Conflict"
+     },
+     "429": {
+      "$ref": "#/components/responses/QuotaExceeded"
+     },
+     "500": {
+      "$ref": "#/components/responses/Internal"
+     },
+     "503": {
+      "$ref": "#/components/responses/Unavailable"
+     }
+    },
+    "security": [
+     {
+      "bearerAuth": []
+     },
+     {
+      "apiKey": []
+     },
+     {
+      "sessionCookie": []
+     }
+    ]
+   }
+  },
+  "/v1/machines/{id}": {
+   "delete": {
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IdempotencyKey"
+     },
+     {
+      "$ref": "#/components/parameters/ConfirmDelete"
+     },
+     {
+      "in": "query",
+      "name": "now",
+      "schema": {
+       "type": "boolean"
+      }
+     }
+    ],
+    "responses": {
+     "202": {
+      "$ref": "#/components/responses/OperationAccepted"
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthenticated"
+     },
+     "403": {
+      "$ref": "#/components/responses/PermissionDenied"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/Conflict"
+     },
+     "500": {
+      "$ref": "#/components/responses/Internal"
+     },
+     "503": {
+      "$ref": "#/components/responses/Unavailable"
+     }
+    },
+    "security": [
+     {
+      "bearerAuth": []
+     },
+     {
+      "apiKey": []
+     },
+     {
+      "sessionCookie": []
+     }
+    ]
+   },
+   "get": {
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/MachineRef"
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Machine"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthenticated"
+     },
+     "403": {
+      "$ref": "#/components/responses/PermissionDenied"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     }
+    },
+    "security": [
+     {
+      "bearerAuth": []
+     },
+     {
+      "apiKey": []
+     },
+     {
+      "sessionCookie": []
+     }
+    ]
+   },
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/MachineID"
+    }
+   ]
+  },
+  "/v1/machines/{id}/exec": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/MachineRef"
+    }
+   ],
+   "post": {
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ExecRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ExecResult"
+        }
+       },
+       "text/event-stream": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthenticated"
+     },
+     "403": {
+      "$ref": "#/components/responses/PermissionDenied"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/Conflict"
+     },
+     "429": {
+      "$ref": "#/components/responses/QuotaExceeded"
+     },
+     "500": {
+      "$ref": "#/components/responses/Internal"
+     },
+     "503": {
+      "$ref": "#/components/responses/Unavailable"
+     }
+    },
+    "security": [
+     {
+      "bearerAuth": []
+     },
+     {
+      "apiKey": []
+     },
+     {
+      "sessionCookie": []
+     }
+    ]
+   }
+  },
+  "/v1/machines/{id}/files": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/MachineID"
+    }
+   ],
+   "put": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "mode",
+      "schema": {
+       "pattern": "^0?[0-7]{3}$",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "parents",
+      "schema": {
+       "default": false,
+       "type": "boolean"
+      }
+     },
+     {
+      "in": "query",
+      "name": "token",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "format": "binary",
+        "type": "string"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/FileWritten"
+        }
+       }
+      }
+     },
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/FileWritten"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthenticated"
+     },
+     "403": {
+      "$ref": "#/components/responses/PermissionDenied"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/Conflict"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "429": {
+      "$ref": "#/components/responses/QuotaExceeded"
+     },
+     "503": {
+      "$ref": "#/components/responses/Unavailable"
+     },
+     "507": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "security": [
+     {
+      "bearerAuth": []
+     },
+     {
+      "apiKey": []
+     },
+     {
+      "sessionCookie": []
+     },
+     {}
+    ]
+   }
+  },
+  "/v1/machines/{id}/files/content": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "header",
+      "name": "Range",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "header",
+      "name": "If-Range",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "format": "binary",
+         "type": "string"
+        }
+       }
+      },
+      "headers": {
+       "Accept-Ranges": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "ETag": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "X-Instabox-File-Mode": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "X-Instabox-File-Path": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "206": {
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "format": "binary",
+         "type": "string"
+        }
+       }
+      },
+      "headers": {
+       "Accept-Ranges": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "Content-Range": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "ETag": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "X-Instabox-File-Mode": {
+        "schema": {
+         "type": "string"
+        }
+       },
+       "X-Instabox-File-Path": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthenticated"
+     },
+     "403": {
+      "$ref": "#/components/responses/PermissionDenied"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/Conflict"
+     },
+     "416": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorBody"
+        }
+       }
+      }
+     },
+     "429": {
+      "$ref": "#/components/responses/QuotaExceeded"
+     },
+     "503": {
+      "$ref": "#/components/responses/Unavailable"
+     }
+    },
+    "security": [
+     {
+      "bearerAuth": []
+     },
+     {
+      "apiKey": []
+     },
+     {
+      "sessionCookie": []
+     }
+    ]
+   },
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/MachineID"
+    }
+   ]
+  },
+  "/v1/operations/{id}": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "wait",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Operation"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthenticated"
+     },
+     "403": {
+      "$ref": "#/components/responses/PermissionDenied"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     }
+    },
+    "security": [
+     {
+      "bearerAuth": []
+     },
+     {
+      "apiKey": []
+     },
+     {
+      "sessionCookie": []
+     }
+    ]
+   },
+   "parameters": [
+    {
+     "in": "path",
+     "name": "id",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ]
+  },
+  "/v1/orgs": {
+   "get": {
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/OrgList"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthenticated"
+     }
+    },
+    "security": [
+     {
+      "bearerAuth": []
+     },
+     {
+      "apiKey": []
+     },
+     {
+      "sessionCookie": []
+     }
+    ]
+   }
+  },
+  "/v1/usage": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "org",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Usage"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthenticated"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     }
+    },
+    "security": [
+     {
+      "bearerAuth": []
+     },
+     {
+      "apiKey": []
+     },
+     {
+      "sessionCookie": []
+     }
+    ]
+   }
+  }
+ },
+ "servers": [
+  {
+   "url": "https://api.instabox.sh"
+  }
+ ]
+}

@@ -1,0 +1,13 @@
+# Weekly updates for GitHub Actions with a 7-day cooldown.
+# Go dependencies are omitted intentionally because burst has zero third-party Go modules.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

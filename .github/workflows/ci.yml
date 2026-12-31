@@ -1,0 +1,88 @@
+# Actions are pinned by commit SHA and the gitleaks image by digest.
+name: ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+
+      - name: Verify zero third-party Go dependencies
+        run: test "$(go list -m all | wc -l)" -eq 1
+
+      - name: Vet (host, Linux amd64/arm64, live tag)
+        run: |
+          go vet ./...
+          GOOS=linux GOARCH=amd64 go vet ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
+          go vet -tags live ./...
+
+      - name: Run race test suite and archtest
+        run: go test -race -count=1 ./...
+
+      - name: Build static binaries
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
+          CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
+          CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -trimpath -ldflags '-s -w' -o /dev/null ./cmd/burst
+
+      - name: Patch parser fuzz smoke test
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -fuzz=FuzzInspect -fuzztime=15s ./internal/patch
+
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan for committed secrets
+        timeout-minutes: 2
+        run: >
+          docker run --rm -v "$PWD:/repo"
+          ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          git /repo --config /repo/.gitleaks.toml --redact --exit-code 1
+
+  checks-passed:
+    if: always()
+    needs: [test, secrets]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify all jobs passed
+        run: |
+          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.secrets.result }}" != "success" ]; then
+            echo "Required checks failed: test=${{ needs.test.result }} secrets=${{ needs.secrets.result }}"
+            exit 1
+          fi

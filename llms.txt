@@ -1,0 +1,27 @@
+# burst
+
+> Zero-dependency Go CLI for running isolated build, test, and coding jobs across disposable cloud sandboxes (Boat, Heaven, InstaBox, Agent37).
+
+`burst` exports your local repository cleanly (scanning for secrets first), runs jobs across one or more cloud sandbox providers behind a single 9-method `Provider` Seam, streams logs, quarantines and inspects returned patches in a throwaway Git index, and guarantees every sandbox is cleaned up through leases, HMAC-signed ownership tags, write-ahead deletion receipts, and a stateless reaper.
+
+If you are a coding agent, read these in order:
+
+- [AGENTS.md](AGENTS.md): architecture rules, Deep Modules glossary, state-machine rules, and required checks
+- [README.md](README.md): installation, configuration, commands, exit codes, and security model
+- [docs/providers.md](docs/providers.md): cloud adapter specs, quotas, pricing limits, and quirks
+- [CONTRIBUTING.md](CONTRIBUTING.md): local setup, test commands, and pull request checklist
+- [SECURITY.md](SECURITY.md): threat model, guarantees, and private vulnerability reporting
+
+## Package Map
+
+- `cmd/burst/`: thin CLI entrypoint and two-stage graceful signal handling
+- `internal/app/`: CLI dispatch, config loading, optional `/etc/burst/policy.json` guard, and setup helpers
+- `internal/engine/`: wave orchestration, run/recovery lifecycle, admission gate, deletion settlement, and reaper reconciliation
+- `internal/lease/`: durable atomic JSON + OS `flock` leases, account quota tracking, and deletion receipts
+- `internal/provider/`: 9-method `Provider` Seam, HMAC owner-proof keyring, typed faults, and 4 cloud Adapters (`boat`, `heaven`, `instabox`, `agent37`) + `fake` + `providertest`
+- `internal/guest/`: POSIX detached-job scripts, byte-offset log polling, and patch export
+- `internal/source/`: isolated Git index export and streaming secret scanner
+- `internal/patch/`: stage-1 grammar validator, throwaway-index inspection, policy checks, and manual apply
+- `internal/httpx/`: pacing, retry/uncertainty reducer, strict duplicate-key JSON verification, and pagination guards
+- `internal/fsx/`, `internal/gitx/`: atomic filesystem/lock primitives and Git wrappers
+- `internal/archtest/`: AST + `go/types` mechanical enforcement of DAG, zero-dep, typing, and comment rules

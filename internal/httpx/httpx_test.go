@@ -1,0 +1,493 @@
+package httpx
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/iotest"
+	"testing/synctest"
+	"time"
+
+	"github.com/serhii12/burst/internal/provider"
+	"github.com/serhii12/burst/internal/provider/providertest"
+)
+
+func TestMain(m *testing.M) { providertest.Main(m) }
+
+func client(t *testing.T, h http.HandlerFunc) *Client {
+	srv := httptest.NewTLSServer(h)
+	t.Cleanup(srv.Close)
+	return New(Options{
+		BaseURL: srv.URL, Transport: srv.Client().Transport, UserAgent: "burst/test",
+		Auth: func(h http.Header) { h.Set("Authorization", "Bearer key") },
+	})
+}
+
+func TestRedirectNeverLeaksCredentials(t *testing.T) {
+	var leaked atomic.Bool
+	evil := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { leaked.Store(true) }))
+	defer evil.Close()
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		c := client(t, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, evil.URL, code) })
+		_, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/x", Replay: true}, nil, 100)
+		if se, ok := errors.AsType[*StatusError](err); !ok || se.Status != code {
+			t.Errorf("%d: err = %v", code, err)
+		}
+	}
+	if leaked.Load() {
+		t.Fatal("redirect was followed")
+	}
+}
+
+func TestReplyCapAndUserAgent(t *testing.T) {
+	c := client(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != "burst/test" || r.Header.Get("Authorization") != "Bearer key" {
+			w.WriteHeader(400)
+			return
+		}
+		io.WriteString(w, `{"a":"`+strings.Repeat("x", 100)+`"}`)
+	})
+	var out struct{ A string }
+	if _, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/"}, &out, 200); err != nil || len(out.A) != 100 {
+		t.Fatalf("%v %d", err, len(out.A))
+	}
+	_, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/"}, &out, 50)
+	if f := provider.AsFault(err); f.Kind != provider.FaultTerminal || !strings.Contains(f.Error(), "larger") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRetryRules(t *testing.T) {
+	tests := []struct {
+		name   string
+		replay bool
+		status int
+		after  string
+		calls  int32
+	}{
+		{"503 replay", true, 503, "", 3},
+		{"503 no replay", false, 503, "", 1},
+		{"503 long wait", true, 503, "60", 1},
+		{"429 short", true, 429, "0.01", 3},
+		{"429 long", true, 429, "30", 1},
+		{"429 no header", true, 429, "", 1},
+		{"400", true, 400, "", 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var n atomic.Int32
+			c := client(t, func(w http.ResponseWriter, r *http.Request) {
+				n.Add(1)
+				if tt.after != "" {
+					w.Header().Set("Retry-After", tt.after)
+				}
+				w.WriteHeader(tt.status)
+			})
+			_, err := c.JSON(t.Context(), Req{Method: "POST", Path: "/", JSON: 1, Replay: tt.replay}, nil, 100)
+			se, ok := errors.AsType[*StatusError](err)
+			if !ok || se.Status != tt.status || n.Load() != tt.calls {
+				t.Fatalf("err %v calls %d", err, n.Load())
+			}
+		})
+	}
+}
+
+func TestEffectOfTransportErrors(t *testing.T) {
+	t.Run("dial refused proves no effect", func(t *testing.T) {
+		c := New(Options{BaseURL: "https://127.0.0.1:1"})
+		_, err := c.JSON(t.Context(), Req{Method: "POST", Path: "/"}, nil, 10)
+		if f := provider.AsFault(err); f.Effect != provider.EffectRejected || f.Kind != provider.FaultRetryable {
+			t.Fatalf("%+v", f)
+		}
+	})
+	t.Run("cut reply is uncertain", func(t *testing.T) {
+		c := client(t, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+		_, err := c.JSON(t.Context(), Req{Method: "POST", Path: "/"}, nil, 10)
+		if f := provider.AsFault(err); f.Effect != provider.EffectUncertain || f.Kind != provider.FaultRetryable {
+			t.Fatalf("%+v", f)
+		}
+	})
+	t.Run("refusal after a cut reply stays uncertain", func(t *testing.T) {
+		var n atomic.Int32
+		c := client(t, func(w http.ResponseWriter, _ *http.Request) {
+			if n.Add(1) == 1 {
+				panic(http.ErrAbortHandler)
+			}
+			w.WriteHeader(402)
+		})
+		_, err := c.JSON(t.Context(), Req{Method: "POST", Path: "/", Replay: true}, nil, 10)
+		if se, ok := errors.AsType[*StatusError](err); !ok || !se.PriorUncertain {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("cancel", func(t *testing.T) {
+		c := client(t, func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		_, err := c.JSON(ctx, Req{Method: "GET", Path: "/", Replay: true}, nil, 10)
+		if f := provider.AsFault(err); f.Kind != provider.FaultCanceled {
+			t.Fatalf("%+v", f)
+		}
+	})
+}
+
+func TestPresignedURL(t *testing.T) {
+	var auth atomic.Value
+	signed := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		auth.Store(r.Header.Get("Authorization") + "|" + r.URL.RawQuery)
+	}))
+	defer signed.Close()
+	c := New(Options{BaseURL: "https://api.invalid", Transport: signed.Client().Transport, Auth: func(h http.Header) { h.Set("Authorization", "secret") }})
+	resp, err := c.Stream(t.Context(), Req{Method: "PUT", Path: signed.URL + "/f?sig=abc", Body: strings.NewReader("hi"), Size: 2, NoAuth: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if auth.Load() != "|sig=abc" {
+		t.Fatalf("presigned host saw %q", auth.Load())
+	}
+	for _, r := range []Req{{Method: "GET", Path: signed.URL}, {Method: "GET", Path: "http://x/", NoAuth: true}} {
+		if _, err := c.Stream(t.Context(), r); err == nil {
+			t.Errorf("accepted %+v", r)
+		}
+	}
+	// A failed call must not print the signed URL.
+	c = New(Options{BaseURL: "https://api.invalid"})
+	_, err = c.Stream(t.Context(), Req{Method: "GET", Path: "https://127.0.0.1:1/f?sig=topsecret", NoAuth: true})
+	if err == nil || strings.Contains(err.Error(), "topsecret") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestQueryAndEmptyDelete(t *testing.T) {
+	c := client(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 || r.Header.Get("Content-Type") != "" || r.URL.Query().Get("label") != "a:b" {
+			w.WriteHeader(400)
+		}
+	})
+	if _, err := c.JSON(t.Context(), Req{Method: "DELETE", Path: "/x", Query: url.Values{"label": {"a:b"}}}, nil, 10); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		header string
+		body   []float64
+		want   time.Duration
+	}{
+		{"", nil, 0},
+		{"7", []float64{99}, 99 * time.Second}, // the longer wait wins
+		{"99", []float64{7}, 99 * time.Second},
+		{now.Add(90 * time.Second).Format(http.TimeFormat), nil, 90 * time.Second},
+		{now.Add(-time.Hour).Format(http.TimeFormat), nil, 0},
+		{"soon", []float64{0, 5}, 5 * time.Second},
+		{"-3", []float64{2.5}, 2500 * time.Millisecond},
+		{"1e300", nil, 24 * time.Hour},
+		{"NaN", []float64{4}, 4 * time.Second},
+	}
+	for _, tt := range tests {
+		h := http.Header{}
+		if tt.header != "" {
+			h.Set("Retry-After", tt.header)
+		}
+		if got := ParseRetryAfter(h, now, tt.body...); got != tt.want {
+			t.Errorf("%q %v: got %s want %s", tt.header, tt.body, got, tt.want)
+		}
+	}
+}
+
+// TestCreateIsOnePostOnTheWire uses the real transport. It resends a POST with an
+// Idempotency-Key by itself when a kept connection dies, unless the body is opaque.
+func TestCreateIsOnePostOnTheWire(t *testing.T) {
+	for _, replay := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replay=%v", replay), func(t *testing.T) {
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					io.WriteString(w, "{}")
+					return
+				}
+				io.Copy(io.Discard, r.Body)
+				if posts.Add(1) > 1 {
+					io.WriteString(w, "{}")
+					return
+				}
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if tcp, ok := conn.(*net.TCPConn); ok {
+					tcp.SetLinger(0) // a reset, not a clean end
+				}
+				conn.Close()
+			}))
+			defer srv.Close()
+			c := New(Options{BaseURL: srv.URL})
+			if _, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/warm", Replay: true}, nil, 100); err != nil {
+				t.Fatal(err) // this connection is reused by the POST
+			}
+			_, err := c.JSON(t.Context(), Req{Method: "POST", Path: "/", JSON: 1, Replay: replay, Header: http.Header{"Idempotency-Key": {"k"}}}, nil, 100)
+			if replay {
+				if err != nil || posts.Load() != 2 {
+					t.Errorf("the control run made %d posts (%v), so this test proves nothing", posts.Load(), err)
+				}
+				return
+			}
+			if f := provider.AsFault(err); posts.Load() != 1 || f == nil || f.Effect != provider.EffectUncertain {
+				t.Errorf("%d posts, %v", posts.Load(), err)
+			}
+		})
+	}
+}
+
+func TestQueuedRequestIsDroppedAfterItsCutoff(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	p := NewPacer(1, 0, 0)
+	c := New(Options{BaseURL: srv.URL, Transport: srv.Client().Transport, Pacer: p})
+	release, err := p.Acquire(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(150*time.Millisecond, release)
+	_, err = c.JSON(t.Context(), Req{Method: "POST", Path: "/", JSON: 1, Replay: true, NotAfter: time.Now().Add(50 * time.Millisecond)}, nil, 100)
+	if f := provider.AsFault(err); f == nil || f.Code != provider.CodeTooLate || f.Effect != provider.EffectRejected || hits.Load() != 0 {
+		t.Errorf("%v after %d requests", err, hits.Load())
+	}
+	if _, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/", NotAfter: time.Now().Add(time.Minute)}, nil, 100); err != nil || hits.Load() != 1 {
+		t.Errorf("the slot is lost: %v", err)
+	}
+}
+
+func TestSecondCloseGivesNoSlotBack(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	p := NewPacer(1, 0, 0)
+	c := New(Options{BaseURL: srv.URL, Transport: srv.Client().Transport, Pacer: p})
+	resp, err := c.Stream(t.Context(), Req{Method: "GET", Path: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { resp.Body.Close(); resp.Body.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second Close hangs")
+	}
+	if len(p.all) != 0 || len(p.general) != 0 {
+		t.Errorf("%d and %d slots in use", len(p.all), len(p.general))
+	}
+}
+
+func TestCopyBodyKeepsTheError(t *testing.T) {
+	broken := errors.New("connection reset")
+	body := func(size int64, r io.Reader) *http.Response {
+		return &http.Response{ContentLength: size, Body: io.NopCloser(r)}
+	}
+	for name, tt := range map[string]struct {
+		resp *http.Response
+		code string
+		kind provider.FaultKind
+		ok   bool
+	}{
+		"exact":                {body(-1, strings.NewReader("abcd")), "", 0, true},
+		"exact, slow end":      {body(-1, iotest.DataErrReader(iotest.OneByteReader(strings.NewReader("abcd")))), "", 0, true},
+		"one byte more":        {body(-1, strings.NewReader("abcde")), "too_large", provider.FaultTerminal, false},
+		"announced too large":  {body(5, strings.NewReader("abcde")), "too_large", provider.FaultTerminal, false},
+		"reset at the limit":   {body(-1, io.MultiReader(strings.NewReader("abcd"), iotest.ErrReader(broken))), "", provider.FaultRetryable, false},
+		"reset before":         {body(-1, io.MultiReader(strings.NewReader("ab"), iotest.ErrReader(broken))), "", provider.FaultRetryable, false},
+		"short of its promise": {body(4, strings.NewReader("abc")), "short_read", provider.FaultRetryable, false},
+	} {
+		n, err := CopyBody(io.Discard, tt.resp, 4, "x")
+		if tt.ok {
+			if n != 4 || err != nil {
+				t.Errorf("%s: %d %v", name, n, err)
+			}
+		} else if f := provider.AsFault(err); f == nil || f.Code != tt.code || f.Kind != tt.kind {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestPacerKeepsTheTotal(t *testing.T) {
+	for total := 1; total <= 5; total++ {
+		p := NewPacer(total, 2, 0)
+		var held []func()
+		grab := func(cleanup bool) bool {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+			defer cancel()
+			r, err := p.Acquire(ctx, cleanup)
+			if err == nil {
+				held = append(held, r)
+			}
+			return err == nil
+		}
+		general := 0
+		for grab(false) {
+			general++
+		}
+		for grab(true) {
+		}
+		if len(held) != total || general != max(total-2, 1) {
+			t.Errorf("limit %d: %d calls at once, %d of them general", total, len(held), general)
+		}
+		for _, r := range held {
+			r()
+		}
+		if len(p.all) != 0 || len(p.general) != 0 {
+			t.Errorf("limit %d: a slot is lost", total)
+		}
+	}
+}
+
+func TestPacer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPacer(3, 1, 60) // 2 general slots, 1 reserved, one per second, burst 10
+		ctx := t.Context()
+		a, _ := p.Acquire(ctx, false)
+		b, _ := p.Acquire(ctx, false)
+		short, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		if _, err := p.Acquire(short, false); err == nil {
+			t.Fatal("third general call got a slot")
+		}
+		start := time.Now()
+		c, err := p.Acquire(ctx, true)
+		if err != nil || time.Since(start) != 0 {
+			t.Fatal("cleanup call had to wait")
+		}
+		a()
+		b()
+		c()
+		start = time.Now()
+		for range 70 {
+			r, err := p.Acquire(ctx, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r()
+		}
+		if got := time.Since(start); got < 55*time.Second || got > 70*time.Second {
+			t.Fatalf("70 calls at 60 per minute took %s", got)
+		}
+	})
+}
+
+// step is one reply of a cloud without a socket. A cut one breaks off in its body, and one
+// without a status never comes.
+type step struct {
+	status   int
+	body     string
+	location string
+	cut      bool
+}
+
+type steps struct {
+	list []step
+	sent int
+}
+
+func (s *steps) RoundTrip(*http.Request) (*http.Response, error) {
+	now := s.list[min(s.sent, len(s.list)-1)]
+	s.sent++
+	if now.status == 0 {
+		return nil, errors.New("connection reset")
+	}
+	body := io.Reader(strings.NewReader(now.body))
+	if now.cut {
+		body = io.MultiReader(body, iotest.ErrReader(io.ErrUnexpectedEOF))
+	}
+	h := http.Header{}
+	if now.location != "" {
+		h.Set("Location", now.location)
+	}
+	return &http.Response{StatusCode: now.status, Header: h, Body: io.NopCloser(body)}, nil
+}
+
+// TestAnOutageHidesNoEarlierAnswer: a read is sent again, and the last try says how it ended.
+// But when an earlier one did get an answer, the whole call was no outage.
+func TestAnOutageHidesNoEarlierAnswer(t *testing.T) {
+	const badPlace = "https://%zz/topsecret"
+	cut, away, lost := step{status: 200, body: `{"id":`, cut: true}, step{status: 503, body: "{}"}, step{}
+	for name, tt := range map[string]struct {
+		list   []step
+		sent   int
+		kind   provider.FaultKind
+		status int
+		outage bool
+	}{
+		"an outage":                        {[]step{away}, 3, provider.FaultRetryable, 503, true},
+		"no network":                       {[]step{lost}, 3, provider.FaultRetryable, 0, true},
+		"cut, then an outage":              {[]step{cut, away, away}, 3, provider.FaultRetryable, 200, false},
+		"an outage around the cut one":     {[]step{away, cut, away}, 3, provider.FaultRetryable, 200, false},
+		"cut, then no network":             {[]step{cut, lost, lost}, 3, provider.FaultRetryable, 200, false},
+		"cut, then a long pause":           {[]step{cut, {status: 503, body: `{"wait":60}`}}, 2, provider.FaultRetryable, 200, false},
+		"cut, then gone":                   {[]step{cut, {status: 404, body: "{}"}}, 2, provider.FaultGone, 404, false},
+		"cut each time":                    {[]step{cut}, 3, provider.FaultRetryable, 200, false},
+		"a redirect to nowhere":            {[]step{{status: 302, location: badPlace}}, 1, provider.FaultTerminal, 302, false},
+		"a redirect without a place":       {[]step{{status: 307, body: "{}"}}, 1, provider.FaultTerminal, 307, false},
+		"a redirect that says gone":        {[]step{{status: 302, body: `{"code":"gone"}`, location: "/x"}}, 1, provider.FaultTerminal, 302, false},
+		"a status above all of them":       {[]step{{status: 600, body: "{}"}}, 1, provider.FaultTerminal, 600, false},
+		"a status above all, no JSON":      {[]step{{status: 600, body: "<html>"}}, 1, provider.FaultTerminal, 600, false},
+		"a status above all that is clear": {[]step{{status: 604, body: `{"code":"gone"}`}}, 1, provider.FaultTerminal, 604, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				read := func(se *StatusError, f *provider.Fault) {
+					if strings.Contains(string(se.Body), "gone") {
+						f.Kind = provider.FaultGone
+					}
+					if strings.Contains(string(se.Body), "wait") {
+						f.RetryAfter = time.Minute
+					}
+				}
+				wire := &steps{list: tt.list}
+				c := New(Options{BaseURL: "https://x.invalid", Transport: wire, Fault: func(se *StatusError) *provider.Fault { return ToFault("x", "", se, read) }})
+				_, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/", Replay: true, Strict: true}, nil, 100)
+				if err == nil {
+					t.Fatal("no error")
+				}
+				f := ToFault("x", "inspect", err, read)
+				if wire.sent != tt.sent || f.Kind != tt.kind || f.Status != tt.status || f.Outage() != tt.outage || f.Kind != provider.FaultGone && f.Effect != provider.EffectUncertain {
+					t.Errorf("%d requests, outage %v: %+v", wire.sent, f.Outage(), f)
+				}
+				if strings.Contains(err.Error()+f.Error(), "topsecret") {
+					t.Errorf("the error shows the URL: %v", err)
+				}
+			})
+		})
+	}
+	t.Run("cut, then out of time", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond) // shorter than any pause
+			defer cancel()
+			_, err := New(Options{BaseURL: "https://x.invalid", Transport: &steps{list: []step{cut}}}).JSON(ctx, Req{Method: "GET", Path: "/", Replay: true}, nil, 100)
+			if f := ToFault("x", "inspect", err, nil); f.Outage() || f.Status != 200 {
+				t.Errorf("%+v", f)
+			}
+		})
+	})
+	t.Run("cut, then complete", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var out struct{ ID string }
+			wire := &steps{list: []step{cut, {status: 200, body: `{"id":"a"}`}}}
+			if _, err := New(Options{BaseURL: "https://x.invalid", Transport: wire}).JSON(t.Context(), Req{Method: "GET", Path: "/", Replay: true}, &out, 100); err != nil || out.ID != "a" || wire.sent != 2 {
+				t.Errorf("%d requests, %+v %v", wire.sent, out, err)
+			}
+		})
+	})
+}

@@ -1,0 +1,411 @@
+package providertest
+
+import (
+	"context"
+	"fmt"
+	"iter"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/serhii12/burst/internal/provider"
+)
+
+func TestMain(m *testing.M) { Main(m) }
+
+func TestFakeConforms(t *testing.T) {
+	for name, polls := range map[string]int{"sync delete": 0, "async delete": 3} {
+		t.Run(name, func(t *testing.T) {
+			f := NewFake("acct")
+			f.BootPolls, f.DeletePolls = 2, polls
+			f.NewGuest = func(string) Guest { return NewShellGuest(t) }
+			f.OnCall = func(op string, ref provider.Ref) {
+				if (op == "exec" || op == "put" || op == "get") && (ref.NotAfter.IsZero() || time.Until(ref.NotAfter) > 15*time.Minute-sendMargin) {
+					t.Errorf("%s may leave until %s", op, ref.NotAfter)
+				}
+			}
+			Conformance(t, Harness{Provider: f, Keys: TestKeyring(t), Pool: provider.NewPoolID()})
+		})
+	}
+}
+
+func newClaim(t *testing.T, f *Fake) *claim {
+	t.Helper()
+	keys, pool := TestKeyring(t), provider.NewPoolID()
+	owner, err := keys.Sign(provider.Owner{Provider: "fake", AccountID: f.Key.AccountID, Pool: pool, Lease: provider.NewLeaseID(), Expires: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &claim{h: Harness{Provider: f, Keys: keys, Pool: pool, TTL: time.Hour, Poll: time.Millisecond}, owner: owner}
+}
+
+// TestSuiteNeverStrandsASandbox breaks the paid steps of the live suite. Its
+// cleanup must find the machine, or say loudly that it left one alone.
+func TestSuiteNeverStrandsASandbox(t *testing.T) {
+	t.Run("reply lost", func(t *testing.T) {
+		f := NewFake("a")
+		f.DropCreateReply = func(int) bool { return true }
+		c := newClaim(t, f)
+		if err := c.create(t.Context()); err == nil || len(f.IDs()) != 1 {
+			t.Fatalf("%v, left %v", err, f.IDs())
+		}
+		if err := c.remove(t.Context()); err != nil || len(f.IDs()) != 0 {
+			t.Errorf("%v, left %v", err, f.IDs())
+		}
+	})
+	t.Run("reply lost and list down", func(t *testing.T) {
+		f := NewFake("a")
+		f.DropCreateReply = func(int) bool { return true }
+		f.Fail = func(op string, _ int) error {
+			if op == "list" {
+				return &provider.Fault{Kind: provider.FaultRetryable}
+			}
+			return nil
+		}
+		c := newClaim(t, f)
+		c.create(t.Context())
+		if err := c.remove(t.Context()); err == nil || !strings.Contains(err.Error(), c.owner.Lease) {
+			t.Errorf("silent about a possible machine: %v", err)
+		}
+	})
+	t.Run("refused", func(t *testing.T) {
+		f := NewFake("a")
+		f.Fail = func(op string, _ int) error {
+			if op == "create" {
+				return provider.Reject(provider.FaultFunds, "fake", op, "no")
+			}
+			return nil
+		}
+		c := newClaim(t, f)
+		if err := c.create(t.Context()); err == nil {
+			t.Fatal("no error")
+		}
+		if err := c.remove(t.Context()); err != nil || f.Calls("list")+f.Calls("delete") != 0 {
+			t.Errorf("%v", err)
+		}
+	})
+	for _, broken := range []string{"foreign label", "bad proof"} {
+		t.Run(broken, func(t *testing.T) {
+			f := NewFake("a")
+			c := newClaim(t, f)
+			if err := c.create(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			f.Edit(c.ref.ID, func(sb *provider.Sandbox) {
+				if broken == "bad proof" {
+					sb.Owner.Sig = strings.Repeat("A", 43)
+				} else {
+					sb.Owner = provider.Owner{}
+				}
+			})
+			if err := c.boot(t.Context()); err == nil || !strings.Contains(err.Error(), "owner") {
+				t.Errorf("went on with an unproven sandbox: %v", err)
+			}
+			if f.Calls("exec") != 0 {
+				t.Error("ran a command in it")
+			}
+		})
+	}
+	t.Run("lost reply and a copied label", func(t *testing.T) {
+		f := NewFake("a")
+		c := newClaim(t, f)
+		c.unsure = true
+		f.Add(provider.Sandbox{ID: "copy", RawLabels: map[string]string{provider.LabelPool: c.h.Pool, provider.LabelLease: c.owner.Lease}})
+		if err := c.remove(t.Context()); err == nil || len(f.IDs()) != 1 {
+			t.Errorf("%v, left %v", err, f.IDs())
+		}
+	})
+	t.Run("reply lost and the list lags", func(t *testing.T) {
+		f := &lagging{Fake: NewFake("a"), empty: 2}
+		f.DropCreateReply = func(int) bool { return true }
+		c := newClaim(t, f.Fake)
+		c.h.Provider = f
+		c.create(t.Context())
+		if err := c.remove(t.Context()); err != nil || len(f.IDs()) != 0 {
+			t.Errorf("one empty list was believed: %v, left %v", err, f.IDs())
+		}
+	})
+	t.Run("reply lost and never listed", func(t *testing.T) {
+		f := &lagging{Fake: NewFake("a"), empty: 1 << 20}
+		f.DropCreateReply = func(int) bool { return true }
+		c := newClaim(t, f.Fake)
+		c.h.Provider = f
+		c.create(t.Context())
+		for range 2 { // the doubt stays until somebody has looked
+			if err := c.remove(t.Context()); err == nil || !strings.Contains(err.Error(), c.owner.Lease) {
+				t.Errorf("silent about a possible machine: %v", err)
+			}
+		}
+		if f.lists != 2*lookups {
+			t.Errorf("%d lists", f.lists)
+		}
+	})
+	for _, twin := range []bool{true, false} {
+		t.Run(fmt.Sprintf("replay lost, twin=%v", twin), func(t *testing.T) {
+			f := &replaying{Fake: NewFake("a"), twin: twin}
+			c := newClaim(t, f.Fake)
+			c.h.Provider = f
+			if err := c.create(t.Context()); err == nil || c.ref.ID == "" {
+				t.Fatalf("%+v %v", c.ref, err)
+			}
+			if err := c.remove(t.Context()); err != nil || len(f.IDs()) != 0 || f.Calls("list") == 0 {
+				t.Errorf("%v, left %v after %d lists", err, f.IDs(), f.Calls("list"))
+			}
+		})
+	}
+}
+
+// TestNamelessRowsKeepTheDoubt: the create reply is lost, and each list shows the
+// signed machine without its ID. Nobody can delete it, so nobody may call it done.
+func TestNamelessRowsKeepTheDoubt(t *testing.T) {
+	for _, known := range []bool{false, true} { // next to a row that has its ID
+		t.Run(fmt.Sprintf("known=%v", known), func(t *testing.T) {
+			f := &nameless{Fake: NewFake("a"), rows: 5, known: known}
+			f.DropCreateReply = func(int) bool { return true }
+			c := newClaim(t, f.Fake)
+			c.h.Provider = f
+			c.create(t.Context())
+			for range 2 {
+				if err := c.remove(t.Context()); err == nil || !strings.Contains(err.Error(), c.owner.Lease) || !c.unsure {
+					t.Errorf("unsure = %v, %v", c.unsure, err)
+				}
+			}
+			if left := len(f.IDs()); (left == 0) != known || f.Calls("list") != 2*lookups {
+				t.Errorf("%d machines left after %d lists", left, f.Calls("list"))
+			}
+		})
+	}
+}
+
+// TestOneNamelessRowIsNeverForgotten: only the first list shows the signed machine,
+// and without its ID. The later ones are empty, or show just the other machine.
+func TestOneNamelessRowIsNeverForgotten(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("known=%v", known), func(t *testing.T) {
+			f := &nameless{Fake: NewFake("a"), rows: 1, known: known, lists: 1}
+			f.DropCreateReply = func(int) bool { return true }
+			c := newClaim(t, f.Fake)
+			c.h.Provider = f
+			c.create(t.Context())
+			for i := range 3 {
+				if err := c.remove(t.Context()); err == nil || !strings.Contains(err.Error(), "without an ID") || !c.unsure {
+					t.Errorf("cleanup %d: unsure = %v, %v", i+1, c.unsure, err)
+				}
+			}
+			if left := len(f.IDs()); (left == 0) != known {
+				t.Errorf("%d machines left", left)
+			}
+		})
+	}
+}
+
+// nameless repeats each row so many times without its ID. With lists set, only so
+// many lists do that.
+type nameless struct {
+	*Fake
+	rows  int
+	known bool
+	lists int
+}
+
+func (n *nameless) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
+	return func(yield func(provider.Sandbox, error) bool) {
+		for sb, err := range n.Fake.List(ctx, pool) {
+			rows := n.rows
+			if n.lists > 0 && n.Calls("list") > n.lists {
+				rows = 0
+			}
+			for range rows {
+				blank := sb
+				if blank.ID = ""; !yield(blank, err) {
+					return
+				}
+			}
+			if n.known && !yield(sb, err) {
+				return
+			}
+		}
+	}
+}
+
+// lagging shows no sandbox in its first lists.
+type lagging struct {
+	*Fake
+	empty, lists int
+}
+
+func (l *lagging) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
+	if l.lists++; l.lists <= l.empty {
+		return func(func(provider.Sandbox, error) bool) {}
+	}
+	return l.Fake.List(ctx, pool)
+}
+
+// replaying loses the reply of the second create. With twin set, its key failed
+// and there is a second machine.
+type replaying struct {
+	*Fake
+	twin bool
+}
+
+func (r *replaying) Create(ctx context.Context, spec provider.Spec) (provider.Observation, error) {
+	if len(r.IDs()) == 0 {
+		return r.Fake.Create(ctx, spec)
+	}
+	if r.twin {
+		labels := spec.Owner.Labels()
+		r.Add(provider.Sandbox{ID: "twin", RawLabels: labels, Owner: provider.OwnerFromLabels(r.Key, labels), Phase: provider.PhaseReady})
+	}
+	return provider.Observation{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "create", Code: "reply_lost"}
+}
+
+// TestANamelessRowOutlivesABrokenList: the first list shows the signed machine without
+// its ID. A list that breaks, in the same scan or in the next one, must not hide that.
+func TestANamelessRowOutlivesABrokenList(t *testing.T) {
+	for name, broken := range map[string][]bool{"in the same list": {true}, "in the next list": {false, true}} {
+		t.Run(name, func(t *testing.T) {
+			f := &breaking{nameless: nameless{Fake: NewFake("a"), rows: 1, lists: 1}, broken: broken}
+			f.DropCreateReply = func(int) bool { return true }
+			c := newClaim(t, f.Fake)
+			c.h.Provider = f
+			c.create(t.Context())
+			for i := range 3 {
+				if err := c.remove(t.Context()); err == nil || !strings.Contains(err.Error(), c.owner.Lease) || !c.unsure {
+					t.Errorf("cleanup %d: unsure = %v, %v", i+1, c.unsure, err)
+				}
+				f.known = true // from now on the lists look complete
+			}
+		})
+	}
+}
+
+// breaking ends some of its first lists with an error, after their rows.
+type breaking struct {
+	nameless
+	broken []bool
+	asked  int
+}
+
+func (b *breaking) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
+	return func(yield func(provider.Sandbox, error) bool) {
+		n := b.asked
+		b.asked++
+		for sb, err := range b.nameless.List(ctx, pool) {
+			if !yield(sb, err) {
+				return
+			}
+		}
+		if n < len(b.broken) && b.broken[n] {
+			yield(provider.Sandbox{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "list", Code: "list_cut"})
+		}
+	}
+}
+
+// TestCleanupTouchesOnlyItsOwnMachine: the labels change after the create. The boot
+// refuses the machine, and the cleanup must not delete it either.
+func TestCleanupTouchesOnlyItsOwnMachine(t *testing.T) {
+	stranger := newClaim(t, NewFake("a")).owner
+	for name, change := range map[string]func(*provider.Sandbox){
+		"no labels":     func(sb *provider.Sandbox) { sb.RawLabels, sb.Owner = nil, provider.Owner{} },
+		"bad proof":     func(sb *provider.Sandbox) { sb.Owner.Sig = strings.Repeat("A", 43) },
+		"another owner": func(sb *provider.Sandbox) { sb.RawLabels, sb.Owner = stranger.Labels(), stranger },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := NewFake("a")
+			c := newClaim(t, f)
+			if err := c.create(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			f.Edit(c.ref.ID, change)
+			if err := c.boot(t.Context()); err == nil {
+				t.Error("the boot took a machine that isn't proven")
+			}
+			for range 2 {
+				if err := c.remove(t.Context()); err == nil || !strings.Contains(err.Error(), c.ref.ID) || f.Calls("delete") != 0 || len(f.IDs()) != 1 {
+					t.Errorf("%d deletes, left %v, %v", f.Calls("delete"), f.IDs(), err)
+				}
+			}
+		})
+	}
+	for name, tt := range map[string]struct {
+		fails   int // looks without an answer
+		deletes int
+	}{"a short outage": {2, 1}, "a long outage": {1 << 20, 0}} {
+		t.Run(name, func(t *testing.T) {
+			f := NewFake("a")
+			c := newClaim(t, f)
+			if err := c.create(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			f.Fail = func(op string, n int) error {
+				if op == "inspect" && n <= tt.fails {
+					return &provider.Fault{Kind: provider.FaultRetryable}
+				}
+				return nil
+			}
+			if err := c.remove(t.Context()); f.Calls("delete") != tt.deletes || (err == nil) != (tt.deletes == 1) {
+				t.Errorf("%d deletes, %v", f.Calls("delete"), err)
+			}
+		})
+	}
+	t.Run("an answer about another machine", func(t *testing.T) {
+		f := &elsewhere{NewFake("a")}
+		c := newClaim(t, f.Fake)
+		if err := c.create(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		c.h.Provider = f
+		if err := c.remove(t.Context()); err == nil || f.Calls("delete") != 0 {
+			t.Errorf("%d deletes, %v", f.Calls("delete"), err)
+		}
+	})
+}
+
+// elsewhere has the right labels in each answer, but the ID of another machine.
+type elsewhere struct{ *Fake }
+
+func (e *elsewhere) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
+	obs, err := e.Fake.Inspect(ctx, ref)
+	obs.Ref.ID = "other"
+	return obs, err
+}
+
+// TestTheSuiteDeletesNoForeignMachine changes the labels right before the cleanup looks at them.
+// The whole suite must fail then, so it runs in a process of its own.
+func TestTheSuiteDeletesNoForeignMachine(t *testing.T) {
+	const role = "BURST_TEST_LABELS"
+	if change := os.Getenv(role); change != "" {
+		f := NewFake("a")
+		f.NewGuest = func(string) Guest { return NewShellGuest(t) }
+		stranger := newClaim(t, f).owner
+		worked, changed := false, false
+		f.OnCall = func(op string, ref provider.Ref) {
+			worked = worked || op == "exec"
+			if op != "inspect" || !worked || changed {
+				return
+			}
+			changed = true
+			f.Edit(ref.ID, func(sb *provider.Sandbox) {
+				if sb.RawLabels, sb.Owner = nil, (provider.Owner{}); change == "foreign" {
+					sb.RawLabels, sb.Owner = stranger.Labels(), stranger
+				}
+			})
+		}
+		t.Cleanup(func() { t.Logf("changed=%v foreign deletes=%d left=%v", changed, f.Calls("delete"), f.IDs()) })
+		Conformance(t, Harness{Provider: f, Keys: TestKeyring(t), Pool: provider.NewPoolID(), Sizes: []int{1}})
+		return
+	}
+	for _, change := range []string{"none", "foreign"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTheSuiteDeletesNoForeignMachine$", "-test.v")
+			cmd.Env = append(os.Environ(), role+"="+change)
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "changed=true foreign deletes=0 left=[vm0001]") || !strings.Contains(string(out), "look at it yourself") {
+				t.Errorf("%v\n%s", err, out)
+			}
+		})
+	}
+}
