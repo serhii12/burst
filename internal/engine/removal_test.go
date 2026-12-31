@@ -2092,3 +2092,33 @@ func TestTwoReceiptsOfOneDeletionAreOneDebt(t *testing.T) {
 		}
 	}
 }
+
+// TestAReceiptDoesNotOverrideAKeptSandbox: a prior removing twin wrote a receipt, then the twin
+// disappears and the sandbox is ready again under a live holder.
+func TestAReceiptDoesNotOverrideAKeptSandbox(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFoggy()
+		l := newLab(t, profile("one", f))
+		live := l.halt(lease.Running)
+		held, ok, err := l.store.TryAcquire(live.ID)
+		if err != nil || !ok {
+			t.Fatalf("acquire: %v %v", ok, err)
+		}
+		defer held.Release(t.Context())
+		f.Edit(live.RemoteID, func(sb *provider.Sandbox) { sb.Phase = provider.PhaseRemoving })
+		both := &echoing{foggy: f, row: provider.Sandbox{
+			ID: "twin", Phase: provider.PhaseReady, RawLabels: map[string]string{provider.LabelPool: l.pool, provider.LabelLease: live.ID},
+		}}
+		if rep := l.sweep(both, false); rep.ExitCode() != ExitDebt || len(f.asks) != 0 {
+			t.Fatalf("first sweep: exit %d, asks %v, %+v", rep.ExitCode(), f.asks, rep.Accounts)
+		}
+		f.Edit(live.RemoteID, func(sb *provider.Sandbox) { sb.Phase = provider.PhaseReady })
+		rep := l.sweep(f, false)
+		if len(f.asks) != 0 || len(f.IDs()) != 1 || !slices.Contains(reasons(rep), "keep:live_holder") {
+			t.Errorf("second sweep: asks %v, left %v, reasons %v, %+v", f.asks, f.IDs(), reasons(rep), rep.Accounts)
+		}
+		if open, err := l.store.Receipts(); err != nil || len(open) != 1 {
+			t.Errorf("receipt lost: %+v %v", open, err)
+		}
+	})
+}

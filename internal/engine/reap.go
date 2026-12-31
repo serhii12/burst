@@ -328,6 +328,9 @@ func (s *sweep) decide(ctx context.Context, sb provider.Sandbox) {
 		s.copied(sb.ID, id)
 	default:
 		s.note(action, reason, sb.ID, id)
+		if !f.removing {
+			s.receipt(sb.ID, id) // preserve the receipt on disk without overriding a keep verdict
+		}
 	}
 	if f.removing { // after the verdict, because a copy has tainted the lease by now
 		s.remember(sb)
