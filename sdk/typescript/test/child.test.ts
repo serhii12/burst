@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { BurstError, burst } from "../src/index.ts";
 import type { Burst, EventRecord } from "../src/index.ts";
-import { MAX_STDERR } from "../src/child.ts";
+import { MAX_STDERR, MAX_WAITING_BYTES } from "../src/child.ts";
 import { MAX_LINE } from "../src/stream.ts";
 import { fake, scratch } from "./support.ts";
 
@@ -73,6 +73,40 @@ test("an onEvent that is too slow ends the call and not the memory", async (t) =
   const err = await failure(client(t, `for (let i = 0; i < 5000; i++) await event("e" + i); await signals(1); await done(130);`).run(["x"], { onEvent: () => new Promise(() => {}) }));
   assert.match(String(err.cause), /too slow/);
   assert.equal(err.exit, 130);
+});
+
+test("the queue of a slow onEvent counts the bytes of the stream", async (t) => {
+  const count = 100;
+  const text = "漢".repeat(80_000);
+  assert.ok(text.length * count < MAX_WAITING_BYTES && Buffer.byteLength(text) * count > MAX_WAITING_BYTES);
+  const b = client(t, `for (let i = 0; i < ${count}; i++) await event("漢".repeat(80_000)); await Promise.race([signals(1), new Promise((r) => setTimeout(r, 1000).unref())]); await done(at.length ? 130 : 0);`);
+  let release = (): void => {};
+  const hold = new Promise<void>((r) => (release = r));
+  setTimeout(release, 3000).unref();
+  const err = await failure(b.run(["x"], { onEvent: () => hold }));
+  assert.match(String(err.cause), /too slow/);
+  assert.equal(err.exit, 130);
+});
+
+test("an onEvent that hangs can't hold the end of the call", { timeout: 20_000 }, async (t) => {
+  const listeners = (): number[] => [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
+  const before = listeners();
+  const stop = new AbortController();
+  const hang = (): Promise<void> => new Promise(() => {});
+  const start = performance.now();
+  const stopped = await client(t, `await event("up"); await event("more"); await signals(1); await done(3);`).run(["x"], { signal: stop.signal, onEvent: () => (stop.abort(), hang()) });
+  assert.deepEqual([stopped.exit, stopped.debt, listeners()], [3, true, before]);
+  assert.ok(performance.now() - start < 4000);
+
+  // Nobody has stopped this one, so the events that nobody saw are a failure.
+  const err = await failure(client(t, `await event("up"); await result("a"); await done(3);`).run(["x"], { onEvent: hang }));
+  assert.match(String(err.cause), /never ended/);
+  assert.deepEqual([err.exit, err.debt, err.results.length, listeners()], [3, true, 1, before]);
+
+  // A stop also ends the wait after the end of burst.
+  const late = new AbortController();
+  const call = client(t, `await event("up"); await done(0);`).run(["x"], { signal: late.signal, onEvent: () => (setTimeout(() => late.abort(), 500), hang()) });
+  assert.deepEqual([(await call).exit, listeners()], [0, before]);
 });
 
 test("events come in order, one after the other", async (t) => {
@@ -152,13 +186,45 @@ test("an end that burst didn't choose is an error, and it may cost money", async
     [`await event("up"); process.kill(process.pid, "SIGKILL");`, /ended by SIGKILL/, true],
     [`process.exit(77);`, /exit code 77/, true],
     [`await print({ event: "done", wave: "w", exit: 0 }); process.exit(3);`, /says 0/, true],
+    [`await print({ event: "error", exit: 3, code: "debt", message: "m" }); await done(0);`, /says 3/, true],
+    [`await print({ event: "done", wave: "w", exit: 3 }); process.exit(0);`, /says 3/, true],
+    [`await print({ event: "error", exit: 3, code: "debt", message: "m" }); await print({ event: "done", wave: "w", exit: 0 }); process.kill(process.pid, "SIGKILL");`, /says 3/, true],
     [`await done(0); await print('{"event":');`, /cut/, false],
+    [`await print({ event: "result", outcome: [], cleanup: 99 }); await signals(1); await done(1);`, /no record/, false],
     [`await print("panic\\n"); await signals(1); await done(1);`, /no record/, false],
   ] as const) {
     const err = await failure(client(t, body).run(["x"]));
     assert.match(err.message, message);
     assert.equal(err.debt, debt, body);
   }
+});
+
+test("records of another command and an exit without a reason are errors", async (t) => {
+  const canceled = await failure(client(t, `await print({ event: "done", wave: "w", exit: 0 });`).cancel({ all: true }));
+  assert.match(String(canceled.cause), /DoneRecord has no place/);
+  for (const body of [`process.exit(2);`, `await print({ check: "git", level: "ok" }); process.exit(2);`, ``]) {
+    assert.match((await failure(client(t, body).doctor())).message, /never said why/);
+  }
+  assert.equal((await client(t, `await print({ check: "git", level: "fail" }); process.exit(1);`).doctor()).exit, 1);
+});
+
+test("burst gets no secret of this process", async (t) => {
+  process.env["BURST_SDK_TEST_MARKER"] = "secret";
+  t.after(() => delete process.env["BURST_SDK_TEST_MARKER"]);
+  let said = "";
+  await client(t, `await event(JSON.stringify(process.env)); await done(0);`).run(["x"], { onEvent: (e) => void (said += e.text) });
+  assert.equal(JSON.parse(said).PATH, process.env["PATH"]);
+  assert.ok(!said.includes("BURST_SDK_TEST_MARKER"), said);
+});
+
+test("a name is no binary, whatever PATH has", async (t) => {
+  const dir = scratch((fn) => t.after(fn));
+  fake(dir, `await done(0);`);
+  const old = process.env["PATH"];
+  process.env["PATH"] = `${dir}:${old}`;
+  t.after(() => (process.env["PATH"] = old));
+  const err = await failure(burst({ binary: "burst" }).run(["x"]));
+  assert.match(err.message, /want the path/);
 });
 
 test("a burst that can't start is an error without a debt", async () => {

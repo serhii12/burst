@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import signal
 import unittest
 from collections.abc import Callable
@@ -9,7 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-from support import ROOT, Case
+from support import ROOT, Case, executable
 
 from burst_sandbox import BurstError, JobInput, _argv
 from burst_sandbox import _binary
@@ -18,6 +20,30 @@ from burst_sandbox._session import Session
 from burst_sandbox._stream import MAX_LINE, MAX_STDERR, Lines, Seen, Tail, decode
 
 CORPUS = (ROOT / "schemas" / "v1.examples.ndjson").read_bytes()
+
+
+EVENT = '{"event":"log","time":"t"}'
+RESULT = '{"event":"result","outcome":"ok","cleanup":"confirmed"}'
+REPORT = '{"time":"t","accounts":[]}'
+
+
+def done(exit: int) -> str:
+    return json.dumps({"event": "done", "wave": "w", "exit": exit})
+
+
+def error(exit: int) -> str:
+    return json.dumps({"event": "error", "exit": exit, "code": "debt", "message": "m"})
+
+
+def check(level: str) -> str:
+    return json.dumps({"check": "git", "level": level})
+
+
+def after(command: str, *lines: str) -> Seen:
+    seen = Seen(command)
+    for line in lines:
+        seen.add(line)
+    return seen
 
 
 class Stream(Case):
@@ -75,31 +101,82 @@ class Stream(Case):
         self.assertEqual(tail.text(), "x" * MAX_STDERR)
 
     def test_the_records_and_the_exit_code_must_agree(self) -> None:
-        def after(*lines: str) -> Seen:
-            seen = Seen()
-            for line in lines:
-                seen.add(line)
-            return seen
-
-        def done(exit: int) -> str:
-            return json.dumps({"event": "done", "wave": "w", "exit": exit})
-
-        def error(exit: int) -> str:
-            return json.dumps({"event": "error", "exit": exit, "code": "debt", "message": "m"})
-
         for exit in (0, 1, 2, 3, 130):
-            self.assertIsNone(after(done(exit)).mismatch(cast(Any, exit), "run"))
-        self.assertIsNone(after(error(4)).mismatch(4, "run"))
-        self.assertIsNone(after(error(3), done(3)).mismatch(3, "collect"))
-        self.assertIsNone(after().mismatch(0, "status"))
-        self.assertIsNone(after('{"check":"git","level":"fail"}').mismatch(1, "doctor"))
-        self.assertIsNone(after('{"time":"t","accounts":[]}').mismatch(3, "reap"))
-        self.assertIn("says 0", after(done(0)).mismatch(3, "run") or "")
-        self.assertIn("says 1", after(error(1)).mismatch(3, "apply") or "")
-        for command, code in (("run", 0), ("status", 2), ("reap", 0)):
-            self.assertIn("never said why", after().mismatch(cast(Any, code), command) or "")
-        with self.assertRaisesRegex(ValueError, "after the last one"):
-            after(done(0), done(0))
+            self.assertIsNone(after("run", done(exit)).contradiction(cast(Any, exit)))
+        self.assertIsNone(after("run", error(4)).contradiction(4))
+        self.assertIsNone(after("collect", error(3), done(3)).contradiction(3))
+        self.assertIn("says 0", after("run", done(0)).contradiction(3) or "")
+        self.assertIn("says 1", after("apply", error(1)).contradiction(3) or "")
+        self.assertIn("says 3", after("collect", error(3), done(0)).contradiction(0) or "")
+        self.assertIn("after an error", after("status", error(0)).contradiction(0) or "")
+
+    def test_a_debt_is_never_taken_back(self) -> None:
+        self.assertTrue(after("collect", error(3), done(0)).debt)
+        self.assertTrue(after("run", done(3)).debt)
+        self.assertFalse(after("run", error(2), done(2)).debt)
+        wrong = Seen("cancel")
+        with self.assertRaisesRegex(ValueError, "no place"):
+            wrong.add(done(3))
+        self.assertTrue(wrong.debt)
+
+    def test_each_exit_code_needs_a_reason(self) -> None:
+        cases: list[tuple[str, tuple[str, ...], tuple[int, ...]]] = [
+            ("run", (), ()),
+            ("status", (), (0,)),
+            ("cancel", (), (0,)),
+            ("apply", (), ()),
+            ("reap", (), ()),
+            ("reap", (REPORT,), (0, 1, 3)),
+            ("doctor", (), ()),
+            ("doctor", (check("ok"), check("warn")), (0,)),
+            ("doctor", (check("ok"), check("fail")), (1, 4)),
+        ]
+        for command, lines, good in cases:
+            seen = after(command, *lines)
+            self.assertEqual(tuple(exit for exit in (0, 1, 2, 3, 4, 130) if seen.explains(cast(Any, exit))), good, (command, lines))
+        self.assertTrue(after("run", done(0)).explains(0) and after("collect", error(2)).explains(2))
+
+    def test_each_command_has_its_own_records_in_one_order(self) -> None:
+        for command in ("run", "wave", "collect"):
+            after(command, EVENT, EVENT, RESULT, RESULT, error(2), done(2))
+            after(command, error(4))
+            for lines in ((RESULT, EVENT), (done(0), done(0)), (error(2), error(2)), (done(0), RESULT), (REPORT,), (check("ok"),)):
+                with self.assertRaisesRegex(ValueError, "no place"):
+                    after(command, *lines)
+        after("reap", REPORT, error(1))
+        after("doctor", check("ok"), check("ok"), error(1))
+        wrongs = (("cancel", done(0)), ("status", EVENT), ("status", error(1), done(1)), ("reap", EVENT), ("reap", REPORT, REPORT), ("doctor", REPORT), ("apply", RESULT))
+        for command, *rest in wrongs:
+            with self.subTest(command), self.assertRaisesRegex(ValueError, "no place"):
+                after(command, *rest)
+
+    def test_a_known_field_with_a_wrong_value_is_no_record(self) -> None:
+        def spoil(value: Any, put: Callable[[Any], str]) -> None:
+            """Every field, also further in, gets a value of another type."""
+            bads: list[Any] = [None, 7]
+            if not isinstance(value, (dict, list)):
+                bads = [None, {"a": 1}, [], [value], 7 if isinstance(value, str) else "7", 1 if isinstance(value, bool) else True, 1.5]
+            for bad in bads:
+                with self.subTest(put(bad)), self.assertRaises(ValueError):
+                    decode(put(bad))
+            if isinstance(value, dict):
+                for key, sub in value.items():
+                    spoil(sub, lambda x, key=key: put({**value, key: x}))  # type: ignore[misc]
+            if isinstance(value, list):
+                for n, sub in enumerate(value):
+                    spoil(sub, lambda x, n=n: put([*value[:n], x, *value[n + 1 :]]))  # type: ignore[misc]
+
+        for line in CORPUS.decode().splitlines():
+            spoil(json.loads(line), json.dumps)
+        result = {"event": "result", "outcome": "ok", "cleanup": "confirmed"}
+        self.assertEqual(decode(json.dumps(result))[0], "ResultRecord")
+        wrongs: list[dict[str, object]] = [{"outcome": []}, {"cleanup": 99}, {"outcome": "oops"}, {"exit": 1.0}, {"skipped": "a"}, {"skipped": [1]}]
+        for wrong in wrongs:
+            with self.subTest(wrong), self.assertRaises(ValueError):
+                decode(json.dumps({**result, **wrong}))
+        for text in (done(5), CORPUS.decode().splitlines()[6].replace('"attempt":2', '"attempt":-2')):
+            with self.subTest(text), self.assertRaises(ValueError):
+                decode(text)
 
     def test_a_signal_can_only_kill_what_has_not_begun(self) -> None:
         call = _argv.Invocation(("run",))
@@ -134,8 +211,12 @@ class Arguments(Case):
 
     def test_both_sdks_know_the_same_flags(self) -> None:
         typescript = (ROOT / "sdk" / "typescript" / "src" / "argv.ts").read_text()
-        for flag in _argv._JOB.values():
-            self.assertRegex(typescript, rf'\n    "?{flag}"?: o\.')
+        words = {"switch": "on", "count": "count", "text": "text", "each": "each", "joined": "joined"}
+        for flag, kind in _argv._JOB.values():
+            self.assertRegex(typescript, rf'\n    \.\.\.{words[kind]}\("{flag}", o\.')
+        passed = re.search(r"PASSED = \[(.*)\]", (ROOT / "sdk" / "typescript" / "src" / "binary.ts").read_text())
+        assert passed is not None
+        self.assertEqual(tuple(json.loads(f"[{passed[1]}]")), _binary.PASSED)
 
     def test_wrong_arguments_never_start_burst(self) -> None:
         for id in ("--all", "-h", ""):
@@ -158,6 +239,19 @@ class Arguments(Case):
         for wrong in wrongs:
             with self.assertRaises(BurstError):
                 wrong()
+        bad: list[dict[str, object]] = [
+            {"attempts": True}, {"max_log": False}, {"attempts": "3"}, {"strict": 1}, {"strict": "yes"}, {"ttl": 45}, {"ttl": True}, {"ttl": b"45m"},
+            {"profiles": "ab"}, {"profiles": [1]}, {"profiles": b"ab"}, {"profiles": bytearray(b"ab")}, {"profiles": memoryview(b"ab")}, {"profiles": {"a"}},
+            {"reports": "x"}, {"reports": [None]}, {"include": bytearray(b"ab")}, {"include": [["x"]]}, {"name": 7}, {"name": ["x"]},
+        ]  # fmt: skip
+        for options in bad:
+            with self.subTest(options), self.assertRaises(BurstError):
+                _argv.run(["x"], options)
+        with self.assertRaises(BurstError):
+            _argv.wave(None, 1, ["x"], {"parallel": True})
+        for command in (["x", 1], [None], bytearray(b"ab")):
+            with self.subTest(command), self.assertRaises(BurstError):
+                _argv.run(cast(Any, command), {})
         with self.assertRaisesRegex(TypeError, "no_such"):
             _argv.run(["x"], {"no_such": 1})
 
@@ -203,6 +297,21 @@ class Life(Case):
 
 
 class Binary(Case):
+    def test_a_binary_is_a_path_to_a_file_that_runs_and_never_a_name(self) -> None:
+        dir = self.scratch()
+        good = executable(dir / "burst", "#!/bin/sh\n")
+        self.assertEqual((_binary.given_binary(good), _binary.given_binary(str(good))), (str(good), str(good)))
+        (dir / "text").write_text("")
+        (dir / "folder").mkdir()
+        for bad in ("burst", "", "sh", Path("burst"), dir / "text", dir / "folder", dir / "nothing"):
+            with self.subTest(bad), self.assertRaisesRegex(BurstError, "can't start"):
+                _binary.given_binary(bad)
+
+    def test_burst_gets_only_what_it_reads_from_the_environment(self) -> None:
+        with mock.patch.dict(os.environ, {"BURST_SDK_TEST_MARKER": "secret"}):
+            got = _binary.environment()
+        self.assertEqual((got["PATH"], set(got) - set(_binary.PASSED)), (os.environ["PATH"], set()))
+
     def test_a_missing_or_broken_binary_says_what_to_do(self) -> None:
         dir = self.scratch()
         with mock.patch.object(_binary, "__file__", str(dir / "_binary.py")):

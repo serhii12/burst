@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from typing import Any, Final, cast, get_args
+from typing import Final, cast, get_args
 
 from ._records import (
-    REQUIRED,
+    FORMS,
     CheckRecord,
     DoneRecord,
     ErrorRecord,
@@ -67,9 +67,44 @@ class Tail:
 _BY_EVENT: Final = {"result": "ResultRecord", "done": "DoneRecord", "status": "StatusRecord", "error": "ErrorRecord"}
 
 
-def decode(line: str) -> tuple[str, dict[str, Any]]:
-    """Reads one record. It wants the required fields, and takes others that it doesn't know."""
-    record = json.loads(line)
+def _check(at: str, value: object, form: object) -> None:
+    """Raises on a value that doesn't fit. A field that this version doesn't know is fine."""
+    if isinstance(form, str):
+        if form.endswith("[]"):
+            if not isinstance(value, list):
+                raise ValueError(f"{at} is no list")
+            for n, one in enumerate(value):
+                _check(f"{at}[{n}]", one, form.removesuffix("[]"))
+        elif form in FORMS and form != "EventKind":
+            _check(at, value, FORMS[form])
+        elif not _fits(value, form):
+            raise ValueError(f"{at} is no {form}")
+    elif isinstance(form, list):
+        if not any(type(word) is type(value) and word == value for word in form):  # True == 1
+            raise ValueError(f"{at} is none of its words")
+    elif isinstance(form, dict):
+        if not isinstance(value, dict):
+            raise ValueError(f"{at} is no object")
+        for key, sub in form.items():
+            name = key.removesuffix("?")
+            if name in value:
+                _check(f"{at}.{name}", value[name], sub)
+            elif name == key:
+                raise ValueError(f"{at} misses {name}")
+
+
+def _fits(value: object, form: str) -> bool:
+    match form:
+        case "string" | "EventKind":  # an observer can pass over an event that it doesn't know
+            return isinstance(value, str)
+        case "boolean":
+            return isinstance(value, bool)
+    return isinstance(value, int) and not isinstance(value, bool) and (form == "integer" or value >= 0)
+
+
+def decode(line: str) -> tuple[str, dict[str, object]]:
+    """Reads one record and checks every field that this version knows."""
+    record: object = json.loads(line)
     if not isinstance(record, dict):
         raise ValueError("a record is no object")
     if "event" in record:
@@ -78,16 +113,31 @@ def decode(line: str) -> tuple[str, dict[str, Any]]:
         kind = "CheckRecord"
     else:
         kind = "ReapReportRecord" if "accounts" in record else "VerdictRecord"
-    missing = [name for name in REQUIRED[kind] if name not in record]
-    if missing:
-        raise ValueError(f"a {kind} misses {', '.join(missing)}")
+    _check(kind, record, kind)
     return kind, record
+
+
+_SUMMED: Final = ("EventRecord*", "ResultRecord*", "ErrorRecord", "DoneRecord")
+
+#: The records of each command in their order. One with a star may come many times.
+_ORDER: Final[dict[str, tuple[str, ...]]] = {
+    "run": _SUMMED,
+    "wave": _SUMMED,
+    "collect": _SUMMED,
+    "status": ("StatusRecord*", "ErrorRecord"),
+    "apply": ("VerdictRecord", "ErrorRecord"),
+    "reap": ("ReapReportRecord", "ErrorRecord"),
+    "doctor": ("CheckRecord*", "ErrorRecord"),
+    "cancel": ("ErrorRecord",),
+}
 
 
 class Seen:
     """Everything that a command said, but for its events. Those would grow with the log."""
 
-    def __init__(self) -> None:
+    def __init__(self, command: str) -> None:
+        self._command = command
+        self._order = _ORDER.get(command, ())  # what may still come
         self.results: list[ResultRecord] = []
         self.leases: list[StatusRecord] = []
         self.checks: list[CheckRecord] = []
@@ -97,6 +147,8 @@ class Seen:
         self.problem: ErrorRecord | None = None
         #: Whether burst said anything at all.
         self.any = False
+        #: Whether any record said that a sandbox may still exist. Nothing takes that back.
+        self.debt = False
 
     @property
     def settled(self) -> bool:
@@ -107,8 +159,12 @@ class Seen:
         """Takes one record. It returns an event for the observer."""
         kind, record = decode(line)
         self.any = True
-        if self.done is not None:
-            raise ValueError("a record came after the last one")
+        if kind in ("DoneRecord", "ErrorRecord") and record["exit"] == 3:
+            self.debt = True
+        place = next((n for n, name in enumerate(self._order) if name.removesuffix("*") == kind), None)
+        if place is None:
+            raise ValueError(f"a {kind} has no place here in the output of {self._command}")
+        self._order = self._order[place if self._order[place].endswith("*") else place + 1 :]
         match kind:
             case "EventRecord":
                 return cast(EventRecord, record)
@@ -133,16 +189,28 @@ class Seen:
         last = self.done or self.problem
         return last["exit"] if last is not None else None
 
-    def mismatch(self, exit: ExitCode, command: str) -> str | None:
-        """Says what doesn't fit between the records and the exit code of the process, or nothing."""
-        told = self.told()
-        if told is not None and told != exit:
-            return f"burst ended with {exit}, but its last record says {told}"
-        if told is not None or command == "doctor" or command == "reap" and self.report is not None:
-            return None
-        if exit != 0 or command in HOLDS:
-            return f"burst ended with {exit} and never said why"
-        return None
+    def contradiction(self, exit: ExitCode) -> str | None:
+        """Says which record doesn't fit the exit code, or nothing."""
+        for last in (self.problem, self.done):
+            if last is not None and last["exit"] != exit:
+                return f"burst ended with {exit}, but a record says {last['exit']}"
+        return "burst ended with 0 after an error" if self.problem is not None and exit == 0 else None
+
+    def explains(self, exit: ExitCode) -> bool:
+        """Whether the records are a reason for this exit code of the process."""
+        if self.done is not None or self.problem is not None:
+            return True
+        match self._command:
+            case "status" | "cancel":
+                return exit == 0
+            case "apply":
+                return exit == 0 and self.verdict is not None
+            case "reap":
+                return self.report is not None and exit in (0, 1, 3)
+            case "doctor":
+                failed = any(check["level"] == "fail" for check in self.checks)
+                return exit in (1, 4) if failed else exit == 0 and bool(self.checks)
+        return False
 
 
 #: The commands that can leave a sandbox behind when they break.

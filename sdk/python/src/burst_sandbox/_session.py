@@ -104,7 +104,7 @@ class Session:
 
     def __init__(self, call: Invocation) -> None:
         self.command = call.args[0]
-        self.seen = Seen()
+        self.seen = Seen(self.command)
         self.tail = Tail()
         self._lines = Lines()
         self._broken = False
@@ -127,7 +127,7 @@ class Session:
             for line in self._lines.push(chunk):
                 event = self.seen.add(line)
                 if event is not None:
-                    events.append((event, len(line)))
+                    events.append((event, len(line.encode())))
         except Exception as cause:  # also a RecursionError of json
             self._broken = True
             self.fail("burst printed something that is no record", cause)
@@ -140,8 +140,10 @@ class Session:
             self.fail("the last record of burst was cut")
         if exit is None:
             self.fail(f"burst was ended by {signal.Signals(-returncode).name if returncode < 0 else f'exit code {returncode}'}")
-        elif returncode >= 0 and (message := self.seen.mismatch(exit, self.command)):
-            self.fail(message)
+        elif wrong := self.seen.contradiction(exit):
+            self.fail(wrong)
+        elif returncode >= 0 and not self.seen.explains(exit):
+            self.fail(f"burst ended with {exit} and never said why")
         if exit is None or self._failure is not None:
             message, cause = self._failure or ("burst ended without an exit code", None)
             raise self._error(message, exit) from cause
@@ -161,7 +163,7 @@ class Session:
         return self.seen.told() if returncode < 0 else None
 
     def _debt(self, exit: ExitCode | None) -> bool:
-        return exit == 3 or self.command in HOLDS and not self.seen.settled and exit in (None, 2)
+        return exit == 3 or self.seen.debt or self.command in HOLDS and not self.seen.settled and exit in (None, 2)
 
     def _error(self, message: str, exit: ExitCode | None) -> BurstError:
         return BurstError(message, exit=exit, debt=self._debt(exit), results=tuple(self.seen.results), problem=self.seen.problem, stderr_tail=self.tail.text())

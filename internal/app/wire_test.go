@@ -1217,7 +1217,6 @@ func typescript(d *schema) string {
 		}
 	}
 	fmt.Fprintf(&b, "// %s\n", madeFrom)
-	var required strings.Builder
 	for _, def := range d.Defs {
 		b.WriteString("\n")
 		note("", def.s.Description)
@@ -1249,23 +1248,78 @@ func typescript(d *schema) string {
 	}
 	var names []string
 	for _, form := range d.OneOf {
-		name, s := d.resolve(form.Ref)
+		name, _ := d.resolve(form.Ref)
 		names = append(names, name)
-		fmt.Fprintf(&required, "  %s: [%s],\n", name, quoted(s.Required))
 	}
 	b.WriteString("\n")
 	note("", d.Description)
 	fmt.Fprintf(&b, "export type WireRecord =\n  | %s;\n", strings.Join(names, "\n  | "))
-	fmt.Fprintf(&b, "\n/** The fields that each record always has. */\nexport const REQUIRED = {\n%s} as const;\n", required.String())
+	fmt.Fprintf(&b, "\n/** %s */\nexport const FORMS = {\n%s} as const;\n", aboutForms, forms(d, "  "))
 	return b.String()
 }
 
-func quoted(list []string) string {
-	var out []string
-	for _, s := range list {
-		out = append(out, strconv.Quote(s))
+const aboutForms = "What each record holds, for a check at run time. A list has the only words that fit, and a field with a question mark may be missing."
+
+// forms prints the definitions that the records need as object literals, which look the same
+// in both languages.
+func forms(d *schema, indent string) string {
+	var typed func(s *schema) string
+	typed = func(s *schema) string {
+		switch {
+		case s.Ref != "":
+			name, _ := d.resolve(s.Ref)
+			return strconv.Quote(name)
+		case s.Const != nil:
+			return "[" + string(s.Const) + "]"
+		case s.Enum != nil:
+			return "[" + strings.Join(words(s.Enum), ", ") + "]"
+		case s.OneOf != nil:
+			var choices []string
+			for _, form := range s.OneOf {
+				choices = append(choices, string(form.Const))
+			}
+			return "[" + strings.Join(choices, ", ") + "]"
+		case s.Type == "array":
+			return strings.TrimSuffix(typed(s.Items), `"`) + `[]"`
+		case s.Type == "object":
+			var fields []string
+			for _, p := range s.Properties {
+				name := p.name
+				if !slices.Contains(s.Required, name) {
+					name += "?"
+				}
+				fields = append(fields, strconv.Quote(name)+": "+typed(p.s))
+			}
+			return "{ " + strings.Join(fields, ", ") + " }"
+		case s.Minimum != nil && *s.Minimum == "0":
+			return `"count"`
+		}
+		return strconv.Quote(s.Type)
 	}
-	return strings.Join(out, ", ")
+	needed := map[string]bool{}
+	var need func(s *schema)
+	need = func(s *schema) {
+		if name, to := d.resolve(s.Ref); to != nil && !needed[name] {
+			needed[name] = true
+			need(to)
+		}
+		if s.Items != nil {
+			need(s.Items)
+		}
+		for _, p := range s.Properties {
+			need(p.s)
+		}
+	}
+	for _, form := range d.OneOf {
+		need(form)
+	}
+	var b strings.Builder
+	for _, def := range d.Defs {
+		if needed[def.name] {
+			fmt.Fprintf(&b, "%s%q: %s,\n", indent, def.name, typed(def.s))
+		}
+	}
+	return b.String()
 }
 
 // python prints each definition after the ones that it needs, because a class can't name a
@@ -1330,13 +1384,11 @@ func python(d *schema) string {
 		print(m.name)
 	}
 	var names []string
-	var required strings.Builder
 	for _, form := range d.OneOf {
-		name, s := d.resolve(form.Ref)
+		name, _ := d.resolve(form.Ref)
 		names = append(names, name)
-		fmt.Fprintf(&required, "    %q: (%s),\n", name, quoted(s.Required))
 	}
 	fmt.Fprintf(&b, "\n# %s\nWireRecord = (\n    %s\n)\n", d.Description, strings.Join(names, "\n    | "))
-	fmt.Fprintf(&b, "\n# The fields that each record always has.\nREQUIRED: Final[dict[str, tuple[str, ...]]] = {\n%s}\n", required.String())
+	fmt.Fprintf(&b, "\n# %s\nFORMS: Final[dict[str, object]] = {\n%s}\n", aboutForms, forms(d, "    "))
 	return b.String()
 }

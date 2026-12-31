@@ -1,16 +1,21 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { BurstError } from "./errors.ts";
-import type { Known } from "./errors.ts";
-import type { Invocation } from "./argv.ts";
-import { START, step } from "./lifecycle.ts";
-import type { Happening } from "./lifecycle.ts";
-import type { EventRecord, ExitCode } from "./records.gen.ts";
-import { Lines, Seen, isExitCode } from "./stream.ts";
+import { setTimeout as sleep } from "node:timers/promises";
+import { environment } from "./binary.js";
+import { BurstError } from "./errors.js";
+import type { Known } from "./errors.js";
+import type { Invocation } from "./argv.js";
+import { START, step } from "./lifecycle.js";
+import type { Happening } from "./lifecycle.js";
+import type { EventRecord, ExitCode } from "./records.gen.js";
+import { Lines, Seen, isExitCode } from "./stream.js";
 
 export const MAX_STDERR = 64 * 1024;
 export const MAX_WAITING_EVENTS = 4096;
 export const MAX_WAITING_BYTES = 16 * 1024 * 1024;
+/** How long one onEvent may take after the end of burst, and all of them after a stop. */
+export const MAX_LAST_MS = 5000;
+export const MAX_STOPPED_MS = 1000;
 
 /** How to watch and stop one call. */
 export interface CallOptions {
@@ -40,7 +45,7 @@ export interface Ended {
  */
 export async function launch(host: Host, call: Invocation, watch: CallOptions): Promise<Ended> {
   const command = call.args[0] ?? "";
-  const seen = new Seen();
+  const seen = new Seen(command);
   if (watch.signal?.aborted || watch.abort?.aborted) return { exit: 130, debt: false, seen };
   const child = start(host, call);
   const tail = new Tail();
@@ -49,10 +54,12 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
   let timer: NodeJS.Timeout | undefined;
   let failure: { readonly message: string; readonly cause: unknown } | undefined;
   let broken = false;
+  const stopped = new AbortController(); // for the events that wait at the end
 
   const move = (what: Happening): void => {
     const [next, action] = step(state, performance.now(), what);
     state = next;
+    if (state.wants !== "nothing") stopped.abort();
     if (action.signal) child.kill("SIGTERM");
     if (action.wakeIn !== undefined) {
       clearTimeout(timer);
@@ -71,7 +78,7 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
     try {
       for (const line of lines.push(chunk)) {
         const event = seen.add(line);
-        if (event !== undefined) observer.offer(event, line.length);
+        if (event !== undefined) observer.offer(event, Buffer.byteLength(line));
       }
     } catch (cause) {
       broken = true;
@@ -96,7 +103,7 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
       });
       child.once("close", (...how) => resolve(how));
     });
-    await observer.idle();
+    await observer.end(stopped.signal);
   } finally {
     move("closed");
     clearTimeout(timer);
@@ -109,11 +116,11 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
   // A signal can only kill burst before it listens for one, or after its last record.
   if (killed !== null) exit = seen.done?.exit ?? seen.problem?.exit ?? (killed === "SIGTERM" && !seen.any ? 130 : undefined);
   const holds = command === "run" || command === "wave" || command === "collect" || command === "reap";
-  const debt = exit === 3 || (holds && !seen.settled && (exit === undefined || exit === 2));
+  const debt = exit === 3 || seen.debt || (holds && !seen.settled && (exit === undefined || exit === 2));
   if (failure === undefined && !broken && lines.rest > 0) failure = { message: "the last record of burst was cut", cause: undefined };
   if (failure === undefined && exit === undefined) failure = { message: `burst was ended by ${killed ?? `exit code ${code}`}`, cause: undefined };
-  if (failure === undefined && exit !== undefined && killed === null) {
-    const message = seen.mismatch(exit, command);
+  if (failure === undefined && exit !== undefined) {
+    const message = seen.contradiction(exit) ?? (killed === null && !seen.explains(exit) ? `burst ended with ${exit} and never said why` : undefined);
     if (message !== undefined) failure = { message, cause: undefined };
   }
   if (failure !== undefined || exit === undefined) {
@@ -126,7 +133,7 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
 function start(host: Host, call: Invocation): ChildProcess {
   try {
     // Its own process group: a Ctrl-C reaches burst once, from here, and not twice.
-    return spawn(host.binary, call.args, { cwd: host.cwd, detached: true, stdio: [call.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    return spawn(host.binary, call.args, { cwd: host.cwd, env: environment(), detached: true, stdio: [call.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
   } catch (cause) {
     throw new BurstError(`can't start ${host.binary}`, {}, cause);
   }
@@ -180,8 +187,16 @@ class Observer {
     if (this.#waiting.length > MAX_WAITING_EVENTS || this.#bytes > MAX_WAITING_BYTES) this.#fail(new Error("onEvent is too slow for the events of this call"));
   }
 
-  /** Waits for the last event. After a failure there is none. */
-  async idle(): Promise<void> {
+  /** Waits for the last event, but not for an onEvent that hangs. After a stop it hurries. */
+  async end(stopped: AbortSignal): Promise<void> {
+    while (this.#busy !== undefined && !this.#failed && !stopped.aborted) {
+      if (!(await within(MAX_LAST_MS, this.#busy, stopped)) && !stopped.aborted) this.#fail(new Error("onEvent never ended"));
+    }
+    if (stopped.aborted) await within(MAX_STOPPED_MS, this.#drained());
+    this.#failed = true; // nothing may call onEvent after the end of the call
+  }
+
+  async #drained(): Promise<void> {
     while (this.#busy !== undefined && !this.#failed) await this.#busy;
   }
 
@@ -210,6 +225,18 @@ class Observer {
     this.#failed = true;
     this.#waiting = [];
     this.#onFail(cause);
+  }
+}
+
+/** Whether work ends in time. It stops waiting early when enough is aborted. */
+async function within(ms: number, work: Promise<void>, enough?: AbortSignal): Promise<boolean> {
+  const over = new AbortController();
+  const signal = enough === undefined ? over.signal : AbortSignal.any([enough, over.signal]);
+  const late = sleep(ms, false, { signal }).catch(() => false);
+  try {
+    return await Promise.race([work.then(() => true), late]);
+  } finally {
+    over.abort();
   }
 }
 

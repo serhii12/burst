@@ -12,7 +12,7 @@ from typing import Any, Unpack, cast
 
 from . import _argv
 from ._argv import ApplyOptions, CollectOptions, DoctorOptions, Invocation, ReapOptions, RunOptions, WaveOptions
-from ._binary import find_binary
+from ._binary import environment, find_binary, given_binary
 from ._errors import BurstError
 from ._lifecycle import Happening, State, step
 from ._records import EventRecord, JobInput
@@ -88,36 +88,31 @@ class AsyncBurst:
 
     async def _call(self, call: Invocation, on_event: OnEvent | None = None) -> Ended:
         loop = asyncio.get_running_loop()
-        argv = [os.fspath(self._binary or find_binary()), call.args[0], *([f"--config={self._config}"] if self._config is not None else []), *call.args[1:]]
+        argv = [find_binary() if self._binary is None else given_binary(self._binary), call.args[0], *([f"--config={self._config}"] if self._config is not None else []), *call.args[1:]]
         child = _Child(loop, Session(call), call.stdin, on_event is not None)
         observer = asyncio.create_task(child.observe(on_event)) if on_event is not None else None
         start = asyncio.ensure_future(
             # Its own session: a Ctrl-C reaches burst once, through the cancel, and not twice.
-            loop.subprocess_exec(lambda: child, *argv, cwd=self._cwd, stdin=subprocess.DEVNULL if call.stdin is None else subprocess.PIPE, start_new_session=True)
+            loop.subprocess_exec(lambda: child, *argv, cwd=self._cwd, env=environment(), stdin=subprocess.DEVNULL if call.stdin is None else subprocess.PIPE, start_new_session=True)
         )
         canceled = await child.outlive(start)
         if start.cancelled() or (cause := start.exception()) is not None:
-            await _drop(observer)
-            if start.cancelled():
+            if observer is not None:
+                canceled = await child.drop(observer) or canceled
+            if canceled or start.cancelled():
                 raise asyncio.CancelledError
             raise BurstError(f"can't start {argv[0]}: {cause}") from cause
         canceled = await child.outlive(child.closed) or canceled
         if observer is not None:
             if not (canceled or child.session.failed):
                 canceled = await child.outlive(observer)
-            await _drop(observer)
+            canceled = await child.drop(observer) or canceled
         returncode = child.transport.get_returncode()
         child.transport.close()
         assert returncode is not None
         if canceled:
             raise child.session.owed(returncode) or asyncio.CancelledError
         return child.session.end(returncode)
-
-
-async def _drop(task: asyncio.Task[None] | None) -> None:
-    if task is not None:
-        task.cancel()
-        await asyncio.wait([task])
 
 
 class _Child(asyncio.SubprocessProtocol):
@@ -145,6 +140,18 @@ class _Child(asyncio.SubprocessProtocol):
             except asyncio.CancelledError:
                 self._watched = False  # the one who watched is gone
                 self.happen("abort" if canceled or self._state.stage == "stopping" else "stop")
+                canceled = True
+        return canceled
+
+    async def drop(self, observer: asyncio.Task[None]) -> bool:
+        """Ends observer and waits for that, as outlive() does. Each cancel goes on to on_event."""
+        canceled = False
+        observer.cancel()
+        while not observer.done():
+            try:
+                await asyncio.wait([observer])
+            except asyncio.CancelledError:
+                observer.cancel()
                 canceled = True
         return canceled
 

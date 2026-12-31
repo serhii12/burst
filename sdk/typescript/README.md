@@ -33,6 +33,8 @@ You need Node 22 or newer, Git 2.40 or newer, macOS or Linux, and a config. `npx
 - **A `BurstError` is a failure of the SDK:** a wrong argument, no binary, a broken stream, or an `onEvent` that threw. It still has `exit`, `debt` and `results`.
 - **Stop with an `AbortSignal`.** `signal` stops the jobs, brings their work home, and deletes the sandboxes. `abort` gives up on that too. The SDK never kills `burst`, because then nobody deletes the sandboxes.
 - **Ctrl-C:** while a call runs, a `SIGINT` or `SIGTERM` of your process stops its jobs, and your process lives on. Pass `handleSignals: false` when you handle signals yourself.
-- **A slow `onEvent`** gets a queue of 4096 events or 16 MiB. After that the jobs are stopped.
+- **A slow `onEvent`** gets a queue of 4096 events or 16 MiB. After that the jobs are stopped. Once `burst` has ended, a single `onEvent` may take 5 seconds more, or all of them 1 second after a stop.
+- **Your secrets stay with you.** Of your environment, `burst` gets only `HOME`, `USER`, `PATH`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+- **`binary` is a path**, such as `/opt/burst` or `./burst`. A bare name is refused, because `PATH` would choose the file.
 
 The records have the types of [schemas/v1.json](https://github.com/serhii12/burst/blob/main/schemas/v1.json).

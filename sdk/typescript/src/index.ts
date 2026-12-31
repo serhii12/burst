@@ -1,26 +1,26 @@
-import * as argv from "./argv.ts";
+import * as argv from "./argv.js";
 import type {
   ApplyOptions, CancelTarget, CollectOptions, DoctorOptions, Invocation, ReapOptions, RunOptions, StatusOptions, WaveInput, WaveOptions,
-} from "./argv.ts";
-import { findBinary } from "./binary.ts";
-import { launch } from "./child.ts";
-import type { CallOptions, Ended } from "./child.ts";
-import type { CheckRecord, ErrorRecord, ExitCode, ReapReportRecord, ResultRecord, StatusRecord, VerdictRecord } from "./records.gen.ts";
+} from "./argv.js";
+import { findBinary, givenBinary } from "./binary.js";
+import { launch } from "./child.js";
+import type { CallOptions, Ended } from "./child.js";
+import type { CheckRecord, ErrorRecord, ExitCode, ReapReportRecord, ResultRecord, StatusRecord, VerdictRecord } from "./records.gen.js";
 
-export { BurstError } from "./errors.ts";
-export type { Known } from "./errors.ts";
-export type { CallOptions } from "./child.ts";
+export { BurstError } from "./errors.js";
+export type { Known } from "./errors.js";
+export type { CallOptions } from "./child.js";
 export type {
   ApplyOptions, CancelTarget, CollectOptions, DoctorOptions, JobOptions, ReapOptions, RunOptions, StatusOptions, WaveInput, WaveOptions,
-} from "./argv.ts";
-export type * from "./records.gen.ts";
+} from "./argv.js";
+export type * from "./records.gen.js";
 
 export interface Options {
   /** Config file. Default: the one of burst itself. */
   readonly config?: string;
   /** Working directory of burst. Default: the one of this process. */
   readonly cwd?: string;
-  /** Path of a burst binary. Default: the one that came with this package. */
+  /** Path of a burst binary, never a name for PATH. A relative one starts at the working directory of this process. Default: the one that came with this package. */
   readonly binary?: string;
   /**
    * While a call runs, a SIGINT or SIGTERM of this process stops its jobs cleanly, and this
@@ -93,7 +93,7 @@ export function burst(options: Options = {}): Burst {
     const { args, stdin } = make();
     const [command = "", ...rest] = args;
     const config = options.config === undefined ? [] : [`--config=${options.config}`];
-    const host = { binary: options.binary ?? findBinary(), cwd: options.cwd, handleSignals: options.handleSignals ?? true };
+    const host = { binary: options.binary === undefined ? findBinary() : givenBinary(options.binary), cwd: options.cwd, handleSignals: options.handleSignals ?? true };
     const ended = await launch(host, { args: [command, ...config, ...rest], ...(stdin !== undefined && { stdin }) }, watch);
     return { exit: ended.exit, debt: ended.debt, ...(ended.seen.problem && { problem: ended.seen.problem }), ...answer(ended) };
   };

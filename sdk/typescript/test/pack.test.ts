@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { ROOT, executable, fake, scratch } from "./support.ts";
 
+const TSC = fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url));
 const PACK = fileURLToPath(new URL("../scripts/pack.mjs", import.meta.url));
 const HERE = `${process.platform}-${process.arch}`;
 const dir = scratch(after);
@@ -80,14 +81,48 @@ test("the package works as a library", () => {
   assert.equal(execFileSync(process.execPath, ["use.js"], { cwd: app, env, encoding: "utf8" }), '[4,"burst init"]\n');
 });
 
+test("the types need nothing but the package", () => {
+  const dist = join(app, "node_modules", "@serhii12", "burst", "dist");
+  const files = readdirSync(dist);
+  assert.ok(files.includes("index.d.ts") && !files.some((f) => f.endsWith(".ts") && !f.endsWith(".d.ts")));
+  for (const file of files) {
+    const text = readFileSync(join(dist, file), "utf8");
+    for (const [, name = ""] of text.matchAll(/(?:from|import)\s*\(?\s*["'](\.[^"']*)["']/g)) assert.ok(name.endsWith(".js") && files.includes(name.slice(2)), `${file} imports ${name}`);
+    if (file.endsWith(".d.ts")) assert.doesNotMatch(text, /\b(Buffer|NodeJS)\b|<reference/, file);
+  }
+  const project = join(app, "typed");
+  mkdirSync(project);
+  writeFileSync(
+    join(project, "use.ts"),
+    `import { BurstError, burst } from "@serhii12/burst";
+import type { CallOptions, EventRecord, Outcome, RunOutcome } from "@serhii12/burst";
+const watch: CallOptions = { signal: new AbortController().signal, onEvent: (e: EventRecord) => e.text };
+export async function use(): Promise<Outcome | undefined> {
+  const got: RunOutcome = await burst({ binary: "/opt/burst" }).run(["true"], { attempts: 1, ...watch });
+  // @ts-expect-error: a wrong type must not turn into any
+  const wrong: number = got.wave;
+  return got.debt ? undefined : got.result?.outcome ?? (wrong ? "lost" : undefined);
+}
+export const failed = (e: unknown): boolean => e instanceof BurstError && e.debt;
+`,
+  );
+  const compilerOptions = { target: "ES2023", module: "NodeNext", moduleResolution: "NodeNext", strict: true, skipLibCheck: false, noEmit: true, types: [] };
+  writeFileSync(join(project, "tsconfig.json"), JSON.stringify({ compilerOptions, files: ["use.ts"] }));
+  const got = spawnSync(process.execPath, [TSC, "-p", project], { cwd: project, env, encoding: "utf8" });
+  assert.equal(got.status, 0, got.stdout);
+});
+
 test("a missing platform package says how to get it", () => {
   const without = join(dir, "without");
   mkdirSync(without);
   writeFileSync(join(without, "package.json"), '{"private":true}');
   execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--omit=optional", "--no-audit", "--no-fund", join(tarballs, "serhii12-burst-1.2.3.tgz")], { cwd: without, env, stdio: "ignore" });
-  const got = spawnSync(join(without, "node_modules", ".bin", "burst"), ["version"], { env, encoding: "utf8" });
-  assert.equal(got.status, 4);
-  assert.match(got.stderr, new RegExp(`npm install @serhii12/burst-${HERE}@1\\.2\\.3`));
+  // The package is there for require.resolve(), and still not a part of this installation.
+  for (const more of [{}, { NODE_PATH: join(app, "node_modules") }]) {
+    const got = spawnSync(join(without, "node_modules", ".bin", "burst"), ["version"], { env: { ...env, ...more }, encoding: "utf8" });
+    assert.equal(got.status, 4, got.stdout);
+    assert.match(got.stderr, new RegExp(`npm install @serhii12/burst-${HERE}@1\\.2\\.3`));
+  }
 });
 
 test("a release with a missing or a wrong binary fails", () => {

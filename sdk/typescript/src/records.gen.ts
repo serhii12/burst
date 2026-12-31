@@ -231,14 +231,29 @@ export type WireRecord =
   | CheckRecord
   | ErrorRecord;
 
-/** The fields that each record always has. */
-export const REQUIRED = {
-  EventRecord: ["time", "event"],
-  ResultRecord: ["event", "outcome", "cleanup"],
-  DoneRecord: ["event", "wave", "exit"],
-  StatusRecord: ["event", "lease", "pool", "account", "profile", "phase", "attempt", "created", "updated", "expires", "outcome", "cleanup", "debt"],
-  VerdictRecord: ["version", "sha256", "bytes", "policy_hash", "files", "findings", "level"],
-  ReapReportRecord: ["time", "accounts"],
-  CheckRecord: ["check", "level"],
-  ErrorRecord: ["event", "exit", "code", "message"],
+/** What each record holds, for a check at run time. A list has the only words that fit, and a field with a question mark may be missing. */
+export const FORMS = {
+  "EventRecord": { "time": "string", "event": "EventKind", "lease?": "string", "task?": "string", "profile?": "string", "text?": "string" },
+  "ResultRecord": { "event": ["result"], "lease?": "string", "task?": "string", "profile?": "string", "outcome": "Outcome", "cleanup": "Cleanup", "exit?": "integer", "verdict?": "VerdictLevel", "patch?": "string", "report?": "string", "skipped?": "string[]", "detail?": "string" },
+  "DoneRecord": { "event": ["done"], "wave": "string", "exit": "ExitCode" },
+  "StatusRecord": { "event": ["status"], "lease": "string", "wave?": "string", "task?": "string", "pool": "string", "account": "Account", "profile": "string", "phase": "Phase", "attempt": "count", "created": "string", "updated": "string", "expires": "string", "remote_id?": "string", "repo?": "string", "outcome": "Outcome", "exit?": "integer", "cleanup": "Cleanup", "evidence?": "Evidence", "detail?": "string", "patch?": "string", "patch_bytes?": "count", "verdict?": "VerdictLevel", "report?": "string", "skipped?": "string[]", "debt": "boolean" },
+  "VerdictRecord": { "version": "count", "sha256": "string", "bytes": "count", "policy_hash": "string", "files": "VerdictFile[]", "findings": "VerdictFinding[]", "level": "VerdictLevel" },
+  "ReapReportRecord": { "time": "string", "busy?": "boolean", "accounts": "ReapAccount[]" },
+  "CheckRecord": { "check": "string", "level": "CheckLevel", "detail?": "string" },
+  "ErrorRecord": { "event": ["error"], "exit": "ExitCode", "code": "ErrorCode", "message": "string", "next?": "string" },
+  "Account": { "provider": "string", "account_id": "string" },
+  "VerdictFile": { "path": "string", "status": ["A", "M", "D", "T"], "old_mode": "string", "mode": "string", "size": "count" },
+  "VerdictFinding": { "level": "VerdictLevel", "rule": "string", "path?": "string", "override?": "boolean" },
+  "ReapAccount": { "account": "string", "seen": "count", "kept": "count", "deleted": "count", "pending": "count", "failed": "count", "alerts": "count", "debt?": "count", "list_ok": "boolean", "errors?": "string[]", "items?": "ReapItem[]" },
+  "ReapItem": { "action": "ReapAction", "reason": "string", "id?": "string", "lease?": "string" },
+  "ExitCode": [0, 1, 2, 3, 4, 130],
+  "EventKind": ["exported", "left_out", "creating", "uploading", "started", "log", "collecting", "deleting", "finished", "retry", "warning", "alert", "cleanup_failed"],
+  "Outcome": ["", "ok", "job_failed", "infra_failed", "canceled", "expired", "lost", "log_overflow", "patch_rejected"],
+  "Cleanup": ["none", "pending", "removing", "confirmed", "blocked"],
+  "Phase": ["reserved", "creating", "ready", "running", "collecting", "deleting", "deleted", "abandoned"],
+  "Evidence": ["provider_confirmed", "op_completed", "not_found_verified", "abandoned_uncreated"],
+  "VerdictLevel": ["", "clean", "warn", "reject"],
+  "CheckLevel": ["ok", "warn", "fail"],
+  "ReapAction": ["keep", "delete", "would_delete", "pending", "failed", "alert", "close"],
+  "ErrorCode": ["unknown_command", "policy_denied", "usage", "config", "export", "not_found", "busy", "failed", "infra", "debt", "interrupted", "internal", "error"],
 } as const;

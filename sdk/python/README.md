@@ -40,5 +40,7 @@ You need Python 3.11 or newer, Git 2.40 or newer, macOS or Linux, and a config. 
 - **Stop a call** of `Burst` from another thread with a `Stop`: `stop()` stops the jobs, brings their work home, and deletes the sandboxes, and `abort()` gives up on that too. For `AsyncBurst`, cancel the task, and cancel it again to give up. When a sandbox may still exist after that, you get a `BurstError` with `debt=True` in place of `CancelledError`. The SDK never kills `burst`, because then nobody deletes the sandboxes.
 - **Ctrl-C:** while a call of `Burst` runs in the main thread, a `SIGINT` or `SIGTERM` stops its jobs, and your process lives on. With `handle_signals=False`, `KeyboardInterrupt` is raised as always, but after the cleanup. `AsyncBurst` leaves the signals to your loop. `asyncio.run` turns a Ctrl-C into a cancel. For a `SIGTERM`, call `loop.add_signal_handler(signal.SIGTERM, task.cancel)`.
 - **A slow `on_event`** gets a queue of 4096 events or 16 MiB. After that the jobs are stopped.
+- **Your secrets stay with you.** Of your environment, `burst` gets only `HOME`, `USER`, `PATH`, `TMPDIR`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+- **`binary` is a path**, such as `/opt/burst`. A bare name is refused, because `PATH` would choose the file.
 
 The records have the types of [schemas/v1.json](https://github.com/serhii12/burst/blob/main/schemas/v1.json).

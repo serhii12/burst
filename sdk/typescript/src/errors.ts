@@ -1,4 +1,4 @@
-import type { ErrorRecord, ExitCode, ResultRecord } from "./records.gen.ts";
+import type { ErrorRecord, ExitCode, ResultRecord } from "./records.gen.js";
 
 /** What was known about a run when the SDK had to give up on it. */
 export interface Known {

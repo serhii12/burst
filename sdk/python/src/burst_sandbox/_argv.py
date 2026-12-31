@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final, Literal, TypedDict
+from typing import Final, Literal, TypedDict
 
 from ._errors import BurstError
 from ._records import JobInput
@@ -97,51 +97,69 @@ class Invocation:
 MAX_JOBS: Final = 10_000
 MAX_JOB_LINE: Final = 32 * 1024
 
-_JOB: Final[Mapping[str, str]] = {
-    "repo": "repo",
-    "profiles": "profile",
-    "ttl": "ttl",
-    "timeout": "timeout",
-    "size": "size",
-    "patch": "patch",
-    "allow_binary": "allow-binary",
-    "retry_after_start": "retry-after-start",
-    "no_collect_on_cancel": "no-collect-on-cancel",
-    "setup": "setup",
-    "env_file": "env-file",
-    "include": "include",
-    "include_ignored": "include-ignored",
-    "strict": "strict",
-    "reports": "report",
-    "attempts": "attempts",
-    "max_log": "max-log",
+#: What an option takes. "joined" is one flag with commas, "each" one flag for each string.
+Kind = Literal["switch", "count", "text", "each", "joined"]
+Flags = Mapping[str, tuple[str, Kind]]
+
+_JOB: Final[Flags] = {
+    "repo": ("repo", "text"),
+    "profiles": ("profile", "joined"),
+    "ttl": ("ttl", "text"),
+    "timeout": ("timeout", "text"),
+    "size": ("size", "text"),
+    "patch": ("patch", "text"),
+    "allow_binary": ("allow-binary", "switch"),
+    "retry_after_start": ("retry-after-start", "switch"),
+    "no_collect_on_cancel": ("no-collect-on-cancel", "switch"),
+    "setup": ("setup", "text"),
+    "env_file": ("env-file", "text"),
+    "include": ("include", "each"),
+    "include_ignored": ("include-ignored", "switch"),
+    "strict": ("strict", "switch"),
+    "reports": ("report", "each"),
+    "attempts": ("attempts", "count"),
+    "max_log": ("max-log", "count"),
 }
 
 
-def _flags(command: str, options: Mapping[str, Any], known: Mapping[str, str]) -> list[str]:
-    """Each value is a part of its flag, so one that starts with a dash stays a value."""
+def _flags(command: str, options: Mapping[str, object], known: Flags) -> list[str]:
     out: list[str] = []
     for name in options:
         if name not in known:
             raise TypeError(f"{command}() got an unexpected keyword argument {name!r}")
-    for name, flag in known.items():
+    for name, (flag, kind) in known.items():
         value = options.get(name)
-        if value is None or value is False:
-            continue
-        if value is True:
-            out.append(f"--{flag}")
-        elif isinstance(value, int):
-            out.append(f"--{flag}={_whole(name, value)}")
-        elif isinstance(value, str):
-            out.append(f"--{flag}={value}")
-        elif isinstance(value, Sequence) and not isinstance(value, bytes):
-            if name == "profiles":
-                out.append(f"--{flag}={','.join(value)}")
-            else:
-                out.extend(f"--{flag}={one}" for one in value)
-        else:
-            raise BurstError(f"{name} can't be {value!r}")
+        if value is not None:
+            out.extend(_flag(name, flag, kind, value))
     return out
+
+
+def _flag(name: str, flag: str, kind: Kind, value: object) -> list[str]:
+    """Each value is a part of its flag, so one that starts with a dash stays a value."""
+    match kind:
+        case "switch":
+            if not isinstance(value, bool):
+                raise BurstError(f"{name} must be True or False, got {value!r}")
+            return [f"--{flag}"] if value else []
+        case "count":
+            return [f"--{flag}={_whole(name, value)}"]
+        case "text":
+            if not isinstance(value, str):
+                raise BurstError(f"{name} must be a string, got {value!r}")
+            return [f"--{flag}={value}"]
+        case "each":
+            return [f"--{flag}={one}" for one in _strings(name, value)]
+        case "joined":
+            return [f"--{flag}={','.join(_strings(name, value))}"]
+
+
+def _strings(name: str, value: object) -> list[str]:
+    """A string is a sequence of strings too, and never meant as one."""
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray, memoryview)):
+        strings = [one for one in value if isinstance(one, str)]
+        if len(strings) == len(value):
+            return strings
+    raise BurstError(f"{name} must be a list of strings, got {value!r}")
 
 
 def _whole(name: str, value: object) -> int:
@@ -160,15 +178,15 @@ def _lease(id: str) -> str:
 def _guest(command: Sequence[str]) -> list[str]:
     if isinstance(command, str) or not command:
         raise BurstError('want the command as a list, such as ["pytest", "-q"]')
-    return ["--", *command]
+    return ["--", *_strings("the command", command)]
 
 
-def run(command: Sequence[str], options: Mapping[str, Any]) -> Invocation:
-    return Invocation(("run", "--json", *_flags("run", options, {**_JOB, "name": "name"}), *_guest(command)))
+def run(command: Sequence[str], options: Mapping[str, object]) -> Invocation:
+    return Invocation(("run", "--json", *_flags("run", options, {**_JOB, "name": ("name", "text")}), *_guest(command)))
 
 
-def wave(jobs: Sequence[JobInput] | None, shards: int | None, command: Sequence[str] | None, options: Mapping[str, Any]) -> Invocation:
-    args = ["wave", "--json", *_flags("wave", options, {**_JOB, "parallel": "parallel"})]
+def wave(jobs: Sequence[JobInput] | None, shards: int | None, command: Sequence[str] | None, options: Mapping[str, object]) -> Invocation:
+    args = ["wave", "--json", *_flags("wave", options, {**_JOB, "parallel": ("parallel", "count")})]
     if jobs is not None:
         if shards is not None or command is not None:
             raise BurstError("a wave has jobs, or shards and a command, not both")
@@ -193,31 +211,31 @@ def _job_lines(jobs: Sequence[JobInput]) -> bytes:
     return b"".join(lines)
 
 
-def collect(lease: str, options: Mapping[str, Any]) -> Invocation:
-    return Invocation(("collect", "--json", *_flags("collect", options, {"wait": "wait", "out": "out"}), _lease(lease)))
+def collect(lease: str, options: Mapping[str, object]) -> Invocation:
+    return Invocation(("collect", "--json", *_flags("collect", options, {"wait": ("wait", "switch"), "out": ("out", "text")}), _lease(lease)))
 
 
 def status(lease: str | None, wave: str | None) -> Invocation:
     if lease is not None and wave is not None:
         raise BurstError("status takes a lease or a wave, not both")
-    return Invocation(("status", "--json", *([f"--wave={wave}"] if wave is not None else []), *([_lease(lease)] if lease is not None else [])))
+    return Invocation(("status", "--json", *(_flag("wave", "wave", "text", wave) if wave is not None else []), *([_lease(lease)] if lease is not None else [])))
 
 
 def cancel(lease: str | None, wave: str | None, all: bool) -> Invocation:
     if (lease is not None) + (wave is not None) + all != 1:
         raise BurstError("cancel takes one of a lease, a wave, or all=True")
-    target = _lease(lease) if lease is not None else f"--wave={wave}" if wave is not None else "--all"
-    return Invocation(("cancel", "--json", target))
+    target = [_lease(lease)] if lease is not None else _flag("wave", "wave", "text", wave) if wave is not None else ["--all"]
+    return Invocation(("cancel", "--json", *target))
 
 
-def apply(lease: str, options: Mapping[str, Any]) -> Invocation:
-    known = {"check": "check", "force": "force", "three_way": "3way", "repo": "repo", "allow_paths": "allow-path"}
+def apply(lease: str, options: Mapping[str, object]) -> Invocation:
+    known: Flags = {"check": ("check", "switch"), "force": ("force", "switch"), "three_way": ("3way", "switch"), "repo": ("repo", "text"), "allow_paths": ("allow-path", "each")}
     return Invocation(("apply", "--json", *_flags("apply", options, known), _lease(lease)))
 
 
-def reap(options: Mapping[str, Any]) -> Invocation:
-    return Invocation(("reap", "--json", *_flags("reap", options, {"dry_run": "dry-run", "stateless": "stateless"})))
+def reap(options: Mapping[str, object]) -> Invocation:
+    return Invocation(("reap", "--json", *_flags("reap", options, {"dry_run": ("dry-run", "switch"), "stateless": ("stateless", "switch")})))
 
 
-def doctor(options: Mapping[str, Any]) -> Invocation:
-    return Invocation(("doctor", "--json", *_flags("doctor", options, {"reaper": "reaper"})))
+def doctor(options: Mapping[str, object]) -> Invocation:
+    return Invocation(("doctor", "--json", *_flags("doctor", options, {"reaper": ("reaper", "switch")})))

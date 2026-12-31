@@ -8,11 +8,11 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from queue import Empty, SimpleQueue
-from typing import IO, Any, Final, Unpack
+from typing import Any, Final, Unpack
 
 from . import _argv
 from ._argv import ApplyOptions, CollectOptions, DoctorOptions, Invocation, ReapOptions, RunOptions, WaveOptions
-from ._binary import find_binary
+from ._binary import environment, find_binary, given_binary
 from ._errors import BurstError
 from ._lifecycle import Happening, State, step
 from ._records import EventRecord, JobInput
@@ -130,7 +130,7 @@ class Burst:
         with (stop or Stop())._heard_by(inbox) as early:
             if early:
                 return Ended(130, False, session.seen)
-            argv = [os.fspath(self._binary or find_binary()), call.args[0], *([f"--config={self._config}"] if self._config is not None else []), *call.args[1:]]
+            argv = [find_binary() if self._binary is None else given_binary(self._binary), call.args[0], *([f"--config={self._config}"] if self._config is not None else []), *call.args[1:]]
             with _signals(inbox if self._handle_signals else None):
                 return _Child(session, inbox, argv, self._cwd, call.stdin, on_event).wait()
 
@@ -169,24 +169,35 @@ class _Child:
         # Each counter has one writer, so the two need no lock.
         self._offered = self._taken = 0
         self._watching = on_event is not None
-        try:
-            # Its own session: a Ctrl-C reaches burst once, from here, and not twice.
-            self._popen = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        except (OSError, ValueError) as cause:
-            raise BurstError(f"can't start {argv[0]}: {cause}") from cause
-        inbox.put("spawned")
-        assert self._popen.stdout is not None and self._popen.stderr is not None
-        stderr = threading.Thread(target=self._read_stderr, args=(self._popen.stderr,), name="burst-stderr", daemon=True)
-        self._threads = [
-            stderr,
-            threading.Thread(target=self._read_stdout, args=(self._popen.stdout, stderr), name="burst-stdout", daemon=True),
-            threading.Thread(target=self._steer, name="burst-steer", daemon=True),
-        ]
+        self._popen: subprocess.Popen[bytes] | None = None
+        self._decided = threading.Event()  # whether there is a burst
+        work: dict[str, Callable[[subprocess.Popen[bytes]], None]] = {"stderr": self._read_stderr, "stdout": self._read_stdout, "steer": self._steer}
         if stdin is not None:
-            assert self._popen.stdin is not None
-            self._threads.append(threading.Thread(target=_write, args=(self._popen.stdin, stdin), name="burst-stdin", daemon=True))
-        for thread in self._threads:
-            thread.start()
+            work["stdin"] = lambda popen: _write(popen, stdin)
+        self._threads = {name: threading.Thread(target=self._serve, args=(target,), name=f"burst-{name}", daemon=True) for name, target in work.items()}
+        started: list[threading.Thread] = []
+        try:
+            # Before burst. One that nobody can read or stop must never run.
+            for thread in self._threads.values():
+                thread.start()
+                started.append(thread)
+            # Its own session: a Ctrl-C reaches burst once, from here, and not twice.
+            self._popen = subprocess.Popen(
+                argv, cwd=cwd, env=environment(), stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
+            )
+            inbox.put("spawned")
+        except Exception as cause:
+            raise BurstError(f"can't start {argv[0]}: {cause}") from cause
+        finally:
+            self._decided.set()
+            if self._popen is None:
+                for thread in started:
+                    thread.join()
+
+    def _serve(self, work: Callable[[subprocess.Popen[bytes]], None]) -> None:
+        self._decided.wait()
+        if self._popen is not None:
+            work(self._popen)
 
     def wait(self) -> Ended:
         """Runs on_event for each event, up to the end of burst, whatever is raised meanwhile."""
@@ -208,20 +219,22 @@ class _Child:
                 self._watching = False
                 interrupt = cause
                 self._inbox.put("interrupt")
-        for thread in self._threads:
+        for thread in self._threads.values():
             thread.join()
+        assert self._popen is not None
         if interrupt is not None:
             raise self._session.owed(self._popen.returncode) or interrupt from interrupt
         return self._session.end(self._popen.returncode)
 
-    def _read_stdout(self, pipe: IO[bytes], stderr: threading.Thread) -> None:
+    def _read_stdout(self, popen: subprocess.Popen[bytes]) -> None:
+        assert popen.stdout is not None
         try:
-            with pipe:
+            with popen.stdout as pipe:
                 while chunk := os.read(pipe.fileno(), _CHUNK):
                     self._take(chunk)
         finally:
-            stderr.join()
-            self._popen.wait()
+            self._threads["stderr"].join()
+            popen.wait()
             self._inbox.put("closed")
 
     def _take(self, chunk: bytes) -> None:
@@ -238,12 +251,13 @@ class _Child:
         if self._session.failed and not failed:
             self._inbox.put("stop")
 
-    def _read_stderr(self, pipe: IO[bytes]) -> None:
-        with pipe:
+    def _read_stderr(self, popen: subprocess.Popen[bytes]) -> None:
+        assert popen.stderr is not None
+        with popen.stderr as pipe:
             while chunk := os.read(pipe.fileno(), _CHUNK):
                 self._session.tail.add(chunk)
 
-    def _steer(self) -> None:
+    def _steer(self, popen: subprocess.Popen[bytes]) -> None:
         state = State()
         wake: float | None = None
         while state.stage != "exited":
@@ -253,15 +267,16 @@ class _Child:
                 what, wake = "wake", None
             state, action = step(state, time.monotonic(), what)
             if action.signal:
-                self._popen.send_signal(signal.SIGTERM)
+                popen.send_signal(signal.SIGTERM)
             if action.wake_in is not None:
                 wake = time.monotonic() + action.wake_in
         self._events.put(None)
 
 
-def _write(pipe: IO[bytes], data: bytes) -> None:
+def _write(popen: subprocess.Popen[bytes], data: bytes) -> None:
+    assert popen.stdin is not None
     try:
-        with pipe:
+        with popen.stdin as pipe:
             pipe.write(data)
     except OSError:
         pass  # burst may refuse the call before it reads the jobs

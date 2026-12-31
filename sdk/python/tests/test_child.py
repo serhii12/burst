@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import _thread
 import asyncio
+import json
 import os
 import signal
 import subprocess
@@ -10,10 +11,12 @@ import time
 import unittest
 from collections.abc import Callable
 from typing import Any
+from unittest import mock
 
 from support import Case
 
 from burst_sandbox import AsyncBurst, Burst, BurstError, EventRecord, RunOutcome, Stop
+from burst_sandbox._session import MAX_WAITING_BYTES
 from burst_sandbox._stream import MAX_LINE, MAX_STDERR
 
 OnEvent = Callable[[EventRecord], object]
@@ -64,7 +67,69 @@ class Clean(Case):
         return errors
 
 
+DEBT = 'say({"event": "error", "exit": 3, "code": "debt", "message": "m"})'
+
+
 class BothAdapters(Clean):
+    def test_records_of_another_command_and_an_exit_without_a_reason_are_errors(self) -> None:
+        def fails(body: str, sync: Callable[[Burst], object], other: Callable[[AsyncBurst], Any]) -> list[BurstError]:
+            binary, out = self.fake(body), []
+            for start in (lambda: sync(Burst(binary=binary)), lambda: asyncio.run(other(AsyncBurst(binary=binary)))):
+                with self.assertRaises(BurstError) as caught:
+                    start()
+                out.append(caught.exception)
+            return out
+
+        for err in fails("done(0)", lambda b: b.cancel(all=True), lambda b: b.cancel(all=True)):
+            self.assertIn("DoneRecord has no place", str(err.__cause__))
+        for body in ("os._exit(2)", 'say({"check": "git", "level": "ok"}); os._exit(2)', "os._exit(0)"):
+            for err in fails(body, lambda b: b.doctor(), lambda b: b.doctor()):
+                self.assertIn("never said why", str(err))
+
+    def test_burst_gets_no_secret_of_this_process(self) -> None:
+        texts: list[str] = []
+        with mock.patch.dict(os.environ, {"BURST_SDK_TEST_MARKER": "secret"}):
+            self.each("event(json.dumps(dict(os.environ))); done(0)", lambda: lambda e: texts.append(e["text"]))
+        self.assertEqual(len(texts), 2)
+        for text in texts:
+            self.assertEqual(json.loads(text)["PATH"], os.environ["PATH"])
+            self.assertNotIn("BURST_SDK_TEST_MARKER", text)
+
+    def test_a_name_is_no_binary_whatever_path_has(self) -> None:
+        dir = os.path.dirname(self.fake("done(0)"))
+        with mock.patch.dict(os.environ, {"PATH": f"{dir}:{os.environ['PATH']}"}):
+            for adapter in ("sync", "async"):
+                with self.assertRaisesRegex(BurstError, "want the path"):
+                    call(adapter, "burst")
+
+    def test_the_queue_of_a_slow_on_event_counts_the_bytes_of_the_stream(self) -> None:
+        text, count = "漢" * 80_000, 100
+        self.assertTrue(len(text) * count < MAX_WAITING_BYTES < len(text.encode()) * count)
+        binary = self.fake(
+            f"""
+raw = json.dumps({{"time": "t", "event": "log", "text": "漢" * 80_000}}, ensure_ascii=False).encode() + b"\\n"
+for _ in range({count}): write(1, raw)
+end = time.monotonic() + 1
+while not at and time.monotonic() < end: time.sleep(0.005)
+done(130 if at else 0)"""
+        )
+        waited: list[object] = []
+
+        def hold(_: EventRecord) -> None:
+            if not waited:
+                waited.append(None)
+                time.sleep(2)
+
+        async def hold_too(e: EventRecord) -> None:
+            await asyncio.sleep(0 if waited else 2)
+            waited.append(e)
+
+        for adapter, on_event in (("sync", hold), ("async", hold_too)):
+            waited.clear()
+            with self.subTest(adapter), self.assertRaises(BurstError) as caught:
+                call(adapter, binary, on_event)
+            self.assertRegex(str(caught.exception.__cause__), "too slow")
+
     def test_a_character_in_two_chunks_and_a_long_line_arrive_whole(self) -> None:
         texts: list[str | None] = []
         for got in self.each(
@@ -123,7 +188,11 @@ write(2, b"the end"); say(b"nonsense\\n"); signals(1); done(0)"""
             ('event("up"); os.kill(os.getpid(), signal.SIGKILL)', "ended by SIGKILL", True),
             ("os._exit(77)", "exit code 77", True),
             ('say({"event": "done", "wave": "w", "exit": 0}); os._exit(3)', "says 0", True),
+            (f"{DEBT}; done(0)", "says 3", True),
+            ('say({"event": "done", "wave": "w", "exit": 3}); os._exit(0)', "says 3", True),
+            (f"""{DEBT}; say({{"event": "done", "wave": "w", "exit": 0}}); os.kill(os.getpid(), signal.SIGKILL)""", "says 3", True),
             ("""say({"event": "done", "wave": "w", "exit": 0}); say(b'{"event":'); os._exit(0)""", "was cut", False),
+            ('say({"event": "result", "outcome": [], "cleanup": 99}); signals(1); done(1)', "no record", False),
             ('say(b"panic\\n"); signals(1); done(1)', "no record", False),
         ):
             for err in self.failures(body):
@@ -154,6 +223,29 @@ STUBBORN = 'event("up"); signals(1); event("stopping"); signals(2); result(str(a
 
 
 class Sync(Clean):
+    def test_a_machine_without_a_free_thread_has_no_burst_left(self) -> None:
+        start, jobs = threading.Thread.start, [{"command": "x"}]
+        for last in range(5):  # stderr, stdout, steer and stdin, and then none that fails
+            dir = self.scratch()
+            binary = self.fake(f'open("{dir}/ran", "w").close(); signal.pause()' if last < 4 else "done(0)")
+            count = 0
+
+            def limited(thread: threading.Thread) -> None:
+                nonlocal count
+                count += 1
+                if count > last:
+                    raise RuntimeError("thread quota")
+                start(thread)
+
+            with self.subTest(last), mock.patch.object(threading.Thread, "start", limited):
+                if last == 4:
+                    self.assertEqual(Burst(binary=binary).wave(jobs).exit, 0)  # type: ignore[arg-type]
+                    continue
+                with self.assertRaisesRegex(BurstError, "thread quota") as caught:
+                    Burst(binary=binary).wave(jobs)  # type: ignore[arg-type]
+                self.assertIsInstance(caught.exception.__cause__, RuntimeError)
+                self.assertEqual((caught.exception.debt, os.listdir(dir)), (False, []))
+
     def test_an_ignored_signal_stays_ignored(self) -> None:
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
@@ -238,6 +330,32 @@ class Async(Clean):
 
     def test_a_debt_comes_before_the_cancel(self) -> None:
         self.assertEqual(self.run_canceled(LOOP.replace("130", "3"), 1), (BurstError, True))
+
+    def test_a_cancel_while_on_event_ends_hides_no_debt(self) -> None:
+        async def main() -> None:
+            up, ending = asyncio.Event(), asyncio.Event()
+
+            async def on_event(_: EventRecord) -> None:
+                up.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    ending.set()
+                    await asyncio.sleep(5)
+
+            task = asyncio.create_task(AsyncBurst(binary=self.fake(LOOP.replace("130", "3"))).run(["x"], on_event=on_event))
+            await up.wait()
+            task.cancel()
+            await ending.wait()  # burst has ended, and only on_event is left
+            for _ in range(3):
+                task.cancel()
+                await asyncio.sleep(0)
+            with self.assertRaises(BurstError) as caught:
+                await task
+            self.assertEqual((caught.exception.exit, caught.exception.debt), (3, True))
+            self.assertEqual(asyncio.all_tasks(), {asyncio.current_task()})
+
+        asyncio.run(main())
 
     def test_a_second_cancel_gives_the_cleanup_up(self) -> None:
         start = time.monotonic()

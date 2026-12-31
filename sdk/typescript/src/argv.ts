@@ -1,5 +1,5 @@
-import { BurstError } from "./errors.ts";
-import type { JobInput } from "./records.gen.ts";
+import { BurstError } from "./errors.js";
+import type { JobInput } from "./records.gen.js";
 
 /** The flags that run and wave share. */
 export interface JobOptions {
@@ -99,23 +99,44 @@ export interface Invocation {
 const MAX_JOBS = 10_000;
 const MAX_JOB_LINE = 32 * 1024;
 
-type Value = string | number | boolean | readonly string[] | undefined;
-
-// Each value is a part of its flag, so one that starts with a dash stays a value.
-function flags(values: Readonly<Record<string, Value>>): string[] {
-  const out: string[] = [];
-  for (const [name, value] of Object.entries(values)) {
-    if (value === undefined || value === false) continue;
-    if (value === true) out.push(`--${name}`);
-    else if (typeof value === "number") out.push(`--${name}=${whole(name, value)}`);
-    else if (typeof value === "string") out.push(`--${name}=${value}`);
-    else for (const one of value) out.push(`--${name}=${one}`);
-  }
-  return out;
+// A caller without types can pass anything. Each value is a part of its flag, so one that
+// starts with a dash stays a value.
+function on(name: string, value: unknown): string[] {
+  if (value === undefined || value === false) return [];
+  if (value !== true) throw new BurstError(`${name} must be true or false, got ${said(value)}`);
+  return [`--${name}`];
 }
 
-function whole(name: string, value: number): number {
-  if (!Number.isSafeInteger(value) || value < 0) throw new BurstError(`${name} must be a whole number, got ${value}`);
+function count(name: string, value: unknown): string[] {
+  return value === undefined ? [] : [`--${name}=${whole(name, value)}`];
+}
+
+function text(name: string, value: unknown): string[] {
+  if (value === undefined) return [];
+  if (typeof value !== "string") throw new BurstError(`${name} must be a string, got ${said(value)}`);
+  return [`--${name}=${value}`];
+}
+
+function each(name: string, value: unknown): string[] {
+  return value === undefined ? [] : strings(name, value).map((one) => `--${name}=${one}`);
+}
+
+function joined(name: string, value: unknown): string[] {
+  return value === undefined ? [] : [`--${name}=${strings(name, value).join(",")}`];
+}
+
+function strings(name: string, value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every((one) => typeof one === "string")) throw new BurstError(`${name} must be a list of strings, got ${said(value)}`);
+  return value;
+}
+
+function said(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  return typeof value === "number" || typeof value === "boolean" ? String(value) : `a value of the type ${typeof value}`;
+}
+
+function whole(name: string, value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new BurstError(`${name} must be a whole number, got ${said(value)}`);
   return value;
 }
 
@@ -127,37 +148,37 @@ function leaseID(id: string): string {
 
 function guest(command: readonly string[]): string[] {
   if (!Array.isArray(command) || command.length === 0) throw new BurstError("the command is empty, want a list such as [\"pnpm\", \"test\"]");
-  return ["--", ...command];
+  return ["--", ...strings("the command", command)];
 }
 
 function jobFlags(o: JobOptions): string[] {
-  return flags({
-    repo: o.repo,
-    profile: o.profiles?.join(","),
-    ttl: o.ttl,
-    timeout: o.timeout,
-    size: o.size,
-    patch: o.patch,
-    "allow-binary": o.allowBinary,
-    "retry-after-start": o.retryAfterStart,
-    "no-collect-on-cancel": o.noCollectOnCancel,
-    setup: o.setup,
-    "env-file": o.envFile,
-    include: o.include,
-    "include-ignored": o.includeIgnored,
-    strict: o.strict,
-    report: o.reports,
-    attempts: o.attempts,
-    "max-log": o.maxLog,
-  });
+  return [
+    ...text("repo", o.repo),
+    ...joined("profile", o.profiles),
+    ...text("ttl", o.ttl),
+    ...text("timeout", o.timeout),
+    ...text("size", o.size),
+    ...text("patch", o.patch),
+    ...on("allow-binary", o.allowBinary),
+    ...on("retry-after-start", o.retryAfterStart),
+    ...on("no-collect-on-cancel", o.noCollectOnCancel),
+    ...text("setup", o.setup),
+    ...text("env-file", o.envFile),
+    ...each("include", o.include),
+    ...on("include-ignored", o.includeIgnored),
+    ...on("strict", o.strict),
+    ...each("report", o.reports),
+    ...count("attempts", o.attempts),
+    ...count("max-log", o.maxLog),
+  ];
 }
 
 export function run(command: readonly string[], o: RunOptions): Invocation {
-  return { args: ["run", "--json", ...jobFlags(o), ...flags({ name: o.name }), ...guest(command)] };
+  return { args: ["run", "--json", ...jobFlags(o), ...text("name", o.name), ...guest(command)] };
 }
 
 export function wave(input: WaveInput, o: WaveOptions): Invocation {
-  const args = ["wave", "--json", ...jobFlags(o), ...flags({ parallel: o.parallel })];
+  const args = ["wave", "--json", ...jobFlags(o), ...count("parallel", o.parallel)];
   if ("jobs" in input) return { args: [...args, "--jobs=-"], stdin: jobLines(input.jobs) };
   if (whole("shards", input.shards) < 1 || input.shards > MAX_JOBS) throw new BurstError(`shards must be 1 to ${MAX_JOBS}`);
   return { args: [...args, `--shards=${input.shards}`, ...guest(input.command)] };
@@ -178,31 +199,31 @@ function jobLines(jobs: readonly JobInput[]): string {
 }
 
 export function collect(lease: string, o: CollectOptions): Invocation {
-  return { args: ["collect", "--json", ...flags({ wait: o.wait, out: o.out }), leaseID(lease)] };
+  return { args: ["collect", "--json", ...on("wait", o.wait), ...text("out", o.out), leaseID(lease)] };
 }
 
 export function status(o: StatusOptions): Invocation {
   if (o.lease !== undefined && o.wave !== undefined) throw new BurstError("status takes a lease or a wave, not both");
-  return { args: ["status", "--json", ...flags({ wave: o.wave }), ...(o.lease === undefined ? [] : [leaseID(o.lease)])] };
+  return { args: ["status", "--json", ...text("wave", o.wave), ...(o.lease === undefined ? [] : [leaseID(o.lease)])] };
 }
 
 export function cancel(target: CancelTarget): Invocation {
   if ("lease" in target) return { args: ["cancel", "--json", leaseID(target.lease)] };
-  if ("wave" in target) return { args: ["cancel", "--json", `--wave=${target.wave}`] };
+  if ("wave" in target) return { args: ["cancel", "--json", ...text("wave", target.wave)] };
   if (target.all !== true) throw new BurstError("cancel takes a lease, a wave, or { all: true }");
   return { args: ["cancel", "--json", "--all"] };
 }
 
 export function apply(lease: string, o: ApplyOptions): Invocation {
   return {
-    args: ["apply", "--json", ...flags({ check: o.check, force: o.force, "3way": o.threeWay, repo: o.repo, "allow-path": o.allowPaths }), leaseID(lease)],
+    args: ["apply", "--json", ...on("check", o.check), ...on("force", o.force), ...on("3way", o.threeWay), ...text("repo", o.repo), ...each("allow-path", o.allowPaths), leaseID(lease)],
   };
 }
 
 export function reap(o: ReapOptions): Invocation {
-  return { args: ["reap", "--json", ...flags({ "dry-run": o.dryRun, stateless: o.stateless })] };
+  return { args: ["reap", "--json", ...on("dry-run", o.dryRun), ...on("stateless", o.stateless)] };
 }
 
 export function doctor(o: DoctorOptions): Invocation {
-  return { args: ["doctor", "--json", ...flags({ reaper: o.reaper })] };
+  return { args: ["doctor", "--json", ...on("reaper", o.reaper)] };
 }
