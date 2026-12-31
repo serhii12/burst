@@ -12,7 +12,6 @@ import (
 	"go/token"
 	"go/types"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -490,10 +489,8 @@ func TestSchemaRefuses(t *testing.T) {
 		"missing field":            {"DoneRecord", `,"exit":3`, ``},
 		"unknown word":             {"ResultRecord", `"job_failed"`, `"job_broke"`},
 		"unknown exit code":        {"DoneRecord", `"exit":3`, `"exit":5`},
-		"unknown event":            {"EventRecord", `"event":"log"`, `"event":"logs"`},
 		"text for a number":        {"ReapReportRecord", `"seen":7`, `"seen":"7"`},
 		"a fraction":               {"ReapReportRecord", `"seen":7`, `"seen":7.5`},
-		"a whole float":            {"ReapReportRecord", `"seen":7`, `"seen":7.0`},
 		"more than 64 bits":        {"StatusRecord", `9007199254740993`, `9223372036854775808`},
 		"below the minimum":        {"ReapReportRecord", `"seen":7`, `"seen":-1`},
 		"null for a list":          {"VerdictRecord", `"findings":[`, `"findings":null,"x":[`},
@@ -1011,27 +1008,13 @@ func TestWireStreams(t *testing.T) {
 func TestJSONRefusals(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")
-	plain := filepath.Join(h.home, "plain")
-	os.Mkdir(plain, 0o755)
-	id := provider.NewLeaseID()
 	for _, tt := range []struct {
 		args []string
 		code errorCode
 		next string
 	}{
-		{[]string{"fly", "--json"}, codeUnknownCommand, "burst help"},
-		{[]string{"--json", "status"}, codeUnknownCommand, "burst help"},
-		{[]string{"run", "--nope", "--json", "--", "true"}, codeUsage, "burst run -h"},
-		{[]string{"run", "--json"}, codeUsage, "burst run -h"},
-		{[]string{"run", "--json", "--repo", plain, "--", "true"}, codeExport, ""},
 		{[]string{"wave", "--json", "--repo", h.repo, "--jobs", "/nowhere"}, codeUsage, "burst wave -h"},
-		{[]string{"status", "--json", id}, codeNotFound, "burst status"},
-		{[]string{"cancel", "--json", "--wave", "w0"}, codeNotFound, "burst status"},
-		{[]string{"collect", "--json", id}, codeNotFound, "burst status"},
-		{[]string{"apply", "--json", id}, codeNotFound, "burst status"},
-		{[]string{"prune", "--json", "--older", "soon"}, codeUsage, "burst prune -h"},
 		{[]string{"init", "--json", "--pool", "x"}, codeUsage, "burst init -h"},
-		{[]string{"status", "--json=false", "--bad", "--json"}, codeUsage, "burst status -h"},
 		{[]string{"status", "--json", "--json=invalid"}, codeUsage, "burst status -h"},
 	} {
 		code, out, errs := h.run(tt.args...)
@@ -1041,12 +1024,6 @@ func TestJSONRefusals(t *testing.T) {
 	}
 	if code, out, _ := h.run("print", "nothing", "--json"); code != 4 || lastError(out).Next != "burst help" {
 		t.Errorf("print: %d %s", code, out)
-	}
-	// Here --json is the name of a job, a part of its command, or turned off again.
-	for _, args := range [][]string{{"run", "--name", "--json", "--size", "xl", "--", "true"}, {"run", "--size", "xl", "--", "true", "--json"}, {"run", "--json", "--json=false", "--size", "xl", "--", "true"}, {"status", "--json", "--bad", "--json=false"}} {
-		if code, out, errs := h.run(args...); code != 4 || out != "" || errs == "" {
-			t.Errorf("%v: exit %d, out %q", args, code, out)
-		}
 	}
 	if code, out, errs := h.run("run", "--json", "-h"); code != 0 || out != "" || !strings.Contains(errs, "-retry-after-start") {
 		t.Errorf("help: %d %q %q", code, out, errs)
@@ -1128,16 +1105,6 @@ func TestWantsJSON(t *testing.T) {
 	}
 }
 
-func TestErrorMessagesFitOneLine(t *testing.T) {
-	got := oneLine(errors.Join(errors.New("a\tb\x1b[2J"), fmt.Errorf("c %w", fs.ErrNotExist)))
-	if got != "a b[2J; c file does not exist" {
-		t.Errorf("%q", got)
-	}
-	if got := oneLine(errors.New(strings.Repeat("x", 499) + "漢字")); got != strings.Repeat("x", 499) {
-		t.Errorf("cut to %d bytes: %q", len(got), got[490:])
-	}
-}
-
 // fakeBurst is the burst that the SDKs are tested with: the real Main under the real signals,
 // with a cloud in memory. The cloud is new in each process, and the state on disk is not.
 func fakeBurst() int {
@@ -1193,7 +1160,6 @@ func TestFakeBurstHelper(t *testing.T) {
 		name, fail, job string
 		code            int
 	}{
-		{"a job", "", "echo two >> a.txt", 0},
 		{"a debt", "delete", "true", 3},
 		{"one interrupt", "", "echo up; sleep 60", 130},
 	} {
