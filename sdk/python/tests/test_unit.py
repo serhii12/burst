@@ -255,6 +255,41 @@ class Arguments(Case):
         with self.assertRaisesRegex(TypeError, "no_such"):
             _argv.run(["x"], {"no_such": 1})
 
+    def test_an_error_never_repeats_what_it_refuses(self) -> None:
+        secret: Any = "fake-secret"
+        calls: list[Callable[[], object]] = [
+            lambda: _argv.run(["echo", secret, 1], {}),  # type: ignore[list-item]
+            lambda: _argv.run(secret, {}),
+            lambda: _argv.collect(f"-{secret}", {}),
+            lambda: _argv.status(None, [secret]),  # type: ignore[arg-type]
+            lambda: _argv.cancel(None, None, secret),
+            lambda: _argv.wave(None, secret, ["x"], {}),
+            *(partial(_argv.run, ["x"], {name: value}) for name, value in (("reports", [secret, None]), ("profiles", secret), ("strict", secret), ("attempts", secret), ("ttl", [secret]))),
+        ]
+        for n, call in enumerate(calls):
+            with self.subTest(n), self.assertRaises(BurstError) as caught:
+                call()
+            self.assertNotIn(secret, str(caught.exception))
+
+    def test_only_a_bool_turns_a_switch_on(self) -> None:
+        for value in (1, 0, "yes", "", None, [1]):
+            with self.subTest(value), self.assertRaises(BurstError):
+                _argv.cancel(None, None, cast(Any, value))
+            for lease, wave in (("l1", None), (None, "w1")):
+                with self.subTest((lease, wave, value)), self.assertRaises(BurstError):
+                    _argv.cancel(lease, wave, cast(Any, value))
+        switches: list[tuple[Callable[[dict[str, object]], object], str]] = [
+            *((partial(_argv.run, ["x"]), name) for name, (_, kind) in _argv._JOB.items() if kind == "switch"),
+            (partial(_argv.collect, "l1"), "wait"),
+            *((partial(_argv.apply, "l1"), name) for name in ("check", "force", "three_way")),
+            *((_argv.reap, name) for name in ("dry_run", "stateless")),
+            (_argv.doctor, "reaper"),
+        ]
+        for start, name in switches:
+            for value in (1, 0, "yes"):
+                with self.subTest((name, value)), self.assertRaisesRegex(BurstError, name):
+                    start({name: value})
+
     def test_the_jobs_of_a_wave_fit_the_limits_of_burst(self) -> None:
         def line(size: int) -> JobInput:
             return {"command": "x" * (size - len('{"command":""}\n'))}

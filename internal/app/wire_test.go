@@ -913,6 +913,53 @@ func TestWireStreams(t *testing.T) {
 			t.Errorf("%d sandboxes, leases %v", h.fake.Calls("create"), h.leases())
 		}
 	})
+	t.Run("a key in the name of an old lease", func(t *testing.T) {
+		t.Parallel()
+		h := newHost(t, "fake")
+		h.run("run", "--repo", h.repo, "--no-patch", "--name", "good", "--", "true")
+		h.fake.Fail = refuseDeletes
+		half := len(providertest.Key) / 2
+		split := providertest.Key[:half] + "\x01" + providertest.Key[half:]
+		for i, tt := range []struct {
+			name, shown string
+			finish      []string
+		}{
+			{providertest.Key, "[redacted]", []string{"collect", "--json"}},
+			{"x-" + providertest.Key + "-y", "x-[redacted]-y", []string{"collect", "--json"}},
+			{split, "[redacted]", []string{"collect", "--json"}},
+			{providertest.Key, "[redacted]", []string{"collect"}},
+			{providertest.Key, "[redacted]", []string{"reap"}},
+		} {
+			h.run("run", "--repo", h.repo, "--no-patch", "--name", "old", "--", "true")
+			l := h.leases()[i+1]
+			l.Name, l.Detail, l.Skipped = tt.name, tt.name, []string{tt.name}
+			raw, _ := json.Marshal(l)
+			os.WriteFile(h.store().Path(l.ID, "lease.json"), raw, 0o600)
+			finish := tt.finish
+			if finish[0] == "collect" {
+				finish = append(slices.Clone(finish), l.ID)
+			}
+			for _, args := range [][]string{{"status", "--json"}, {"status", "--json", l.ID}, {"status"}, {"status", l.ID}, finish} {
+				if args[0] == finish[0] {
+					h.fake.Fail = nil
+				}
+				code, out, errs := h.run(args...)
+				if all := out + errs; code != 0 || strings.Contains(strings.ReplaceAll(all, `\u0001`, ""), providertest.Key) {
+					t.Errorf("%q with the name %d: exit %d\n%s", args, i, code, all)
+				}
+				if slices.Contains(args, "--json") && !strings.Contains(out, `"task":"`+tt.shown+`"`) {
+					t.Errorf("%q with the name %d: %s", args, i, out)
+				}
+				if len(args) == 2 && args[1] == "--json" && !strings.Contains(out, `"task":"good"`) {
+					t.Errorf("a good name is gone: %s", out)
+				}
+			}
+			h.fake.Fail = refuseDeletes
+		}
+		if ids := h.fake.IDs(); len(ids) != 0 {
+			t.Errorf("left %v", ids)
+		}
+	})
 	t.Run("a damaged lease", func(t *testing.T) {
 		t.Parallel()
 		h := newHost(t, "fake")

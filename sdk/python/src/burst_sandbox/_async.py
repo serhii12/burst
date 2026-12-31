@@ -8,7 +8,7 @@ import subprocess
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
-from typing import Any, Unpack, cast
+from typing import Any, Final, Unpack, cast
 
 from . import _argv
 from ._argv import ApplyOptions, CollectOptions, DoctorOptions, Invocation, ReapOptions, RunOptions, WaveOptions
@@ -31,6 +31,11 @@ from ._session import (
 )
 
 OnEvent = Callable[[EventRecord], Awaitable[object] | object]
+
+#: How many seconds one on_event may take after the end of burst, and how many it has to end
+#: after a cancel. An on_event that swallows the first cancel gets one more.
+MAX_LAST: Final = 5.0
+MAX_STOPPED: Final = 1.0
 
 
 class AsyncBurst:
@@ -105,7 +110,7 @@ class AsyncBurst:
         canceled = await child.outlive(child.closed) or canceled
         if observer is not None:
             if not (canceled or child.session.failed):
-                canceled = await child.outlive(observer)
+                canceled = await child.finish(observer)
             canceled = await child.drop(observer) or canceled
         returncode = child.transport.get_returncode()
         child.transport.close()
@@ -130,6 +135,7 @@ class _Child(asyncio.SubprocessProtocol):
         self._waiting: deque[tuple[EventRecord, int]] = deque()
         self._bytes = 0
         self._more = asyncio.Event()
+        self._since = 0.0  # when the end of burst or the last on_event began
 
     async def outlive(self, goal: asyncio.Future[Any]) -> bool:
         """Waits for goal, also through a cancel of this task. It returns whether there was one."""
@@ -143,16 +149,35 @@ class _Child(asyncio.SubprocessProtocol):
                 canceled = True
         return canceled
 
-    async def drop(self, observer: asyncio.Task[None]) -> bool:
-        """Ends observer and waits for that, as outlive() does. Each cancel goes on to on_event."""
-        canceled = False
-        observer.cancel()
+    async def finish(self, observer: asyncio.Task[None]) -> bool:
+        """Waits for the last event, but not for an on_event that hangs. A cancel ends the wait, and it returns whether there was one."""
         while not observer.done():
+            left = self._since + MAX_LAST - self._loop.time()
+            if left <= 0:
+                self.fail("on_event failed, so the jobs were stopped", TimeoutError("on_event never ended"))
+                break
             try:
-                await asyncio.wait([observer])
+                await asyncio.wait([observer], timeout=left)
             except asyncio.CancelledError:
-                observer.cancel()
-                canceled = True
+                return True
+        return False
+
+    async def drop(self, observer: asyncio.Task[None]) -> bool:
+        """Ends observer and returns whether this task was canceled meanwhile. Each cancel goes on to on_event.
+
+        An on_event that swallows them all is left behind, because a debt must not wait for it.
+        """
+        canceled = False
+        self._watched = False
+        for _ in range(2):
+            observer.cancel()
+            end = self._loop.time() + MAX_STOPPED
+            while not observer.done() and (left := end - self._loop.time()) > 0:
+                try:
+                    await asyncio.wait([observer], timeout=left)
+                except asyncio.CancelledError:
+                    observer.cancel()
+                    canceled = True
         return canceled
 
     def happen(self, what: Happening) -> None:
@@ -186,6 +211,7 @@ class _Child(asyncio.SubprocessProtocol):
             try:
                 answer = on_event(event)
                 if inspect.isawaitable(answer):
+                    self._since = self._loop.time()
                     await answer
             except (Exception, asyncio.CancelledError) as cause:
                 if isinstance(cause, asyncio.CancelledError) and self.closed.done():
@@ -222,5 +248,6 @@ class _Child(asyncio.SubprocessProtocol):
         self.happen("closed")
         if self._timer is not None:
             self._timer.cancel()
+        self._since = self._loop.time()
         self.closed.set_result(None)
         self._more.set()

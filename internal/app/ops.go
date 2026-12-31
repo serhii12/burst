@@ -64,13 +64,17 @@ func (a *app) status(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	_, s, err := a.load(ctx, runsJobs)
+	c, s, err := a.load(ctx, runsJobs)
 	if err != nil {
 		return 0, err
 	}
 	leases, err := pick(s, pos, *wave, *wave == "" && len(pos) == 0)
 	if leases == nil && err != nil {
 		return 0, err
+	}
+	a.keys = c.readable()
+	for i, l := range leases {
+		leases[i] = a.shown(l)
 	}
 	if a.json {
 		for _, l := range leases {
@@ -181,7 +185,7 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := recordable(l); a.json && err != nil {
+	if err := recordable(a.shown(l)); a.json && err != nil {
 		if l.Debt() {
 			return engine.ExitDebt, err
 		}

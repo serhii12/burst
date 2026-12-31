@@ -10,12 +10,14 @@ import threading
 import time
 import unittest
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 from unittest import mock
 
 from support import Case
 
 from burst_sandbox import AsyncBurst, Burst, BurstError, EventRecord, RunOutcome, Stop
+from burst_sandbox import _async
 from burst_sandbox._session import MAX_WAITING_BYTES
 from burst_sandbox._stream import MAX_LINE, MAX_STDERR
 
@@ -356,6 +358,83 @@ class Async(Clean):
             self.assertEqual(asyncio.all_tasks(), {asyncio.current_task()})
 
         asyncio.run(main())
+
+    def after_the_end(self, body: str, on_event: Callable[[EventRecord], Any], cancels: int, leftover: int = 0) -> BaseException:
+        """Ends burst while on_event still runs, and only then cancels the call."""
+
+        async def main() -> BaseException:
+            gone, lost = asyncio.Event(), _async._Child.connection_lost
+            self.over = asyncio.Event()  # lets go of every on_event, so that a failure is no hang
+
+            def ended(child: _async._Child, exc: Exception | None) -> None:
+                lost(child, exc)
+                gone.set()
+
+            with mock.patch.object(_async._Child, "connection_lost", ended):
+                task = asyncio.create_task(AsyncBurst(binary=self.fake(body)).run(["x"], on_event=on_event))
+                await gone.wait()
+                await asyncio.sleep(0)
+                for _ in range(cancels):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                done, _ = await asyncio.wait([task], timeout=3)
+                left = asyncio.all_tasks() - {asyncio.current_task(), task}
+                self.over.set()
+                self.assertEqual((len(done), len(left)), (1, leftover))
+                err = task.exception() if not task.cancelled() else asyncio.CancelledError()
+                assert err is not None
+                return err
+
+        return asyncio.run(main())
+
+    def test_an_on_event_that_hangs_after_the_end_hides_no_debt(self) -> None:
+        async def hang(_: EventRecord) -> None:
+            await self.over.wait()
+
+        async def cling(_: EventRecord) -> None:
+            for _n in range(2):  # it swallows two cancels
+                with suppress(asyncio.CancelledError):
+                    await self.over.wait()
+
+        body = 'event("up"); event("more"); done(3)'
+        for on_event in (hang, cling):
+            for cancels in (1, 3):
+                with self.subTest((on_event.__name__, cancels)), mock.patch.object(_async, "MAX_STOPPED", 0.1, create=True):
+                    err = self.after_the_end(body, on_event, cancels)
+                    self.assertIsInstance(err, BurstError)
+                    self.assertEqual((getattr(err, "exit"), getattr(err, "debt")), (3, True))
+        self.assertIsInstance(self.after_the_end(body.replace("3", "0"), hang, 1), asyncio.CancelledError)
+
+    def test_an_on_event_that_hangs_after_the_end_has_a_time_limit(self) -> None:
+        async def hang(_: EventRecord) -> None:
+            await self.over.wait()
+
+        for exit in (0, 3):
+            with self.subTest(exit), mock.patch.object(_async, "MAX_LAST", 0.1, create=True):
+                err = self.after_the_end(f'event("up"); event("more"); done({exit})', hang, 0)
+                self.assertIsInstance(err, BurstError)
+                self.assertEqual((getattr(err, "exit"), getattr(err, "debt"), str(err.__cause__)), (exit, exit == 3, "on_event never ended"))
+
+    def test_the_time_limit_is_for_each_event_and_not_for_all(self) -> None:
+        async def slow(_: EventRecord) -> None:
+            await asyncio.sleep(0.1)
+
+        with mock.patch.object(_async, "MAX_LAST", 0.5, create=True):
+            got = asyncio.run(AsyncBurst(binary=self.fake("for i in range(10): event(str(i))\ndone(0)")).run(["x"], on_event=slow))
+        self.assertEqual(got.exit, 0)
+
+    def test_an_on_event_that_never_gives_up_can_not_hold_the_call(self) -> None:
+        calls: list[EventRecord] = []
+
+        async def never(e: EventRecord) -> None:
+            calls.append(e)
+            while not self.over.is_set():
+                with suppress(asyncio.CancelledError):
+                    await self.over.wait()
+
+        with mock.patch.object(_async, "MAX_STOPPED", 0.1, create=True):
+            err = self.after_the_end('event("up"); event("more"); done(3)', never, 1, leftover=1)
+        self.assertEqual((getattr(err, "debt", None), len(calls)), (True, 1))
 
     def test_a_second_cancel_gives_the_cleanup_up(self) -> None:
         start = time.monotonic()

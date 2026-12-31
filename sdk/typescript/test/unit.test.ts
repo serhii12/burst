@@ -165,6 +165,35 @@ test("wrong arguments never start burst", () => {
   for (const shards of [0, -1, 1.5, 10_001]) assert.throws(() => argv.wave({ shards, command: ["x"] }, {}), BurstError);
 });
 
+test("an error never repeats what it refuses", () => {
+  const secret = "fake-secret";
+  for (const call of [
+    () => argv.run(["echo", secret, 1] as never, {}),
+    () => argv.run(secret as never, {}),
+    () => argv.collect(`-${secret}`, {}),
+    () => argv.cancel({ all: secret } as never),
+    () => argv.wave({ shards: secret, command: ["x"] } as never, {}),
+    ...[{ reports: [secret, null] }, { profiles: secret }, { strict: secret }, { attempts: secret }, { ttl: [secret] }].map((o) => () => argv.run(["x"], o as never)),
+  ]) {
+    assert.throws(call, (err) => err instanceof BurstError && !err.message.includes(secret), String(call));
+  }
+});
+
+test("only true turns a switch on", () => {
+  for (const value of [1, 0, "yes", "", null, [1]]) {
+    for (const call of [
+      () => argv.cancel({ all: value } as never),
+      ...["allowBinary", "retryAfterStart", "noCollectOnCancel", "includeIgnored", "strict"].map((name) => () => argv.run(["x"], { [name]: value })),
+      () => argv.collect("l1", { wait: value } as never),
+      ...["check", "force", "threeWay"].map((name) => () => argv.apply("l1", { [name]: value })),
+      ...["dryRun", "stateless"].map((name) => () => argv.reap({ [name]: value })),
+      () => argv.doctor({ reaper: value } as never),
+    ]) {
+      assert.throws(call, BurstError, `${String(call)} ${String(value)}`);
+    }
+  }
+});
+
 test("the jobs of a wave fit the limits of burst", () => {
   const line = (size: number): { command: string } => ({ command: "x".repeat(size - '{"command":""}\n'.length) });
   const { args, stdin } = argv.wave({ jobs: [line(32 * 1024), { argv: ["größe"] }] }, {});

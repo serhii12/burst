@@ -100,10 +100,10 @@ const MAX_JOBS = 10_000;
 const MAX_JOB_LINE = 32 * 1024;
 
 // A caller without types can pass anything. Each value is a part of its flag, so one that
-// starts with a dash stays a value.
+// starts with a dash stays a value. No error repeats one, because it may be a secret.
 function on(name: string, value: unknown): string[] {
   if (value === undefined || value === false) return [];
-  if (value !== true) throw new BurstError(`${name} must be true or false, got ${said(value)}`);
+  if (value !== true) throw new BurstError(`${name} must be true or false`);
   return [`--${name}`];
 }
 
@@ -113,7 +113,7 @@ function count(name: string, value: unknown): string[] {
 
 function text(name: string, value: unknown): string[] {
   if (value === undefined) return [];
-  if (typeof value !== "string") throw new BurstError(`${name} must be a string, got ${said(value)}`);
+  if (typeof value !== "string") throw new BurstError(`${name} must be a string`);
   return [`--${name}=${value}`];
 }
 
@@ -126,23 +126,18 @@ function joined(name: string, value: unknown): string[] {
 }
 
 function strings(name: string, value: unknown): string[] {
-  if (!Array.isArray(value) || !value.every((one) => typeof one === "string")) throw new BurstError(`${name} must be a list of strings, got ${said(value)}`);
+  if (!Array.isArray(value) || !value.every((one) => typeof one === "string")) throw new BurstError(`${name} must be a list of strings`);
   return value;
 }
 
-function said(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  return typeof value === "number" || typeof value === "boolean" ? String(value) : `a value of the type ${typeof value}`;
-}
-
 function whole(name: string, value: unknown): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new BurstError(`${name} must be a whole number, got ${said(value)}`);
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new BurstError(`${name} must be a whole number`);
   return value;
 }
 
 // An ID often comes from somewhere else. One with a dash in front would be a flag.
 function leaseID(id: string): string {
-  if (typeof id !== "string" || id === "" || id.startsWith("-")) throw new BurstError(`${JSON.stringify(id)} is not a lease ID`);
+  if (typeof id !== "string" || id === "" || id.startsWith("-")) throw new BurstError("a lease ID must be a string that is not empty and starts with no dash");
   return id;
 }
 

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/serhii12/burst/internal/engine"
+	"github.com/serhii12/burst/internal/fsx"
 	"github.com/serhii12/burst/internal/lease"
 	"github.com/serhii12/burst/internal/provider"
 )
@@ -52,6 +53,8 @@ type app struct {
 	mute   bool // print no events
 
 	summed bool // a summary with the exit code is out
+
+	keys []fsx.Secret // of this machine, to keep them out of what an old lease says
 
 	mu       sync.Mutex // guards the two writers
 	writeErr error      // the first record that got lost
@@ -265,6 +268,7 @@ func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) 
 	if err != nil {
 		return ready{}, refuse(codeConfig, "burst doctor", err)
 	}
+	a.keys = keys.all()
 	const agent = "burst/" + Version
 	profiles, err := c.profiles(keys, size, agent, a.build)
 	if u == reaperOnly {
@@ -284,6 +288,10 @@ func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) 
 func (a *app) event(e engine.Event) {
 	if a.mute {
 		return
+	}
+	e.Task = a.hide(e.Task)
+	if e.Kind != "log" { // the output of a job stays as it is, no key was ever in its sandbox
+		e.Text = a.hide(e.Text)
 	}
 	if a.json {
 		line(a, e)

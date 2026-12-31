@@ -135,17 +135,20 @@ def _flags(command: str, options: Mapping[str, object], known: Flags) -> list[st
 
 
 def _flag(name: str, flag: str, kind: Kind, value: object) -> list[str]:
-    """Each value is a part of its flag, so one that starts with a dash stays a value."""
+    """Each value is a part of its flag, so one that starts with a dash stays a value.
+
+    No error repeats a value, here and below, because it may be a secret in the wrong place.
+    """
     match kind:
         case "switch":
             if not isinstance(value, bool):
-                raise BurstError(f"{name} must be True or False, got {value!r}")
+                raise BurstError(f"{name} must be True or False")
             return [f"--{flag}"] if value else []
         case "count":
             return [f"--{flag}={_whole(name, value)}"]
         case "text":
             if not isinstance(value, str):
-                raise BurstError(f"{name} must be a string, got {value!r}")
+                raise BurstError(f"{name} must be a string")
             return [f"--{flag}={value}"]
         case "each":
             return [f"--{flag}={one}" for one in _strings(name, value)]
@@ -159,19 +162,19 @@ def _strings(name: str, value: object) -> list[str]:
         strings = [one for one in value if isinstance(one, str)]
         if len(strings) == len(value):
             return strings
-    raise BurstError(f"{name} must be a list of strings, got {value!r}")
+    raise BurstError(f"{name} must be a list of strings")
 
 
 def _whole(name: str, value: object) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-        raise BurstError(f"{name} must be a whole number, got {value!r}")
+        raise BurstError(f"{name} must be a whole number")
     return value
 
 
 def _lease(id: str) -> str:
     """An ID often comes from somewhere else. One with a dash in front would be a flag."""
     if not isinstance(id, str) or id == "" or id.startswith("-"):
-        raise BurstError(f"{id!r} is not a lease ID")
+        raise BurstError("a lease ID must be a string that is not empty and starts with no dash")
     return id
 
 
@@ -222,9 +225,10 @@ def status(lease: str | None, wave: str | None) -> Invocation:
 
 
 def cancel(lease: str | None, wave: str | None, all: bool) -> Invocation:
-    if (lease is not None) + (wave is not None) + all != 1:
+    everything = _flag("all", "all", "switch", all)
+    if (lease is not None) + (wave is not None) + len(everything) != 1:
         raise BurstError("cancel takes one of a lease, a wave, or all=True")
-    target = [_lease(lease)] if lease is not None else _flag("wave", "wave", "text", wave) if wave is not None else ["--all"]
+    target = [_lease(lease)] if lease is not None else _flag("wave", "wave", "text", wave) if wave is not None else everything
     return Invocation(("cancel", "--json", *target))
 
 

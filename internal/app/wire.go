@@ -114,6 +114,34 @@ func statusOf(l lease.Lease) statusLine {
 	}
 }
 
+// shown is a lease as others may see it. An older burst took any name, also a key.
+func (a *app) shown(l lease.Lease) lease.Lease {
+	for _, text := range []*string{&l.Wave, &l.Name, &l.Pool, &l.Account.Provider, &l.Account.AccountID, &l.Profile, &l.RemoteID, &l.Repo, &l.Detail, &l.PatchSHA, &l.Verdict} {
+		*text = a.hide(*text)
+	}
+	l.Outcome, l.Evidence = lease.Outcome(a.hide(string(l.Outcome))), lease.Evidence(a.hide(string(l.Evidence)))
+	l.Skipped = slices.Clone(l.Skipped)
+	for i, path := range l.Skipped {
+		l.Skipped[i] = a.hide(path)
+	}
+	return l
+}
+
+// hide takes the keys of this machine out of text. One that control characters split is whole
+// again on a terminal, so nothing stays of a text with such a key.
+func (a *app) hide(text string) string {
+	for _, k := range a.keys {
+		text = strings.ReplaceAll(text, k.Reveal(), k.String())
+	}
+	plain := engine.Printable(text)
+	for _, k := range a.keys {
+		if strings.Contains(plain, k.Reveal()) {
+			return k.String()
+		}
+	}
+	return text
+}
+
 // recordable refuses a lease from the disk with a value that no record may have. Only what
 // prints a lease asks, because the reaper must still find the sandbox of a damaged one.
 func recordable(l lease.Lease) error {

@@ -192,6 +192,22 @@ func (c config) loadSecrets() (secrets, *provider.Keyring, error, error) {
 	return s, ring, errors.Join(partial...), nil
 }
 
+// readable returns the keys that can be read. That is enough to hide them, so a command that
+// only prints still works on a machine with a broken one.
+func (c config) readable() []fsx.Secret {
+	files := slices.Collect(maps.Values(c.ReapKeys.Files))
+	for _, a := range c.Accounts {
+		files = append(files, a.KeyFile)
+	}
+	var out []fsx.Secret
+	for _, file := range files {
+		if k, err := c.secret(file); err == nil {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 type builder func(part) (provider.Provider, guestOptions, error)
 
 // profiles builds the Adapters in the configured order. Broken ones are

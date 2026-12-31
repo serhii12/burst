@@ -435,7 +435,7 @@ func (a *app) export(ctx context.Context, repo string, j jobFlags, rd ready) (en
 func (a *app) summary(ctx context.Context, wave string, results []engine.Result, code int, after error) int {
 	debt := false
 	for _, r := range results {
-		l := r.Lease
+		l := a.shown(r.Lease)
 		debt = debt || r.Debt()
 		if a.json {
 			line(a, resultOf(l))
@@ -448,7 +448,7 @@ func (a *app) summary(ctx context.Context, wave string, results []engine.Result,
 	}
 	code = a.settle(ctx, code)
 	if a.json {
-		line(a, doneLine{Event: "done", Wave: wave, Exit: code})
+		line(a, doneLine{Event: "done", Wave: a.hide(wave), Exit: code})
 		a.summed = true
 	} else if debt {
 		a.errorf("a sandbox may still exist and cost money. Run: burst reap")
