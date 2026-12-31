@@ -529,7 +529,7 @@ func TestAnUnsyncedRenameIsStillAnUpgrade(t *testing.T) {
 // TestLimitsMatchTheScripts keeps one release format in three places.
 func TestLimitsMatchTheScripts(t *testing.T) {
 	for file, limits := range map[string][]int{
-		"../../install.sh":                 {maxSums, maxArchive, maxBinary, maxExpanded},
+		"../../install.sh":                 {maxSums, maxArchive, maxBinary, maxExpanded, maxDocument},
 		"../../.github/release/package.sh": {maxSums, maxArchive, maxBinary, maxExpanded, maxDocument},
 	} {
 		raw, err := os.ReadFile(file)

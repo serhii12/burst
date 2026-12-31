@@ -252,7 +252,7 @@ func newKit(t *testing.T) kit {
 	for _, d := range []string{k.base, k.curl, k.hash, k.shasum} {
 		os.Mkdir(d, 0o755)
 	}
-	for _, name := range []string{"gzip", "tar", "mktemp", "awk", "grep", "find", "chmod", "mkdir", "mv", "rm", "tr", "wc", "readlink"} {
+	for _, name := range []string{"gzip", "mktemp", "awk", "grep", "find", "head", "tail", "dd", "od", "ls", "chmod", "mkdir", "mv", "rm", "tr", "wc", "readlink"} {
 		wrap(t, k.base, name)
 	}
 	tool(t, k.base, "id", `[ "$1" = -u ] && echo "$FAKE_UID"`)
@@ -365,10 +365,15 @@ func (l *laptop) old() string {
 	os.MkdirAll(l.bin(), 0o755)
 	file := filepath.Join(l.bin(), "burst")
 	os.WriteFile(file, []byte(oldBurst), 0o755)
-	if os.Geteuid() == 0 {
-		os.Chown(file, otherUID, otherUID)
-	}
+	l.chown(file)
 	return file
+}
+
+// chown gives a file to the user of the laptop, who is not root even when the test is.
+func (l *laptop) chown(file string) {
+	if os.Geteuid() == 0 {
+		os.Lchown(file, otherUID, otherUID)
+	}
 }
 
 func (l *laptop) command(script string) *exec.Cmd {
@@ -542,6 +547,18 @@ func goodInstalls(t *testing.T, k kit, shell string) {
 			t.Errorf("%v %s", err, out)
 		}
 	})
+	t.Run("home behind a link of root", func(t *testing.T) {
+		t.Parallel()
+		l := newLaptop(t, k, shell)
+		home, ok := strings.CutPrefix(l.home, "/private")
+		if !ok {
+			t.Skip("only macOS has /var as a link")
+		}
+		l.env["HOME"] = home
+		if out, err := l.install(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+	})
 	t.Run("only shasum", func(t *testing.T) {
 		t.Parallel()
 		l := newLaptop(t, k, shell)
@@ -561,6 +578,21 @@ func badInstalls(t *testing.T, k kit, shell string) {
 		return func(l *laptop) {
 			l.site.Files[asset] = providertest.Gzip(providertest.Tar(change(members())...))
 			l.site.Sum("v9.9.9")
+		}
+	}
+	regzip := func(change func([]byte) []byte) func(*laptop) {
+		return func(l *laptop) {
+			l.site.Files[asset] = change(bytes.Clone(l.site.Files[asset]))
+			l.site.Sum("v9.9.9")
+		}
+	}
+	retar := func(change func([]byte) []byte) func(*laptop) {
+		return regzip(func([]byte) []byte { return providertest.Gzip(change(providertest.Tar(members()...))) })
+	}
+	grow := func(i, size int) func([]providertest.Member) []providertest.Member {
+		return func(m []providertest.Member) []providertest.Member {
+			m[i].Body, m[i].Size = strings.Repeat("x", size), int64(size)
+			return m
 		}
 	}
 	redirect := func(suffix string, to ...string) func(*laptop) {
@@ -695,7 +727,25 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 			m[2].Header, m[2].Body = tar.Header{Name: "README.md", Typeflag: tar.TypeLink, Linkname: "LICENSE", Format: tar.FormatUSTAR}, ""
 			return m
 		}), "more than regular files", 5},
-		"empty binary": {pack(func([]providertest.Member) []providertest.Member { return providertest.ReleaseMembers(nil) }), "wrong size", 5},
+		"second gzip":         {regzip(func(raw []byte) []byte { return append(raw, raw...) }), "damaged", 5},
+		"empty gzip last":     {regzip(func(raw []byte) []byte { return append(raw, providertest.Gzip(nil)...) }), "damaged", 5},
+		"empty gzip first":    {regzip(func(raw []byte) []byte { return append(providertest.Gzip(nil), raw...) }), "damaged", 5},
+		"zero after the gzip": {regzip(func(raw []byte) []byte { return append(raw, 0) }), "damaged", 5},
+		"PAX": {pack(func(m []providertest.Member) []providertest.Member {
+			m[0].Format, m[0].PAXRecords = tar.FormatPAX, map[string]string{"comment": "x"}
+			return m
+		}), "unexpected files", 5},
+		"GNU":                {pack(func(m []providertest.Member) []providertest.Member { m[1].Format = tar.FormatGNU; return m }), "not a plain USTAR", 5},
+		"wrong header sum":   {retar(func(raw []byte) []byte { raw[265] ^= 1; return raw }), "not a plain USTAR", 5},
+		"text in the header": {retar(func(raw []byte) []byte { raw[20] ^= 'x'; raw[148+5]++; return raw }), "not a plain USTAR", 5},
+		"text after the tar": {retar(func(raw []byte) []byte { return append(raw, "x"...) }), "unexpected files", 5},
+		"second tar":         {retar(func(raw []byte) []byte { return append(raw, raw...) }), "unexpected files", 5},
+		"tar without an end": {retar(func(raw []byte) []byte { return raw[:len(raw)-1024] }), "damaged", 5},
+		"cut tar":            {retar(func(raw []byte) []byte { return raw[:700] }), "", 5},
+		"large licence":      {pack(grow(1, 1<<20+1)), "LICENSE in the archive has a wrong size", 5},
+		"large readme":       {pack(grow(2, 1<<20+1)), "README.md in the archive has a wrong size", 5},
+		"large binary":       {pack(grow(0, 64<<20+1)), "burst in the archive has a wrong size", 5},
+		"empty binary":       {pack(func([]providertest.Member) []providertest.Member { return providertest.ReleaseMembers(nil) }), "wrong size", 5},
 		"binary that can't run": {pack(func([]providertest.Member) []providertest.Member {
 			return providertest.ReleaseMembers([]byte("#!/nonexistent/loader\n"))
 		}), "doesn't run", 5},
@@ -715,6 +765,9 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 		"HOME with a line":    {func(l *laptop) { l.env["HOME"] = l.home + "\nx" }, "control character", 0},
 		"open to a group":     {func(l *laptop) { os.Chmod(l.bin(), 0o775) }, "your own directory", 0},
 		"open to all":         {func(l *laptop) { os.Chmod(l.bin(), 0o757) }, "your own directory", 0},
+		"open above":          {func(l *laptop) { os.Chmod(filepath.Dir(l.bin()), 0o777) }, "no other user may write to it", 0},
+		"group above":         {func(l *laptop) { os.Chmod(l.home, 0o775) }, "no other user may write to it", 0},
+		"own sticky above":    {func(l *laptop) { os.Chmod(l.home, 0o777|os.ModeSticky); l.chown(l.home) }, "no other user may write to it", 0},
 		"dir of another user": {func(l *laptop) { l.env["FAKE_UID"] = "4242" }, "your own directory", 0},
 	}
 	for _, tag := range append(hostileTags(), "") {
@@ -773,6 +826,83 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 			}
 		})
 	}
+	t.Run("symlink above", func(t *testing.T) {
+		t.Parallel()
+		l := newLaptop(t, k, shell)
+		link := filepath.Join(l.home, ".local")
+		os.RemoveAll(link)
+		os.Symlink(l.temp, link)
+		l.chown(link)
+		out, err := l.install()
+		if err == nil || !strings.Contains(out, link+" is a symlink") || l.calls() != 0 {
+			t.Errorf("%v %s", err, out)
+		}
+		if left, _ := os.ReadDir(l.temp); len(left) != 0 {
+			t.Errorf("wrote %v through the link", left)
+		}
+	})
+
+	// These change the place while the archive is on its way.
+	for name, tt := range map[string]struct {
+		change func(l *laptop, file string)
+		want   string
+	}{
+		"another burst": {func(l *laptop, file string) { os.Remove(file); l.old() }, "has changed during the download"},
+		"no burst":      {func(_ *laptop, file string) { os.Remove(file) }, "has changed during the download"},
+		"homebrew":      {func(_ *laptop, file string) { os.Remove(file); os.Symlink("../Cellar/burst/1.0.0/bin/burst", file) }, "run: brew upgrade burst"},
+		"open above":    {func(l *laptop, _ string) { os.Chmod(filepath.Dir(l.bin()), 0o777) }, "no other user may write to it"},
+		"a symlink": {func(l *laptop, _ string) {
+			os.Rename(l.bin(), l.bin()+"2")
+			os.Symlink(l.bin()+"2", l.bin())
+			l.chown(l.bin())
+		}, "is a symlink"},
+		"another directory": {func(l *laptop, _ string) {
+			os.Rename(l.bin(), l.bin()+"2")
+			os.Mkdir(l.bin(), 0o755)
+			l.chown(l.bin())
+			held, _ := os.ReadDir(l.bin() + "2")
+			for _, e := range held {
+				os.Rename(filepath.Join(l.bin()+"2", e.Name()), filepath.Join(l.bin(), e.Name()))
+			}
+		}, "has changed during the download"},
+	} {
+		t.Run("meanwhile "+name, func(t *testing.T) {
+			t.Parallel()
+			l := newLaptop(t, k, shell)
+			file := l.old()
+			l.site.Hook = func(_ http.ResponseWriter, r *http.Request) bool {
+				if strings.HasSuffix(r.URL.Path, "/1/"+asset) {
+					tt.change(l, file)
+				}
+				return false
+			}
+			out, err := l.install()
+			if err == nil || !strings.Contains(out, tt.want) || strings.Contains(out, "installed burst") {
+				t.Errorf("%v, want %q in %s", err, tt.want, out)
+			}
+			if raw, _ := os.ReadFile(file); bytes.Equal(raw, newBurst("linux_amd64")) {
+				t.Error("installed it all the same")
+			}
+			for _, f := range l.files() {
+				if strings.Contains(f, "/.burst.") {
+					t.Errorf("left %s", f)
+				}
+			}
+		})
+	}
+	t.Run("gzip bomb", func(t *testing.T) {
+		t.Parallel()
+		l := newLaptop(t, k, shell)
+		file := l.old()
+		whole := filepath.Join(filepath.Dir(l.temp), "whole")
+		l.tool("gzip", fmt.Sprintf(`dd if=/dev/zero bs=1048576 count=100 2>/dev/null && : >'%s'`, whole))
+		if out, err := l.install(); err == nil || !strings.Contains(out, "too large") || content(t, file) != oldBurst {
+			t.Errorf("%v %s", err, out)
+		}
+		if _, err := os.Stat(whole); err == nil {
+			t.Error("unpacked all 100 MiB, want a stop at the limit")
+		}
+	})
 	t.Run("directory is a symlink", func(t *testing.T) {
 		t.Parallel()
 		l := newLaptop(t, k, shell)

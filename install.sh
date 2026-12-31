@@ -8,7 +8,7 @@ set -eu
 umask 077
 LC_ALL=C
 export LC_ALL
-unset TAR_OPTIONS GZIP BZIP2 XZ_OPT CDPATH
+unset GZIP BZIP2 XZ_OPT CDPATH
 
 repo=https://github.com/serhii12/burst
 assets=https://release-assets.githubusercontent.com/github-production-release-asset/
@@ -71,23 +71,48 @@ platform() {
 	fi
 }
 
-# Picks the directory and refuses what it can't replace safely. No request was sent yet.
-destination() {
-	uid=$(id -u)
-	if [ "$uid" = 0 ]; then
-		dest=/usr/local/bin
-	else
-		case ${HOME:-} in
-		*[[:cntrl:]]*) die "HOME holds a control character" ;;
-		/*) ;;
-		*) die "HOME must be an absolute path" ;;
+# Follows $dest from / down to $real, by the rules of burst upgrade: only a link of root may pass,
+# and only a sticky directory of root may be open to others. It ends at the first missing part.
+follow() {
+	real='' rest=$dest hops=0
+	while :; do
+		safe=$(find "${real:-/}" -prune -type d \( -user 0 -o -user "$uid" \) \
+			\( ! -perm -020 ! -perm -002 -o -user 0 -perm -1000 \)) || die "can't look at ${real:-/}"
+		[ -n "$safe" ] || die "${real:-/} must be your own directory or one of root, and no other user may write to it"
+		while [ "${rest#/}" != "$rest" ]; do
+			rest=${rest#/}
+		done
+		[ -n "$rest" ] || break
+		part=${rest%%/*}
+		rest=${rest#"$part"}
+		case $part in
+		.) continue ;;
+		..)
+			real=${real%/*}
+			continue
+			;;
 		esac
-		case $HOME/ in
-		*/../*) die "HOME must not hold '..'" ;;
-		esac
-		dest=$HOME/.local/bin
-	fi
-	(umask 022 && mkdir -p "$dest") || die "can't create $dest"
+		if [ -L "$real/$part" ]; then
+			hops=$((hops + 1))
+			safe=$(find "$real/$part" -prune -type l -user 0) || die "can't look at $real/$part"
+			if [ -z "$safe" ] || [ "$hops" -gt 16 ]; then
+				die "$real/$part is a symlink, burst wants the real path"
+			fi
+			to=$(readlink "$real/$part") || die "can't read the link $real/$part"
+			case $to in
+			/*) real='' ;;
+			esac
+			rest=$to$rest
+			continue
+		fi
+		[ -e "$real/$part" ] || break
+		real=$real/$part
+	done
+}
+
+# Refuses a directory or an old burst that nobody can replace safely.
+inspect() {
+	follow
 	[ ! -L "$dest" ] || die "$dest is a symlink, burst wants a real directory"
 	safe=$(find "$dest" -prune -type d -user "$uid" ! -perm -020 ! -perm -002) || die "can't look at $dest"
 	[ -n "$safe" ] || die "$dest must be your own directory, and no other user may write to it"
@@ -103,6 +128,43 @@ destination() {
 		safe=$(find "$dest/burst" -prune -type f -user "$uid") || die "can't look at $dest/burst"
 		[ -n "$safe" ] || die "$dest/burst belongs to another user; refusing to replace"
 	fi
+}
+
+# Prints what tells this directory and this old burst from any other.
+identity() {
+	printf '%s\n' "$real"
+	where=$(ls -di "$dest") || return 1
+	where=${where#"${where%%[! ]*}"}
+	printf '%s\n' "${where%% *}"
+	if [ -e "$dest/burst" ]; then
+		ls -din "$dest/burst" || return 1
+	fi
+}
+
+# Picks the directory and remembers what is there. No request was sent yet.
+destination() {
+	uid=$(id -u)
+	if [ "$uid" = 0 ]; then
+		dest=/usr/local/bin
+	else
+		case ${HOME:-} in
+		*[[:cntrl:]]*) die "HOME holds a control character" ;;
+		/*) ;;
+		*) die "HOME must be an absolute path" ;;
+		esac
+		case $HOME/ in
+		*/../*) die "HOME must not hold '..'" ;;
+		esac
+		dest=$HOME/.local/bin
+	fi
+	follow # mkdir must not go through a place of somebody else
+	(umask 022 && mkdir -p "$dest") || die "can't create $dest"
+	inspect
+	# While the old file is open, no other file can get its inode number.
+	if [ -r "$dest/burst" ]; then
+		exec 3<"$dest/burst"
+	fi
+	seen=$(identity) || die "can't look at $dest"
 }
 
 # fetch_once <url> <header file> <body file> <max bytes> sets $status. It follows no redirect.
@@ -180,20 +242,83 @@ expected_digest() {
 	fi
 }
 
+# gzip reads many members as one and skips zeros at the end. burst upgrade wants exactly one member.
+one_member() {
+	claims=$(tail -c 4 "$1" | od -An -v -tu1 | awk 'NF { print $1 + 256 * ($2 + 256 * ($3 + 256 * $4)) }')
+	[ "$claims" = "$total" ] || return 1
+	# That number hides an empty member in front, so try each place where a second could start.
+	for end in $(tr 'ab\012' 'xyz' <"$1" | tr '\037\213\010' '\012ba' | tr -c 'ab\012' x |
+		awk '/^ba/ && at > 1 { print at - 1 } { at += length($0) + 1 }'); do
+		if head -c "$end" "$1" | gzip -dc >/dev/null 2>&1; then
+			return 1
+		fi
+	done
+}
+
+# member <name> <least> <most> wants a plain USTAR file at block $at. It sets $size and moves
+# $at behind the file.
+member() {
+	size=$(dd if="$stage/archive.tar" bs=512 skip="$at" count=1 2>/dev/null | od -An -v -tu1 | awk -v name="$1" '
+		function text(from, to,    s, ended) {
+			for (; from < to; from++) {
+				if (b[from] == 0) ended = 1
+				else if (ended) bad = 1
+				else s = s sprintf("%c", b[from])
+			}
+			return s
+		}
+		function number(from, to,    n) {
+			for (; from < to - 1; from++) {
+				if (b[from] < 48 || b[from] > 55) bad = 1
+				n = n * 8 + b[from] - 48
+			}
+			if (b[from] != 0) bad = 1
+			return n
+		}
+		BEGIN { n = 0 }
+		{ for (i = 1; i <= NF; i++) { b[n] = $i; sum += n >= 148 && n < 156 ? 32 : $i; if ($i > 127) bad = 1; n++ } }
+		END {
+			if (n != 512) { print "short"; exit }
+			if (text(0, 100) != name || text(345, 512) != "") { print "name"; exit }
+			if (b[156] != 48 || text(157, 257) != "") { print "kind"; exit }
+			number(100, 108); number(108, 116); number(116, 124); number(136, 148); number(329, 337); number(337, 345)
+			if (number(148, 155) != sum || b[155] != 32 || text(257, 263) != "ustar" || b[263] != 48 || b[264] != 48) bad = 1
+			size = number(124, 136)
+			print bad ? "format" : size
+		}')
+	case $size in
+	name) die "the archive holds unexpected files, nothing was installed" ;;
+	kind) die "the archive holds more than regular files, nothing was installed" ;;
+	format) die "the archive is not a plain USTAR file, nothing was installed" ;;
+	'' | *[!0-9]*) die "the archive is damaged, nothing was installed" ;;
+	esac
+	{ [ "$size" -ge "$2" ] && [ "$size" -le "$3" ]; } || die "$1 in the archive has a wrong size, nothing was installed"
+	at=$((at + 1 + (size + 511) / 512))
+}
+
+# Takes only the format that package.sh writes, like burst upgrade.
 unpack() {
-	gzip -dc <"$stage/$asset" >"$stage/archive.tar" || die "the archive is damaged, nothing was installed"
-	[ "$(size_of "$stage/archive.tar")" -le 70254592 ] || die "the archive is too large, nothing was installed"
-	names=$(tar -tf "$stage/archive.tar") || die "the archive is damaged, nothing was installed"
-	[ "$names" = "burst
-LICENSE
-README.md" ] || die "the archive holds unexpected files, nothing was installed"
-	tar -tvf "$stage/archive.tar" >"$stage/listing" || die "the archive is damaged, nothing was installed"
-	awk '!/^-/ || / -> / || / link to / { bad = 1 } END { exit (bad || NR != 3) }' "$stage/listing" ||
-		die "the archive holds more than regular files, nothing was installed"
-	# To stdout, so that no name from the archive ever becomes a path here.
-	tar -xOf "$stage/archive.tar" burst >"$stage/burst" || die "the archive is damaged, nothing was installed"
-	size=$(size_of "$stage/burst")
-	{ [ "$size" -ge 1 ] && [ "$size" -le 67108864 ]; } || die "the binary has a wrong size, nothing was installed"
+	# head ends a gzip bomb one byte after the limit. sh doesn't tell how the left of a pipe ended.
+	{ gzip -dc <"$stage/$asset" || : >"$stage/broken"; } | head -c 70254593 >"$stage/archive.tar" ||
+		die "can't write to $dest, nothing was installed"
+	total=$(size_of "$stage/archive.tar")
+	[ "$total" -le 70254592 ] || die "the archive is too large, nothing was installed"
+	if [ -e "$stage/broken" ] || ! one_member "$stage/$asset"; then
+		die "the archive is damaged, nothing was installed"
+	fi
+
+	at=0
+	member burst 1 67108864
+	length=$size
+	member LICENSE 0 1048576
+	member README.md 0 1048576
+	# Two empty blocks end a tar, and only more of them may follow.
+	[ "$total" -ge $((at * 512 + 1024)) ] || die "the archive is damaged, nothing was installed"
+	more=$(tail -c +$((at * 512 + 1)) "$stage/archive.tar" | tr -d '\000' | wc -c | tr -d ' ')
+	[ "$more" = 0 ] || die "the archive holds unexpected files, nothing was installed"
+
+	tail -c +513 "$stage/archive.tar" | head -c "$length" >"$stage/burst" || die "can't write to $dest, nothing was installed"
+	[ "$(size_of "$stage/burst")" = "$length" ] || die "the archive is damaged, nothing was installed"
 	chmod 0755 "$stage/burst"
 }
 
@@ -219,7 +344,7 @@ hint() {
 }
 
 main() {
-	need curl gzip tar mktemp awk grep find id uname chmod mkdir mv rm tr wc
+	need curl gzip mktemp awk grep find head tail dd od ls id uname chmod mkdir mv readlink rm tr wc
 	tag=${BURST_VERSION:-}
 	if [ -n "${BURST_VERSION+set}" ]; then
 		valid_tag "$tag" || die "BURST_VERSION must look like v1.2.3"
@@ -242,6 +367,10 @@ main() {
 
 	unpack
 	version=$("$stage/burst" version </dev/null) || die "the new binary doesn't run on this machine, nothing was installed"
+	# The download took a while, so look at the directory and the old burst once more.
+	inspect
+	now=$(identity) || die "can't look at $dest"
+	[ "$now" = "$seen" ] || die "$dest has changed during the download, nothing was installed"
 	mv -f "$stage/burst" "$dest/burst"
 	echo "installed $version at $dest/burst"
 	hint
