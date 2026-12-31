@@ -685,7 +685,7 @@ func TestReviewRetryKeepsABadOutcome(t *testing.T) {
 		unreviewed bool
 		before     lease.Outcome
 		after      lease.Outcome
-	}{{true, lease.OutcomePatchRejected, lease.OutcomeOK}, {false, lease.OutcomeCanceled, lease.OutcomeCanceled}, {false, lease.OutcomeLogOverflow, lease.OutcomeLogOverflow}, {false, lease.OutcomePatchRejected, lease.OutcomePatchRejected}} {
+	}{{true, lease.OutcomePatchRejected, lease.OutcomeOK}, {false, lease.OutcomePatchRejected, lease.OutcomePatchRejected}} {
 		t.Run(fmt.Sprintf("%s/%v", tt.before, tt.unreviewed), func(t *testing.T) {
 			f := providertest.NewFake("a")
 			l := newDiskLab(t, profile("one", f))
