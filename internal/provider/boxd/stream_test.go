@@ -217,7 +217,7 @@ func TestAColdCollectAsksForVariables(t *testing.T) {
 			kind provider.FaultKind
 			code string
 		}{
-			"a variable of the org":  {vars: map[string][]node{testOrg + "/env": {{"name": "A", "value": hidden}}}, kind: provider.FaultConfig, code: "ambient_vars"},
+			"a variable of the org":  {vars: map[string][]node{"burst-ci/env": {{"name": "A", "value": hidden}}}, kind: provider.FaultConfig, code: "ambient_vars"},
 			"a secret of the person": {vars: map[string][]node{"/secret": {{"name": "A"}}}, kind: provider.FaultConfig, code: "ambient_vars"},
 			"nobody may look":        {over: func(request) *answer { return c.refuse(7, hidden, "") }, kind: provider.FaultConfig, code: "permission_denied"},
 		} {

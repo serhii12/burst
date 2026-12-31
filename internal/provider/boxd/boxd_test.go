@@ -336,8 +336,8 @@ func TestPreflightGate(t *testing.T) {
 		"a small plan":                {cloud: limits(0, 2), ok: true, warns: 1, last: "GetOrgMachineLimit"},
 		"another org":                 {cloud: none, config: func(c *Config) { c.Account.AccountID = "nobody" }, kind: provider.FaultConfig, last: "ListOrgs"},
 		"the name of an org":          {cloud: none, config: func(c *Config) { c.Account.AccountID = "burst-ci" }, kind: provider.FaultConfig, last: "ListOrgs"},
-		"a variable of the org":       {cloud: func(c *cluster) { c.vars[org+"/env"] = secret }, kind: provider.FaultConfig, code: "ambient_vars", last: "ListVars"},
-		"a secret of the org":         {cloud: func(c *cluster) { c.vars[org+"/secret"] = secret }, kind: provider.FaultConfig, code: "ambient_vars", last: "ListVars"},
+		"a variable of the org":       {cloud: func(c *cluster) { c.vars["burst-ci/env"] = secret }, kind: provider.FaultConfig, code: "ambient_vars", last: "ListVars"},
+		"a secret of the org":         {cloud: func(c *cluster) { c.vars["burst-ci/secret"] = secret }, kind: provider.FaultConfig, code: "ambient_vars", last: "ListVars"},
 		"a variable of the person":    {cloud: func(c *cluster) { c.vars["/env"] = secret }, kind: provider.FaultConfig, code: "ambient_vars", last: "ListVars"},
 		"a secret of the person":      {cloud: func(c *cluster) { c.vars["/secret"] = []node{{}} }, kind: provider.FaultConfig, code: "ambient_vars", last: "ListVars"},
 		"variables that nobody shows": {cloud: refuses("ListVars", 7), kind: provider.FaultConfig, code: "permission_denied", last: "ListVars"},
@@ -385,7 +385,7 @@ func TestPreflightGate(t *testing.T) {
 					vars = append(vars, fmt.Sprint(r.in["org"], "/", r.in["kind"]))
 				}
 			}
-			if strings.Join(order, " ") != both || !slices.Equal(vars, []string{org + "/env", org + "/secret", "<nil>/env", "<nil>/secret"}) {
+			if strings.Join(order, " ") != both || !slices.Equal(vars, []string{"burst-ci/env", "burst-ci/secret", "<nil>/env", "<nil>/secret"}) {
 				t.Errorf("%s: asked %v, vars %v", name, order, vars)
 			}
 			if info.PaidPlan != tt.paid || len(info.Warnings) != tt.warns || len(info.Balance) != 1 || info.VerifiedID != org || !strings.Contains(info.Warnings[tt.warns-1], "experimental") {

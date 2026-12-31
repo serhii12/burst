@@ -63,7 +63,8 @@ type Adapter struct {
 	host   string // of BaseURL. Every region has to live below it
 	base   lane
 	dir    atomic.Pointer[directory]
-	noVars atomic.Bool // the org and the person had no variables at the last look
+	slug   atomic.Pointer[string] // org slug from ListOrgs; ListVars requires slug, not org ID
+	noVars atomic.Bool            // the org and the person had no variables at the last look
 }
 
 // New checks the config. It makes no request.
@@ -177,7 +178,9 @@ func (a *Adapter) member(ctx context.Context, e errand) error {
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(r.orgs, func(o orgRow) bool { return o.id == id }) {
+	if i := slices.IndexFunc(r.orgs, func(o orgRow) bool { return o.id == id }); i >= 0 {
+		s := cmp.Or(r.orgs[i].slug, id)
+		a.slug.Store(&s)
 		return nil
 	}
 	f := provider.Reject(provider.FaultConfig, name, e.op, "the key can't see org %q, compare account_id with the IDs of your orgs", id)
@@ -198,7 +201,14 @@ func (a *Adapter) checkVars(ctx context.Context, e errand) error {
 }
 
 func (a *Adapter) askVars(ctx context.Context, e errand) error {
-	for _, org := range []string{a.c.Account.AccountID, ""} {
+	slug := a.slug.Load()
+	if slug == nil {
+		if err := a.member(ctx, e); err != nil {
+			return err
+		}
+		slug = a.slug.Load()
+	}
+	for _, org := range []string{*slug, ""} {
 		for _, kind := range []string{"env", "secret"} {
 			n, err := unary(ctx, a, call{errand: e, method: listVars, lane: a.base, message: encodeVarsRequest(org, kind), replay: true}, decodeVars)
 			if err != nil {

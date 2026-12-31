@@ -320,6 +320,9 @@ func (c *cluster) answer(ctx context.Context, r request) *answer {
 	case "ListOrgs":
 		return c.good("ListOrgsResponse", node{"orgs": []node{{"id": "other", "name": "Other", "slug": "other"}, {"id": testOrg, "name": "Burst", "slug": "burst-ci"}}, "default_org_id": "other"})
 	case "ListVars":
+		if o := text("org"); o != "" && o != "burst-ci" {
+			return c.refuse(5, "org not found: "+o, "")
+		}
 		return c.good("VarListReply", node{"vars": c.vars[text("org")+"/"+text("kind")]})
 	}
 	if org := text("org") + text("org_id"); org != "" && org != testOrg {
