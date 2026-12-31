@@ -60,7 +60,7 @@ func find(s *lease.Store, id string) (lease.Lease, error) {
 func (a *app) status(ctx context.Context, args []string) (int, error) {
 	f := a.flags("status")
 	wave := f.String("wave", "", "only this wave")
-	pos, _, err := parse(f, args)
+	pos, _, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
@@ -75,6 +75,7 @@ func (a *app) status(ctx context.Context, args []string) (int, error) {
 	if a.json {
 		for _, l := range leases {
 			line(a, l)
+			a.closed = true
 		}
 		return engine.ExitOK, err
 	}
@@ -97,7 +98,7 @@ func (a *app) cancel(ctx context.Context, args []string) (int, error) {
 	f := a.flags("cancel")
 	wave := f.String("wave", "", "every job of this wave")
 	all := f.Bool("all", false, "every job")
-	pos, _, err := parse(f, args)
+	pos, _, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
@@ -159,15 +160,15 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	f := a.flags("collect")
 	wait := f.Bool("wait", false, "wait for a process that still holds the lease")
 	out := f.String("out", "", "copy the results into this directory")
-	pos, _, err := parse(f, args)
+	pos, _, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
 	if len(pos) != 1 {
 		return 0, badUsage("want: burst collect LEASE [--wait] [--out DIR]")
 	}
-	if err := a.policy.checkPath(ctx, "--out", *out); err != nil {
-		return 0, &usageError{err}
+	if err := a.allowed(ctx, "--out", *out); err != nil {
+		return 0, err
 	}
 	rd, err := a.start(ctx, provider.SizeUnset, runsJobs)
 	if err != nil {
@@ -252,7 +253,7 @@ func (a *app) apply(ctx context.Context, args []string) (int, error) {
 	threeWay := f.Bool("3way", false, "merge when your tree has moved on")
 	repo := f.String("repo", "", "working tree, by default the one that the job started from")
 	f.Var(&allow, "allow-path", "accept this exact protected path (repeat)")
-	pos, _, err := parse(f, args)
+	pos, _, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
@@ -275,7 +276,7 @@ func (a *app) apply(ctx context.Context, args []string) (int, error) {
 	}
 	dir, err := a.repo(ctx, *repo)
 	if err != nil {
-		return 0, &usageError{err}
+		return 0, badExport(err)
 	}
 	src, err := waveSource(ctx, s, l)
 	if err != nil {
@@ -294,6 +295,7 @@ func (a *app) apply(ctx context.Context, args []string) (int, error) {
 	})
 	if a.json {
 		line(a, verdict)
+		a.closed = true
 	} else {
 		for _, x := range verdict.Findings {
 			hint := ""
@@ -319,7 +321,7 @@ func (a *app) reap(ctx context.Context, args []string) (int, error) {
 	dry := f.Bool("dry-run", false, "delete nothing")
 	stateless := f.Bool("stateless", false, "settle no local lease, for a host that runs no jobs")
 	quiet := f.Bool("quiet", false, "print only problems")
-	if pos, _, err := parse(f, args); err != nil {
+	if pos, _, err := a.parse(ctx, f, args); err != nil {
 		return 0, err
 	} else if len(pos) > 0 {
 		return 0, badUsage("reap takes no argument")
@@ -339,6 +341,7 @@ func (a *app) reap(ctx context.Context, args []string) (int, error) {
 	code := rep.ExitCode()
 	if a.json {
 		line(a, rep)
+		a.closed = true
 	} else {
 		if rep.Busy && !*quiet {
 			a.errorf("another reap is running")
@@ -367,7 +370,7 @@ func (a *app) prune(ctx context.Context, args []string) (int, error) {
 	older := span(14 * 24 * time.Hour)
 	f := a.flags("prune")
 	f.Var(&older, "older", "age of the finished leases to remove")
-	if pos, _, err := parse(f, args); err != nil {
+	if pos, _, err := a.parse(ctx, f, args); err != nil {
 		return 0, err
 	} else if len(pos) > 0 {
 		return 0, badUsage("prune takes no argument")

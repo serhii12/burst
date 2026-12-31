@@ -66,7 +66,7 @@ func (a *app) run(ctx context.Context, args []string) (int, error) {
 	f := a.flags("run")
 	j.register(f)
 	name := f.String("name", "", "name of the job in the output")
-	pos, cmd, err := parse(f, args)
+	pos, cmd, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
@@ -86,7 +86,7 @@ func (a *app) wave(ctx context.Context, args []string) (int, error) {
 	parallel := f.Int("parallel", 0, "sandboxes at once")
 	file := f.String("jobs", "", "file with one JSON job per line, - for stdin")
 	shards := f.Int("shards", 0, "run CMD this many times, {i} is 1 to M and {n} is M")
-	pos, cmd, err := parse(f, args)
+	pos, cmd, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
@@ -125,7 +125,7 @@ type jobLine struct {
 func (a *app) readJobs(ctx context.Context, name string, base engine.Task) ([]engine.Task, error) {
 	in := a.Stdin
 	if name != "-" {
-		if err := a.policy.checkPath(ctx, "--jobs", name); err != nil {
+		if err := a.allowed(ctx, "--jobs", name); err != nil {
 			return nil, err
 		}
 		f, err := os.Open(name)
@@ -188,7 +188,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		return 0, err
 	}
 	if rd.partial != nil {
-		return 0, &usageError{rd.partial}
+		return 0, badConfig(rd.partial)
 	}
 	all, ttl, err := a.plan(ctx, j, rd, tasks)
 	if err != nil {
@@ -206,11 +206,11 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	}
 	repo, err := a.repo(ctx, j.repo)
 	if err != nil {
-		return 0, &usageError{err}
+		return 0, badExport(err)
 	}
 	for _, p := range j.include {
-		if err := a.policy.checkPath(ctx, "--include", filepath.Join(repo, p)); err != nil {
-			return 0, &usageError{err}
+		if err := a.allowed(ctx, "--include", filepath.Join(repo, p)); err != nil {
+			return 0, err
 		}
 	}
 	src, unlock, err := a.export(ctx, repo, j, rd)
@@ -218,7 +218,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		if ctx.Err() != nil {
 			return engine.ExitInterrupted, err
 		}
-		return 0, &usageError{err}
+		return 0, badExport(err)
 	}
 	defer unlock()
 	if err := rd.engine.Check(w.Profiles, ttl, src.Manifest.Bytes); err != nil {
@@ -331,7 +331,7 @@ func (a *app) checkTask(t engine.Task, ttl time.Duration, keys secrets) error {
 // envFile reads job variables. A key made for the job is fine. A provider key
 // of this machine or a personal login token is not.
 func (a *app) envFile(ctx context.Context, name string, keys secrets) ([]guest.EnvVar, error) {
-	if err := a.policy.checkPath(ctx, "--env-file", name); err != nil {
+	if err := a.allowed(ctx, "--env-file", name); err != nil {
 		return nil, err
 	}
 	f, err := os.Open(name)
@@ -372,7 +372,7 @@ func (a *app) repo(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := a.policy.checkPath(ctx, "--repo", abs); err != nil {
+	if err := a.allowed(ctx, "--repo", abs); err != nil {
 		return "", err
 	}
 	top, err := source.TopLevel(ctx, abs)
@@ -388,7 +388,7 @@ func (a *app) repo(ctx context.Context, dir string) (string, error) {
 		return "", err
 	}
 	for what, p := range map[string]string{"repo": top, "Git directory": strings.TrimSuffix(string(common), "\n")} {
-		if err := a.policy.checkPath(ctx, what, p); err != nil {
+		if err := a.allowed(ctx, what, p); err != nil {
 			return "", err
 		}
 	}
@@ -460,6 +460,7 @@ func (a *app) summary(wave string, results []engine.Result, code int) {
 	}
 	if a.json {
 		line(a, doneLine{"done", wave, code})
+		a.closed = true
 	} else if debt {
 		a.errorf("a sandbox may still exist and cost money. Run: burst reap")
 	}

@@ -24,6 +24,7 @@ import (
 	"github.com/serhii12/burst/internal/lease"
 	"github.com/serhii12/burst/internal/patch"
 	"github.com/serhii12/burst/internal/provider"
+	"github.com/serhii12/burst/internal/release"
 )
 
 // Env is the outside world of one command.
@@ -40,6 +41,9 @@ type Env struct {
 	policyUID  uint32
 	build      builder
 	date       func(ctx context.Context, cloud string) (time.Time, error) // the clock of a cloud
+	release    func() *release.Client                                     // called only by version --check and upgrade
+	exe        func() (string, error)
+	releaseTag string // instead of the stamp of a release
 }
 
 type app struct {
@@ -47,6 +51,7 @@ type app struct {
 	policy hostPolicy
 	config string // --config
 	json   bool
+	closed bool // a result is on stdout, so an error record would contradict it
 
 	mu sync.Mutex // guards the two writers
 }
@@ -65,7 +70,8 @@ const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up
   burst init                               make the config and the reap key
   burst prune   [--older 14d]              remove finished leases
   burst print   cron | cron-reaper | launchd | systemd | config-example | reaper-config
-  burst version
+  burst version [--check]                  this version, and with --check the latest
+  burst upgrade                            replace this binary with the latest release
 
 Run "burst COMMAND -h" for the flags.
 
@@ -98,6 +104,12 @@ func Main(ctx context.Context, env Env) int {
 	if env.date == nil {
 		env.date = cloudDate
 	}
+	if env.release == nil {
+		env.release = func() *release.Client { return release.New(release.Options{UserAgent: userAgent()}) }
+	}
+	if env.exe == nil {
+		env.exe = os.Executable
+	}
 	a := &app{Env: env}
 	if len(env.Args) == 0 || env.Args[0] == "help" || env.Args[0] == "-h" || env.Args[0] == "--help" {
 		fmt.Fprint(a.Stdout, usage)
@@ -109,33 +121,19 @@ func Main(ctx context.Context, env Env) int {
 	name, args := env.Args[0], env.Args[1:]
 	commands := map[string]func(context.Context, []string) (int, error){
 		"run": a.run, "wave": a.wave, "status": a.status, "cancel": a.cancel, "collect": a.collect, "apply": a.apply,
-		"reap": a.reap, "doctor": a.doctor, "init": a.init, "prune": a.prune, "print": a.print, "version": a.version,
+		"reap": a.reap, "doctor": a.doctor, "init": a.init, "prune": a.prune, "print": a.print, "version": a.version, "upgrade": a.upgrade,
 	}
 	cmd, ok := commands[name]
 	if !ok {
-		a.errorf("unknown command %q, run: burst help", name)
-		return engine.ExitUsage
-	}
-	if name != "print" && name != "version" {
-		var err error
-		if a.policy, err = loadPolicy(ctx, a.policyPath, a.policyUID); err == nil {
-			err = a.policy.checkUser(os.Geteuid())
-		}
-		if err != nil {
-			a.errorf("%v", err)
-			return engine.ExitUsage
-		}
+		a.json = wantsJSON(nil, args)
+		return a.fail(name, 0, &usageError{&codedError{code: "unknown_command", next: "burst help", err: fmt.Errorf("unknown command %q, run: burst help", name)}})
 	}
 	code, err := cmd(ctx, args)
 	if errors.Is(err, flag.ErrHelp) {
 		return engine.ExitOK
 	}
 	if err != nil {
-		a.errorf("%v", err)
-		if _, ok := errors.AsType[*usageError](err); ok {
-			return engine.ExitUsage
-		}
-		return max(code, engine.ExitJobFailed)
+		return a.fail(name, code, err)
 	}
 	return code
 }
@@ -154,14 +152,14 @@ func (a *app) printf(format string, args ...any) {
 
 // record is everything that --json can print.
 type record interface {
-	check | doneLine | resultLine | engine.Event | engine.ReapReport | lease.Lease | patch.Verdict
+	check | doneLine | resultLine | errorLine | versionLine | engine.Event | engine.ReapReport | lease.Lease | patch.Verdict
 }
 
 // line writes one NDJSON record.
 func line[T record](a *app, v T) {
 	raw, err := json.Marshal(v)
 	if err != nil {
-		raw = []byte(`{"event":"error"}`)
+		raw = []byte(`{"event":"error","exit":1,"code":"error","message":"a record can't be written as JSON"}`)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -170,10 +168,8 @@ func line[T record](a *app, v T) {
 
 // flags starts a flag set with the flags of every command.
 func (a *app) flags(name string) *flag.FlagSet {
-	f := flag.NewFlagSet("burst "+name, flag.ContinueOnError)
-	f.SetOutput(a.Stderr)
+	f := a.bare(name)
 	f.StringVar(&a.config, "config", a.configPath(), "config file")
-	f.BoolVar(&a.json, "json", false, "print JSON")
 	return f
 }
 
@@ -244,20 +240,20 @@ func (a *app) stateDir(c config) string {
 func (a *app) load(ctx context.Context, u use) (config, *lease.Store, error) {
 	path, err := filepath.Abs(a.config)
 	if err != nil {
-		return config{}, nil, &usageError{err}
+		return config{}, nil, badConfig(err)
 	}
 	c, err := loadConfig(path, u)
 	if err != nil {
-		return c, nil, &usageError{err}
+		return c, nil, badConfig(err)
 	}
 	for what, p := range map[string]string{"patch_dir": c.PatchDir, "state_dir": a.stateDir(c)} {
-		if err := a.policy.checkPath(ctx, what, p); err != nil {
-			return c, nil, &usageError{err}
+		if err := a.allowed(ctx, what, p); err != nil {
+			return c, nil, err
 		}
 	}
 	s, err := lease.Open(a.stateDir(c))
 	if err != nil {
-		return c, nil, &usageError{err}
+		return c, nil, badConfig(err)
 	}
 	return c, s, nil
 }
@@ -285,7 +281,7 @@ func (a *app) start(ctx context.Context, size provider.Size, u use) (ready, erro
 func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) (ready, error) {
 	keys, ring, partial, err := c.loadSecrets()
 	if err != nil {
-		return ready{}, &usageError{err}
+		return ready{}, badConfig(err)
 	}
 	agent := userAgent()
 	profiles, err := c.profiles(keys, size, agent, a.build)
@@ -330,11 +326,6 @@ func (a *app) event(e engine.Event) {
 		}
 	}
 	fmt.Fprintln(a.Stderr)
-}
-
-func (a *app) version(context.Context, []string) (int, error) {
-	a.printf("burst %s\n", buildVersion())
-	return engine.ExitOK, nil
 }
 
 // buildVersion trusts the stamp of a release first, then what the go command knows.
