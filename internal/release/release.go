@@ -203,10 +203,11 @@ func (c *Client) Upgrade(ctx context.Context, req Request) (Report, error) {
 	case !req.OfficialBuild:
 		return rep, ErrDevBuild
 	}
-	target, err := fsx.CheckExecutableTarget(req.Exe)
+	target, err := fsx.OpenExecutable(req.Exe)
 	if err != nil {
 		return rep, fmt.Errorf("%w: %w", ErrTarget, err)
 	}
+	defer target.Close()
 	rep.Path = target.Path
 	if life, err = life.after(eventAllowed); err != nil {
 		return rep, err
@@ -230,7 +231,7 @@ func (c *Client) Upgrade(ctx context.Context, req Request) (Report, error) {
 	if life, err = life.after(eventVerified); err != nil {
 		return rep, err
 	}
-	committed, unsynced, err := fsx.ReplaceExecutable(ctx, rep.Path, bytes.NewReader(binary), int64(len(binary)))
+	committed, unsynced, err := target.Replace(ctx, bytes.NewReader(binary), int64(len(binary)))
 	return settle(ctx, rep, life, committed, unsynced, err)
 }
 

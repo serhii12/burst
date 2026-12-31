@@ -194,6 +194,24 @@ func TestUpgrade(t *testing.T) {
 			t.Errorf("the old binary is now %q", raw)
 		}
 	})
+	t.Run("swapped during the download", func(t *testing.T) {
+		m := newMachine(t)
+		const other = "from somebody else"
+		m.site.Hook = func(_ http.ResponseWriter, r *http.Request) bool {
+			if strings.HasSuffix(r.URL.Path, "/1/"+asset) {
+				os.Remove(m.exe)
+				os.WriteFile(m.exe, []byte(other), 0o755)
+			}
+			return false
+		}
+		rep, err := m.upgrade(t.Context())
+		if raw, _ := os.ReadFile(m.exe); !errors.Is(err, ErrTarget) || rep.Changed || string(raw) != other {
+			t.Errorf("%+v %v, and the binary is now %q", rep, err, raw)
+		}
+		if left, _ := os.ReadDir(filepath.Dir(m.exe)); len(left) != 1 {
+			t.Errorf("left %v", left)
+		}
+	})
 	t.Run("server of a test", func(t *testing.T) {
 		m := newMachine(t)
 		origin := "https://" + m.site.Addr

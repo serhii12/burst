@@ -25,20 +25,31 @@ const (
 	mayWrite       = 2 // W_OK of access(2)
 )
 
-// TargetInfo describes an executable that this user can replace safely.
-type TargetInfo struct {
+// Executable is one file that this user can replace safely. It stays open until Close, because
+// the kernel could give the inode number of a deleted file to another one.
+type Executable struct {
 	Path string // absolute, and free of symlinks
+	file *os.File
+	was  fs.FileInfo
 }
 
-// CheckExecutableTarget accepts path only when nobody else could change what a replacement
-// does: its directory, its owner, its links and its file system all have to fit.
-func CheckExecutableTarget(path string) (TargetInfo, error) {
+// OpenExecutable accepts path only when nobody else could change what a replacement does:
+// its directory, its owner, its links and its file system all have to fit.
+func OpenExecutable(path string) (*Executable, error) {
 	f, real, err := openTarget(path)
 	if err != nil {
-		return TargetInfo{}, err
+		return nil, err
 	}
-	return TargetInfo{Path: real}, f.Close()
+	was, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("stat %s: %w", real, err)
+	}
+	return &Executable{Path: real, file: f, was: was}, nil
 }
+
+// Close forgets the file. It changes nothing on the disk.
+func (e *Executable) Close() error { return e.file.Close() }
 
 func openTarget(path string) (*os.File, string, error) {
 	abs, err := filepath.Abs(path)
@@ -129,10 +140,10 @@ func owner(f *os.File, name string) (fs.FileInfo, *syscall.Stat_t, error) {
 	return info, st, nil
 }
 
-// ReplaceExecutable puts exactly wantBytes from r in the place of path. Before the rename every
-// error leaves the old file as it was. After it, committed is true and only durabilityErr can be set.
-func ReplaceExecutable(ctx context.Context, path string, r io.Reader, wantBytes int64) (committed bool, durabilityErr, err error) {
-	old, real, err := openTarget(path)
+// Replace puts exactly wantBytes from r in the place of the file that was opened, never of another.
+// Before the rename every error changes nothing. After it, committed is true and only durabilityErr can be set.
+func (e *Executable) Replace(ctx context.Context, r io.Reader, wantBytes int64) (committed bool, durabilityErr, err error) {
+	old, real, err := openTarget(e.Path)
 	if err != nil {
 		return false, nil, err
 	}
@@ -145,16 +156,17 @@ func ReplaceExecutable(ctx context.Context, path string, r io.Reader, wantBytes 
 		return false, nil, ErrBusy
 	}
 	defer heldLock(old).Unlock()
-	was, err := old.Stat()
-	if err != nil {
+	if now, err := old.Stat(); err != nil {
 		return false, nil, fmt.Errorf("stat %s: %w", real, err)
+	} else if !os.SameFile(e.was, now) {
+		return false, nil, replacedMeanwhile(real)
 	}
 	dir := filepath.Dir(real)
 	tmp := filepath.Join(dir, "."+executableName+"."+randomHex(8)+".tmp")
 	if err := stageProgram(ctx, tmp, r, wantBytes); err != nil {
 		return false, nil, err
 	}
-	if err := swap(ctx, tmp, real, was); err != nil {
+	if err := swap(ctx, tmp, real, e.was); err != nil {
 		os.Remove(tmp)
 		return false, nil, err
 	}
@@ -192,7 +204,7 @@ func stageProgram(ctx context.Context, tmp string, r io.Reader, wantBytes int64)
 	return nil
 }
 
-// swap is one rename in one directory, and only while real is still the file that was locked.
+// swap is one rename in one directory, and only while real is still the file that was opened.
 func swap(ctx context.Context, tmp, real string, was fs.FileInfo) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -202,10 +214,14 @@ func swap(ctx context.Context, tmp, real string, was fs.FileInfo) error {
 		return fmt.Errorf("check %s: %w", real, err)
 	}
 	if !os.SameFile(was, now) {
-		return fmt.Errorf("%s was replaced by somebody else in the meantime", real)
+		return replacedMeanwhile(real)
 	}
 	if err := os.Rename(tmp, real); err != nil {
 		return fmt.Errorf("replace %s: %w", real, err)
 	}
 	return nil
+}
+
+func replacedMeanwhile(real string) error {
+	return fmt.Errorf("%s was replaced by somebody else in the meantime", real)
 }

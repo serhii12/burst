@@ -94,18 +94,22 @@ func TestExecutableTarget(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			file := tt.spoil(t, installed(t))
-			got, err := CheckExecutableTarget(file)
+			got, err := OpenExecutable(file)
 			if tt.want == "" {
-				if real, _ := filepath.EvalSymlinks(file); err != nil || got.Path != real {
-					t.Errorf("%+v %v", got, err)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer got.Close()
+				if real, _ := filepath.EvalSymlinks(file); got.Path != real {
+					t.Errorf("path %s, want %s", got.Path, real)
 				}
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("err = %v, want %q", err, tt.want)
 			}
-			if ok, _, err := ReplaceExecutable(t.Context(), file, strings.NewReader("new"), 3); ok || err == nil {
-				t.Error("replaced it all the same")
+			if got != nil {
+				t.Error("opened it all the same")
 			}
 		})
 	}
@@ -116,17 +120,27 @@ func TestExecutableTarget(t *testing.T) {
 		file := installed(t)
 		os.Chmod(filepath.Dir(file), 0o555)
 		defer os.Chmod(filepath.Dir(file), 0o755)
-		if _, err := CheckExecutableTarget(file); err == nil || !strings.Contains(err.Error(), "can't write") {
+		if _, err := OpenExecutable(file); err == nil || !strings.Contains(err.Error(), "can't write") {
 			t.Errorf("err = %v", err)
 		}
 	})
+}
+
+// replace opens and replaces in one go, as if the download took no time.
+func replace(ctx context.Context, file string, r io.Reader, size int64) (bool, error, error) {
+	e, err := OpenExecutable(file)
+	if err != nil {
+		return false, nil, err
+	}
+	defer e.Close()
+	return e.Replace(ctx, r, size)
 }
 
 func TestReplaceExecutable(t *testing.T) {
 	const fresh = "new program"
 	file := installed(t)
 	os.Chmod(file, 0o700)
-	ok, unsynced, err := ReplaceExecutable(t.Context(), file, strings.NewReader(fresh), int64(len(fresh)))
+	ok, unsynced, err := replace(t.Context(), file, strings.NewReader(fresh), int64(len(fresh)))
 	info, _ := os.Stat(file)
 	if raw, _ := os.ReadFile(file); !ok || unsynced != nil || err != nil || string(raw) != fresh || info.Mode() != 0o755 {
 		t.Errorf("%v %v %v %v %q", ok, unsynced, err, info.Mode(), raw)
@@ -154,7 +168,7 @@ func TestReplaceExecutable(t *testing.T) {
 		if name == "canceled" {
 			ctx = stopped
 		}
-		if ok, _, err := ReplaceExecutable(ctx, file, tt.r, tt.size); ok || err == nil || !strings.Contains(err.Error(), tt.want) {
+		if ok, _, err := replace(ctx, file, tt.r, tt.size); ok || err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: %v %v", name, ok, err)
 		}
 		untouched(t, file)
@@ -166,7 +180,22 @@ func TestReplaceExecutable(t *testing.T) {
 			os.WriteFile(file+".other", []byte("from somebody else"), 0o755)
 			os.Rename(file+".other", file)
 		}
-		ok, _, err := ReplaceExecutable(t.Context(), file, during(other), size)
+		ok, _, err := replace(t.Context(), file, during(other), size)
+		if raw, _ := os.ReadFile(file); ok || err == nil || !strings.Contains(err.Error(), "somebody else") || string(raw) != "from somebody else" {
+			t.Errorf("%v %v %q", ok, err, raw)
+		}
+		alone(t, file)
+	})
+	t.Run("swapped before the replacement starts", func(t *testing.T) {
+		file := installed(t)
+		e, err := OpenExecutable(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		os.Remove(file) // the new file must not get the free inode number
+		os.WriteFile(file, []byte("from somebody else"), 0o755)
+		ok, _, err := e.Replace(t.Context(), strings.NewReader(fresh), size)
 		if raw, _ := os.ReadFile(file); ok || err == nil || !strings.Contains(err.Error(), "somebody else") || string(raw) != "from somebody else" {
 			t.Errorf("%v %v %q", ok, err, raw)
 		}
@@ -174,7 +203,7 @@ func TestReplaceExecutable(t *testing.T) {
 	})
 	t.Run("link in the meantime", func(t *testing.T) {
 		file := installed(t)
-		ok, _, err := ReplaceExecutable(t.Context(), file, during(func() { os.Remove(file); os.Symlink("/bin/sh", file) }), size)
+		ok, _, err := replace(t.Context(), file, during(func() { os.Remove(file); os.Symlink("/bin/sh", file) }), size)
 		if to, _ := os.Readlink(file); ok || err == nil || to != "/bin/sh" {
 			t.Errorf("%v %v %q", ok, err, to)
 		}
@@ -183,8 +212,8 @@ func TestReplaceExecutable(t *testing.T) {
 	t.Run("two at once", func(t *testing.T) {
 		file := installed(t)
 		var second error
-		ok, _, err := ReplaceExecutable(t.Context(), file, during(func() {
-			_, _, second = ReplaceExecutable(t.Context(), file, strings.NewReader("x"), 1)
+		ok, _, err := replace(t.Context(), file, during(func() {
+			_, _, second = replace(t.Context(), file, strings.NewReader("x"), 1)
 		}), size)
 		if !ok || err != nil || !errors.Is(second, ErrBusy) {
 			t.Errorf("%v %v, the second got %v", ok, err, second)
@@ -199,7 +228,7 @@ func TestReplaceExecutable(t *testing.T) {
 		dir := filepath.Dir(file)
 		defer os.Chmod(dir, 0o755)
 		// Without the read bit a rename still works, but nobody can open and flush it.
-		ok, unsynced, err := ReplaceExecutable(t.Context(), file, during(func() { os.Chmod(dir, 0o300) }), size)
+		ok, unsynced, err := replace(t.Context(), file, during(func() { os.Chmod(dir, 0o300) }), size)
 		os.Chmod(dir, 0o755)
 		if raw, _ := os.ReadFile(file); !ok || unsynced == nil || err != nil || string(raw) != fresh {
 			t.Errorf("%v %v %v %q", ok, unsynced, err, raw)
