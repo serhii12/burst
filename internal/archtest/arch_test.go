@@ -48,6 +48,7 @@ func allowed() map[string][]string {
 		"internal/provider/boat":     adapter,
 		"internal/provider/instabox": adapter,
 		"internal/provider/agent37":  append(slices.Clone(adapter), "internal/provider/execfs"),
+		"internal/provider/e2b":      adapter,
 		testSupport:                  {"internal/provider"},
 		"internal/lease":             {"internal/fsx", "internal/provider"},
 		"internal/guest":             {"internal/provider"},
@@ -916,15 +917,18 @@ type listed struct {
 	XTestGoFiles            []string // of the package "x_test" next to x
 }
 
-// target is one way to build the module.
+// target is one way to build the module. Its tags have spaces between them.
 type target struct{ os, arch, tags string }
 
-// targets returns the platform of this run, every other one that gets a release, and
-// all of them again with the tag of the paid tests.
+// targets returns the platform of this run and every other one that gets a release. Each
+// comes plain, with the tag of the paid tests, with the one of new Adapters, and with both.
 func targets() []target {
-	out := []target{{runtime.GOOS, runtime.GOARCH, ""}, {"darwin", "arm64", ""}, {"darwin", "amd64", ""}, {"linux", "amd64", ""}, {"linux", "arm64", ""}}
-	for _, t := range slices.Clone(out) {
-		out = append(out, target{t.os, t.arch, "live"})
+	platforms := []target{{runtime.GOOS, runtime.GOARCH, ""}, {"darwin", "arm64", ""}, {"darwin", "amd64", ""}, {"linux", "amd64", ""}, {"linux", "arm64", ""}}
+	var out []target
+	for _, tags := range []string{"", "live", "experimental_adapters", "live experimental_adapters"} {
+		for _, p := range platforms {
+			out = append(out, target{p.os, p.arch, tags})
+		}
 	}
 	return out
 }
@@ -966,7 +970,7 @@ type loader struct {
 
 func newLoader(t *testing.T, root string, fset *token.FileSet, g target) *loader {
 	t.Helper()
-	cmd := exec.Command("go", "list", "-export", "-deps", "-test", "-tags="+g.tags, "-json=Dir,ImportPath,Export,GoFiles,TestGoFiles,XTestGoFiles", "./...")
+	cmd := exec.Command("go", "list", "-export", "-deps", "-test", "-tags="+strings.Join(strings.Fields(g.tags), ","), "-json=Dir,ImportPath,Export,GoFiles,TestGoFiles,XTestGoFiles", "./...")
 	cmd.Dir, cmd.Stderr = root, os.Stderr
 	cmd.Env = append(os.Environ(), "GOOS="+g.os, "GOARCH="+g.arch, "CGO_ENABLED=0") // as in builds, and in each release
 	out, err := cmd.Output()
