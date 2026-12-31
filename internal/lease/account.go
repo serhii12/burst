@@ -405,8 +405,11 @@ func (s *Store) UpdateAccount(ctx context.Context, k provider.AccountKey, change
 	case err != nil:
 		return fmt.Errorf("account state: %w", err)
 	default:
-		if err := json.Unmarshal(raw, &a); err != nil || a.Key != k {
-			return fmt.Errorf("account state %s is damaged: %v", path, err)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return fmt.Errorf("account state %s is damaged: %w", path, err)
+		}
+		if a.Key != k {
+			return fmt.Errorf("account state %s is damaged: it belongs to another account", path)
 		}
 	}
 	if a.Cooldowns == nil {

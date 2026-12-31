@@ -430,8 +430,11 @@ func LoadVerdict(ctx context.Context, file string) (Verdict, error) {
 	if err != nil {
 		return v, fmt.Errorf("read verdict: %w", err)
 	}
-	if err := json.Unmarshal(raw, &v); err != nil || v.Version != 1 {
-		return Verdict{}, fmt.Errorf("verdict %s is damaged: %v", file, err)
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return Verdict{}, fmt.Errorf("verdict %s is damaged: %w", file, err)
+	}
+	if v.Version != 1 {
+		return Verdict{}, fmt.Errorf("verdict %s is damaged: it has version %d, this burst reads 1", file, v.Version)
 	}
 	return v, nil
 }

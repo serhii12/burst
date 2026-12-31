@@ -19,6 +19,9 @@ func run() int {
 	defer cancel()
 	signals := make(chan os.Signal, 16) // a broken pipe sends one for each write
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE)
+	if !signal.Ignored(syscall.SIGHUP) { // Notify would undo what nohup has set
+		signal.Notify(signals, syscall.SIGHUP)
+	}
 	defer signal.Stop(signals)
 	abort, done := make(chan struct{}), make(chan struct{})
 	var wg sync.WaitGroup

@@ -473,8 +473,12 @@ func (a *app) conclude(ctx context.Context, name string, code int, err error) in
 // settle keeps a command from passing for a success when a record got lost. It never
 // touches another code, above all not the one for a sandbox that may still exist.
 func (a *app) settle(ctx context.Context, code int) int {
+	lost := a.stdout.flush(a.Abort)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.json && a.writeErr == nil {
+		a.writeErr = lost
+	}
 	switch {
 	case a.writeErr == nil || code != engine.ExitOK:
 		return code

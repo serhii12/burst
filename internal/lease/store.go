@@ -215,8 +215,14 @@ func (s *Store) Get(id string) (Lease, error) {
 	if err != nil {
 		return l, fmt.Errorf("read lease: %w", err)
 	}
-	if err := json.Unmarshal(raw, &l); err != nil || l.ID != id || l.Version != 1 {
-		return Lease{}, fmt.Errorf("lease %s is damaged: %v", id, err)
+	if err := json.Unmarshal(raw, &l); err != nil {
+		return Lease{}, fmt.Errorf("lease %s is damaged: %w", id, err)
+	}
+	if l.Version != 1 {
+		return Lease{}, fmt.Errorf("lease %s is damaged: it has version %d, this burst reads 1", id, l.Version)
+	}
+	if l.ID != id {
+		return Lease{}, fmt.Errorf("lease %s is damaged: it names another lease", id)
 	}
 	l = l.mended()
 	if err := l.readable(); err != nil {

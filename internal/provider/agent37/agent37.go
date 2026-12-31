@@ -493,14 +493,18 @@ func readList(r io.Reader, row func(instance) bool) error {
 }
 
 func want(dec *json.Decoder, d json.Delim) error {
-	if tok, err := dec.Token(); err != nil || tok != d {
+	tok, err := dec.Token()
+	if err == nil && tok != d {
+		err = fmt.Errorf("want %q", d.String())
+	}
+	if err != nil {
 		return cut(err)
 	}
 	return nil
 }
 
 func cut(err error) error {
-	return &provider.Fault{Kind: provider.FaultRetryable, Code: "list_cut", Err: fmt.Errorf("the list is not complete: %v", err)}
+	return &provider.Fault{Kind: provider.FaultRetryable, Code: "list_cut", Err: fmt.Errorf("the list is not complete: %w", err)}
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

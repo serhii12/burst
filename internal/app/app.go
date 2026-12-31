@@ -47,6 +47,8 @@ type app struct {
 
 	hidden []string
 
+	stdout, stderr *outlet // behind Stdout and Stderr of Env, nil without Main
+
 	mu       sync.Mutex
 	writeErr error
 	closed   bool // the last record is out, so an error record would contradict it
@@ -105,7 +107,10 @@ func Main(ctx context.Context, env Env) int {
 	if env.exe == nil {
 		env.exe = os.Executable
 	}
-	a := &app{Env: env}
+	a := &app{Env: env, stdout: newOutlet(env.Stdout, ctx.Done()), stderr: newOutlet(env.Stderr, ctx.Done())}
+	a.Stdout, a.Stderr = a.stdout, a.stderr
+	defer a.stderr.flush(a.Abort)
+	defer a.stdout.flush(a.Abort)
 	if len(env.Args) == 0 || env.Args[0] == "help" || env.Args[0] == "-h" || env.Args[0] == "--help" {
 		fmt.Fprint(a.Stdout, usage)
 		if len(env.Args) == 0 {
@@ -307,6 +312,10 @@ func (a *app) event(e engine.Event) {
 	if e.Kind != "log" { // the output of a job stays as it is, no key was ever in its sandbox
 		e.Text = a.hide(e.Text)
 	}
+	if e.Kind == "log" && a.stdout.stalled() {
+		a.drop()
+		return
+	}
 	if a.json {
 		line(a, e)
 		return
@@ -314,28 +323,35 @@ func (a *app) event(e engine.Event) {
 	e.Task, e.Text = strings.ReplaceAll(engine.Printable(e.Task), "\n", " "), engine.Printable(e.Text)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	var text strings.Builder // one write for each event, so that no part of it can get lost alone
 	if e.Kind == "log" {
 		for line := range strings.Lines(e.Text) {
 			if e.Task != "" {
-				fmt.Fprintf(a.Stdout, "[%s] ", e.Task)
+				fmt.Fprintf(&text, "[%s] ", e.Task)
 			}
-			fmt.Fprint(a.Stdout, line)
-			if !strings.HasSuffix(line, "\n") {
-				fmt.Fprintln(a.Stdout)
-			}
+			text.WriteString(strings.TrimSuffix(line, "\n") + "\n")
 		}
+		io.WriteString(a.Stdout, text.String())
 		return
 	}
 	if e.Kind == "finished" {
 		return
 	}
-	fmt.Fprintf(a.Stderr, "burst: %s", e.Kind)
+	fmt.Fprintf(&text, "burst: %s", e.Kind)
 	for _, s := range []string{e.Task, e.Lease, e.Profile, e.Text} {
 		if s != "" {
-			fmt.Fprintf(a.Stderr, " %s", s)
+			fmt.Fprintf(&text, " %s", s)
 		}
 	}
-	fmt.Fprintln(a.Stderr)
+	fmt.Fprintln(a.Stderr, text.String())
+}
+
+func (a *app) drop() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.json && a.writeErr == nil {
+		a.writeErr = errStalled
+	}
 }
 
 func buildVersion() string {
