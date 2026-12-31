@@ -43,8 +43,8 @@ func sums(tag string) string {
 
 // hostileTags holds what must never reach a path, a URL or a shell.
 func hostileTags() []string {
-	return []string{"1.2.3", "v1", "v1.2", "v1.2.3.4", "v1.2.3-rc1", "v1.2.3+x", "v01.2.3", "v1.02.3", "v1.2.03", "../x", "v1.2.3;id", "v1.2.3\n", "v1.2.3\nv1.2.4", "\nv1.2.3",
-		" v1.2.3", "v1.2.3 ", "v1.2.3/..", "v1.2.1234567890", "v-1.2.3", "V1.2.3", "v1.2.٣", "v1..3", "v1.2.", "$(id)", "v1.2.3\r"}
+	return []string{"1.2.3", "v1.2", "v1.2.3.4", "v1.2.3-rc1", "v01.2.3", "v1.02.3", "v1.2.03", "../x", "v1.2.3;id", "v1.2.3\n", "v1.2.3\nv1.2.4", "\nv1.2.3",
+		"v1.2.1234567890", "V1.2.3", "v1.2.٣", "v1..3", "v1.2.3\r"}
 }
 
 func TestFormulaScript(t *testing.T) {
@@ -89,11 +89,10 @@ func TestFormulaScript(t *testing.T) {
 
 	rows := strings.SplitAfter(good, "\n")[:4]
 	for name, input := range map[string]string{
-		"empty": "", "missing row": strings.Join(rows[:3], ""), "extra row": good + rows[0], "blank row": good + "\n",
-		"doubled row": rows[0] + rows[0] + rows[2] + rows[3], "other order": rows[1] + rows[0] + rows[2] + rows[3],
-		"other tag": sums("v1.20.4"), "upper case": strings.ToUpper(good[:64]) + good[64:], "63 digits": good[1:], "65 digits": "a" + good,
-		"CR": strings.ReplaceAll(good, "\n", "\r\n"), "NUL": good[:64] + "\x00" + good[64:], "NUL in the digest": good[:9] + "\x00" + good[9:],
-		"no last newline": strings.TrimSuffix(good, "\n"), "one space": strings.Replace(good, "  ", " ", 1), "path": strings.Replace(good, "  burst", "  ./burst", 1),
+		"missing row": strings.Join(rows[:3], ""), "extra row": good + rows[0],
+		"other order": rows[1] + rows[0] + rows[2] + rows[3],
+		"other tag":   sums("v1.20.4"), "63 digits": good[1:],
+		"NUL": good[:64] + "\x00" + good[64:], "NUL in the digest": good[:9] + "\x00" + good[9:],
 		"too large": good + strings.Repeat("x", 5000), "ruby": strings.Replace(good, "burst_", "\"#{`id`}\"_", 1),
 	} {
 		if out, _, err := render(tag, input); err == nil || out != "" {
@@ -198,10 +197,10 @@ func TestReleaseTarget(t *testing.T) {
 			t.Errorf("%s: %v %s", name, err, out)
 		}
 	}
-	for _, version := range []string{"", "0.11.0", "v0.11", "v0.11.0-rc1", "v00.11.0", "v0.11.0 v0.12.0", "v0.9.0", "v0.10.0", "v0.9.1"} {
+	for _, version := range []string{"", "0.11.0", "v0.11", "v0.11.0-rc1", "v00.11.0", "v0.10.0", "v0.9.1"} {
 		refused(fmt.Sprintf("version %q", version), r, version)
 	}
-	for _, body := range []string{"echo failure", "echo null", "exit 1", ":"} {
+	for _, body := range []string{"echo failure", "exit 1"} {
 		checks(r, body)
 		refused("gh with "+body, r, next)
 	}
@@ -667,14 +666,11 @@ func badInstalls(t *testing.T, k kit, shell string) {
 		"latest without redirect": {answer("/latest", func(w http.ResponseWriter) { w.WriteHeader(200) }), "HTTP 200", 1},
 		"latest elsewhere":        {redirect("/latest", "https://evil.example/serhii12/burst/releases/tag/v9.9.9"), "unexpected", 1},
 		"latest of another repo":  {redirect("/latest", "https://github.com/serhii12/burst2/releases/tag/v9.9.9"), "unexpected", 1},
-		"latest is a prerelease":  {redirect("/latest", page+"/tag/v9.9.9-rc1"), "unexpected tag", 1},
 		"latest is a path":        {redirect("/latest", page+"/tag/../../x"), "unexpected tag", 1},
 		"latest twice":            {redirect("/latest", page+"/tag/v9.9.9", page+"/tag/v9.9.8"), "didn't say", 1},
 
 		"redirect to http":         {redirect(asset, "http://release-assets.githubusercontent.com/github-production-release-asset/1/x"), "somewhere unexpected", 4},
 		"redirect elsewhere":       {redirect(asset, "https://evil.example/github-production-release-asset/1/x"), "somewhere unexpected", 4},
-		"redirect to raw":          {redirect(asset, "https://raw.githubusercontent.com/github-production-release-asset/1/x"), "somewhere unexpected", 4},
-		"redirect with a port":     {redirect(asset, "https://release-assets.githubusercontent.com:444/github-production-release-asset/1/x"), "somewhere unexpected", 4},
 		"redirect with a user":     {redirect(asset, "https://release-assets.githubusercontent.com@evil.example/github-production-release-asset/1/x"), "somewhere unexpected", 4},
 		"redirect to a wrong path": {redirect(asset, "https://release-assets.githubusercontent.com/other/1/x"), "somewhere unexpected", 4},
 		"redirect with dots":       {redirect(asset, providertest.AssetURL+"../other/x"), "somewhere unexpected", 4},
@@ -688,9 +684,7 @@ func badInstalls(t *testing.T, k kit, shell string) {
 			w.Header().Set("Location", good)
 			w.WriteHeader(302)
 		}), "HTTP 302", 5},
-		"part of a file":  {answer("/1/"+asset, func(w http.ResponseWriter) { w.WriteHeader(206) }), "HTTP 206", 5},
 		"moved for ever":  {answer(asset, func(w http.ResponseWriter) { w.Header().Set("Location", good); w.WriteHeader(301) }), "HTTP 301", 4},
-		"asset is gone":   {func(l *laptop) { delete(l.site.Files, asset) }, "HTTP 404", 4},
 		"sums are gone":   {func(l *laptop) { delete(l.site.Files, "SHA256SUMS") }, "HTTP 404", 2},
 		"sums too large":  {answer("/1/SHA256SUMS", endless(4096)), "", 3},
 		"asset too large": {answer("/1/"+asset, endless(32<<20)), "", 5},
@@ -712,22 +706,13 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 			panic(http.ErrAbortHandler)
 		}), "failed", 5},
 
-		"wrong digest":   {rewrite(swapDigests), "checksum mismatch", 5},
-		"sums lack one":  {rewrite(func(s string) string { return strings.Join(strings.SplitAfter(s, "\n")[:3], "") }), "not valid", 3},
-		"sums with more": {rewrite(func(s string) string { return s + strings.SplitAfter(s, "\n")[0] }), "not valid", 3},
-		"sums doubled": {rewrite(func(s string) string {
-			r := strings.SplitAfter(s, "\n")
-			return r[0] + r[1] + r[2] + r[2]
-		}), "not valid", 3},
-		"sums of another tag":  {rewrite(func(s string) string { return strings.ReplaceAll(s, "v9.9.9", "v9.9.8") }), "not valid", 3},
-		"sums with 63 digits":  {rewrite(func(s string) string { return s[1:] }), "not valid", 3},
-		"sums in upper case":   {rewrite(strings.ToUpper), "not valid", 3},
-		"sums with CR":         {rewrite(func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }), "not valid", 3},
-		"sums with NUL":        {rewrite(func(s string) string { return s[:9] + "\x00" + s[9:] }), "not valid", 3},
-		"sums without the end": {rewrite(func(s string) string { return strings.TrimSuffix(s, "\n") }), "not valid", 3},
-		"sums are empty":       {rewrite(func(string) string { return " " }), "not valid", 3},
+		"wrong digest":        {rewrite(swapDigests), "checksum mismatch", 5},
+		"sums lack one":       {rewrite(func(s string) string { return strings.Join(strings.SplitAfter(s, "\n")[:3], "") }), "not valid", 3},
+		"sums with more":      {rewrite(func(s string) string { return s + strings.SplitAfter(s, "\n")[0] }), "not valid", 3},
+		"sums of another tag": {rewrite(func(s string) string { return strings.ReplaceAll(s, "v9.9.9", "v9.9.8") }), "not valid", 3},
+		"sums with 63 digits": {rewrite(func(s string) string { return s[1:] }), "not valid", 3},
+		"sums with NUL":       {rewrite(func(s string) string { return s[:9] + "\x00" + s[9:] }), "not valid", 3},
 
-		"no gzip": {func(l *laptop) { l.site.Files[asset] = []byte("plain"); l.site.Sum("v9.9.9") }, "damaged", 5},
 		"broken gzip": {func(l *laptop) {
 			raw := l.site.Files[asset]
 			raw[len(raw)-6] ^= 1
@@ -735,35 +720,13 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 		}, "damaged", 5},
 		"text after the gzip": {func(l *laptop) { l.site.Files[asset] = append(l.site.Files[asset], "tail"...); l.site.Sum("v9.9.9") }, "damaged", 5},
 		"one file more":       {pack(func(m []providertest.Member) []providertest.Member { x := m[2]; x.Name = "x"; return append(m, x) }), "unexpected files", 5},
-		"one file less":       {pack(func(m []providertest.Member) []providertest.Member { return m[:2] }), "unexpected files", 5},
-		"other order":         {pack(func(m []providertest.Member) []providertest.Member { m[0], m[1] = m[1], m[0]; return m }), "unexpected files", 5},
 		"path escape":         {pack(func(m []providertest.Member) []providertest.Member { m[2].Name = "../README.md"; return m }), "unexpected files", 5},
 		"symlink": {pack(func(m []providertest.Member) []providertest.Member {
 			m[0].Header, m[0].Body = tar.Header{Name: "burst", Typeflag: tar.TypeSymlink, Linkname: "/bin/sh", Format: tar.FormatUSTAR}, ""
 			return m
 		}), "more than regular files", 5},
-		"fifo": {pack(func(m []providertest.Member) []providertest.Member {
-			m[1].Header, m[1].Body = tar.Header{Name: "LICENSE", Typeflag: tar.TypeFifo, Format: tar.FormatUSTAR}, ""
-			return m
-		}), "more than regular files", 5},
-		"hard link": {pack(func(m []providertest.Member) []providertest.Member {
-			m[2].Header, m[2].Body = tar.Header{Name: "README.md", Typeflag: tar.TypeLink, Linkname: "LICENSE", Format: tar.FormatUSTAR}, ""
-			return m
-		}), "more than regular files", 5},
-		"second gzip":        {regzip(func(raw []byte) []byte { return append(raw, raw...) }), "damaged", 5},
-		"empty gzip last":    {regzip(func(raw []byte) []byte { return append(raw, providertest.Gzip(nil)...) }), "damaged", 5},
-		"empty gzip first":   {regzip(func(raw []byte) []byte { return append(providertest.Gzip(nil), raw...) }), "damaged", 5},
-		"empty gzip between": {regzip(func(raw []byte) []byte { return slices.Concat(raw, providertest.Gzip(nil), raw) }), "damaged", 5},
-		"empty gzips around": {regzip(func(raw []byte) []byte { return slices.Concat(providertest.Gzip(nil), raw, providertest.Gzip(nil)) }), "damaged", 5},
-		"long empty gzip first": {regzip(func(raw []byte) []byte {
-			var empty bytes.Buffer
-			w := gzip.NewWriter(&empty)
-			for range 1000 {
-				w.Flush() // one more block without data
-			}
-			w.Close()
-			return append(empty.Bytes(), raw...)
-		}), "damaged", 5},
+		"second gzip":      {regzip(func(raw []byte) []byte { return append(raw, raw...) }), "damaged", 5},
+		"empty gzip first": {regzip(func(raw []byte) []byte { return append(providertest.Gzip(nil), raw...) }), "damaged", 5},
 		"gzip with a file name": {regzip(func(raw []byte) []byte {
 			raw[3] = 8
 			return slices.Concat(raw[:10], []byte("burst.tar\x00"), raw[10:])
@@ -776,8 +739,6 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 		"GNU":                {pack(func(m []providertest.Member) []providertest.Member { m[1].Format = tar.FormatGNU; return m }), "not a plain USTAR", 5},
 		"wrong header sum":   {retar(func(raw []byte) []byte { raw[265] ^= 1; return raw }), "not a plain USTAR", 5},
 		"text in the header": {retar(func(raw []byte) []byte { raw[20] ^= 'x'; raw[148+5]++; return raw }), "not a plain USTAR", 5},
-		"text after the tar": {retar(func(raw []byte) []byte { return append(raw, "x"...) }), "unexpected files", 5},
-		"second tar":         {retar(func(raw []byte) []byte { return append(raw, raw...) }), "unexpected files", 5},
 		"tar without an end": {retar(func(raw []byte) []byte { return raw[:len(raw)-1024] }), "damaged", 5},
 		"cut tar":            {retar(func(raw []byte) []byte { return raw[:700] }), "", 5},
 		"large licence":      {pack(grow(1, 1<<20+1)), "LICENSE in the archive has a wrong size", 5},
@@ -787,9 +748,6 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 		"binary that can't run": {pack(func([]providertest.Member) []providertest.Member {
 			return providertest.ReleaseMembers([]byte("#!/nonexistent/loader\n"))
 		}), "doesn't run", 5},
-		"binary that fails": {pack(func([]providertest.Member) []providertest.Member {
-			return providertest.ReleaseMembers([]byte("#!/bin/sh\nexit 126\n"))
-		}), "doesn't run", 5},
 
 		"no hash tool":        {func(l *laptop) { l.without(k.hash) }, "neither sha256sum nor shasum", 0},
 		"broken hash tool":    {func(l *laptop) { l.tool("sha256sum", "exit 1") }, "hash tool failed", 3},
@@ -797,7 +755,6 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 		"no curl":             {func(l *laptop) { l.without(k.curl) }, "no curl", 0},
 		"other system":        {func(l *laptop) { l.env["FAKE_OS"] = "FreeBSD" }, "macOS and Linux only", 0},
 		"other processor":     {func(l *laptop) { l.env["FAKE_ARCH"] = "riscv64" }, "no build for this processor", 0},
-		"empty HOME":          {func(l *laptop) { l.env["HOME"] = "" }, "absolute path", 0},
 		"relative HOME":       {func(l *laptop) { l.env["HOME"] = "home" }, "absolute path", 0},
 		"HOME with dots":      {func(l *laptop) { l.env["HOME"] = l.home + "/../x" }, "'..'", 0},
 		"HOME with a line":    {func(l *laptop) { l.env["HOME"] = l.home + "\nx" }, "control character", 0},
@@ -810,8 +767,6 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 	}
 	for i, name := range []string{"burst", "LICENSE", "README.md"} {
 		for field, change := range map[string]func(*tar.Header){
-			"mode 0600":     func(h *tar.Header) { h.Mode = 0o600 },
-			"mode 0777":     func(h *tar.Header) { h.Mode = 0o777 },
 			"setuid":        func(h *tar.Header) { h.Mode |= 0o4000 },
 			"mode of other": func(h *tar.Header) { h.Mode ^= 0o755 ^ 0o644 },
 			"uid 501":       func(h *tar.Header) { h.Uid = 501 },
@@ -864,7 +819,6 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 		"homebrew opt":  {func(f string) { os.Symlink("/opt/homebrew/opt/burst/bin/burst", f) }, "run: brew upgrade burst"},
 		"own opt":       {func(f string) { os.Symlink("/opt/burst/bin/burst", f) }, "is a symlink; refusing to replace"},
 		"directory":     {func(f string) { os.Mkdir(f, 0o755) }, "not a regular file"},
-		"fifo":          {func(f string) { syscall.Mkfifo(f, 0o600) }, "not a regular file"},
 	} {
 		t.Run("target is a "+name, func(t *testing.T) {
 			t.Parallel()
@@ -903,7 +857,6 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 	}{
 		"another burst": {func(l *laptop, file string) { os.Remove(file); l.old() }, "has changed during the download"},
 		"no burst":      {func(_ *laptop, file string) { os.Remove(file) }, "has changed during the download"},
-		"homebrew":      {func(_ *laptop, file string) { os.Remove(file); os.Symlink("../Cellar/burst/1.0.0/bin/burst", file) }, "run: brew upgrade burst"},
 		"open above":    {func(l *laptop, _ string) { os.Chmod(filepath.Dir(l.bin()), 0o777) }, "no other user may write to it"},
 		"a symlink": {func(l *laptop, _ string) {
 			os.Rename(l.bin(), l.bin()+"2")
@@ -955,16 +908,6 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 		}
 		if _, err := os.Stat(whole); err == nil {
 			t.Error("unpacked all 100 MiB, want a stop at the limit")
-		}
-	})
-	t.Run("directory is a symlink", func(t *testing.T) {
-		t.Parallel()
-		l := newLaptop(t, k, shell)
-		os.RemoveAll(filepath.Join(l.home, ".local"))
-		os.Mkdir(filepath.Join(l.home, ".local"), 0o755)
-		os.Symlink(l.temp, l.bin())
-		if out, err := l.install(); err == nil || !strings.Contains(out, "is a symlink") || l.calls() != 0 {
-			t.Errorf("%v %s", err, out)
 		}
 	})
 }

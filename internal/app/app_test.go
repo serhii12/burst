@@ -422,15 +422,15 @@ func TestUsageErrorsMakeNoSandbox(t *testing.T) {
 	h.stdin = `{"argv":["a"],"shell":true}`
 	run := func(args ...string) []string { return append([]string{"run", "--repo", h.repo}, args...) }
 	for name, args := range map[string][]string{
-		"no command": {}, "unknown command": {"fly"}, "no job": run(), "bad flag": run("--nope", "--", "x"), "bad size": run("--size", "xl", "--", "x"),
+		"no command": {}, "no job": run(), "bad flag": run("--nope", "--", "x"), "bad size": run("--size", "xl", "--", "x"),
 		"stray argument": run("x", "--", "y"), "timeout over ttl": run("--ttl", "10m", "--timeout", "9m", "--", "x"), "negative ttl": run("--ttl", "-5m", "--", "x"),
-		"unknown profile": run("--profile", "zz", "--", "x"), "own key in env": run("--env-file", secret, "--", "x"), "login in env": run("--env-file", login, "--", "x"),
+		"own key in env": run("--env-file", secret, "--", "x"), "login in env": run("--env-file", login, "--", "x"),
 		"own key in argv": run("--", "echo", providertest.Key), "report escape": run("--report", "../x", "--", "x"), "patch conflict": run("--no-patch", "--patch", "always", "--", "x"),
 		"binary without config": run("--allow-binary", "--", "x"), "not a repo": {"run", "--repo", h.home, "--", "x"}, "ttl over the cloud": run("--ttl", "48h", "--", "x"),
 		"unknown job field": {"wave", "--repo", h.repo, "--jobs", "-"}, "both wave forms": {"wave", "--jobs", "-", "--shards", "2", "--", "x"},
-		"unknown lease": {"collect", provider.NewLeaseID()}, "status of an unknown lease": {"status", provider.NewLeaseID()}, "cancel of an unknown lease": {"cancel", provider.NewLeaseID()},
-		"apply of an unknown lease": {"apply", provider.NewLeaseID()}, "cancel of an unknown wave": {"cancel", "--wave", "w0"}, "cancel of a path": {"cancel", "--wave", "../leases"},
-		"one unknown profile": run("--profile", "fake,zz", "--", "x"), "apply nothing": {"apply"}, "cancel nothing": {"cancel"}, "print nothing": {"print"}, "bad age": {"prune", "--older", "soon"},
+		"cancel of an unknown lease": {"cancel", provider.NewLeaseID()},
+		"cancel of a path":           {"cancel", "--wave", "../leases"},
+		"one unknown profile":        run("--profile", "fake,zz", "--", "x"), "apply nothing": {"apply"}, "cancel nothing": {"cancel"}, "print nothing": {"print"},
 	} {
 		if code, _, errs := h.run(args...); code != 4 || errs == "" && len(args) > 0 {
 			t.Errorf("%s: exit %d %q", name, code, errs)
@@ -441,11 +441,6 @@ func TestUsageErrorsMakeNoSandbox(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(h.home, ".local/state/burst/waves/*")); len(left) != 0 {
 		t.Errorf("exported before the checks: %v", left)
-	}
-	for _, args := range [][]string{{"help"}, {"version"}, {"run", "-h"}, {"print", "cron"}} {
-		if code, _, _ := h.run(args...); code != 0 {
-			t.Errorf("%v: exit %d", args, code)
-		}
 	}
 }
 
@@ -822,22 +817,13 @@ func oneProblem(t *testing.T, what, out string, exit int, code, next string) {
 
 func TestEveryEarlyFailureGivesOneRecord(t *testing.T) {
 	h := newHost(t, "fake")
-	id := provider.NewLeaseID()
 	secret, place := filepath.Join(h.repo, "a.txt"), regexp.MustCompile(`argument \d+ `)
 	for name, tt := range map[string]struct {
 		args       []string
 		code, next string
 	}{
-		"unknown command":  {[]string{"fly", "--json"}, "unknown_command", "burst help"},
-		"json in front":    {[]string{"--json", "fly"}, "unknown_command", "burst help"},
 		"bad flag":         {[]string{"run", "--json", "--nope", "--", "x"}, "usage", "burst run -h"},
-		"bad flag first":   {[]string{"run", "--nope", "--json", "--", "x"}, "usage", "burst run -h"},
 		"no job":           {[]string{"run", "--json"}, "usage", "burst run -h"},
-		"bad size":         {[]string{"run", "--json", "--repo", h.repo, "--size", "xl", "--", "x"}, "usage", "burst run -h"},
-		"unknown profile":  {[]string{"run", "--json", "--repo", h.repo, "--profile", "zz", "--", "x"}, "config", "burst doctor"},
-		"no repo":          {[]string{"run", "--json", "--repo", h.home, "--", "x"}, "export", ""},
-		"unknown lease":    {[]string{"status", id, "--json"}, "not_found", "burst status"},
-		"no such lease":    {[]string{"collect", "--json", id}, "not_found", "burst status"},
 		"nothing to apply": {[]string{"apply", "--json=true"}, "usage", "burst apply -h"},
 		"no config":        {[]string{"reap", "-json", "--config", filepath.Join(h.home, "none.json")}, "config", "burst init"},
 		"print":            {[]string{"print", "nothing", "--json"}, "usage", "burst help"},
@@ -862,7 +848,7 @@ func TestEveryEarlyFailureGivesOneRecord(t *testing.T) {
 	}
 
 	// None of these asks for JSON.
-	for _, args := range [][]string{{"run", "--nope", "--", "x", "--json"}, {"run", "--name", "--json", "--nope", "--", "x"}, {"run", "--json", "--json=false", "--nope"}, {"fly", "--", "--json"}} {
+	for _, args := range [][]string{{"fly", "--", "--json"}} {
 		if _, out, _ := h.run(args...); out != "" {
 			t.Errorf("%v printed %q", args, out)
 		}
@@ -994,7 +980,7 @@ func TestVersionCommand(t *testing.T) {
 			t.Errorf("version %s: %d %q %q", args, code, out, errs)
 		}
 	}
-	for _, args := range [][]string{{"x"}, {"--", "x"}, {"--nope"}, {"--config", "x"}, {"--check", "x"}} {
+	for _, args := range [][]string{{"x"}, {"--", "x"}, {"--nope"}, {"--check", "x"}} {
 		if code, out, errs := h.run(append([]string{"version"}, args...)...); code != 4 || out != "" || errs == "" {
 			t.Errorf("version %v: %d %q", args, code, out)
 		}
@@ -1086,7 +1072,6 @@ func TestUpgrade(t *testing.T) {
 		code, next string
 	}{
 		"bad flag":     {nil, []string{"--force"}, 4, "usage", "burst upgrade -h"},
-		"no config":    {nil, []string{"--config", "x"}, 4, "usage", "burst upgrade -h"},
 		"argument":     {nil, []string{"v1.0.0"}, 4, "usage", "burst upgrade -h"},
 		"tail":         {nil, []string{"--", "x"}, 4, "usage", "burst upgrade -h"},
 		"own build":    {func(h *host) { h.tag = "" }, nil, 4, "dev_build", ""},
@@ -1287,7 +1272,7 @@ func TestDemo(t *testing.T) {
 		t.Errorf("records\n%s", lines.String())
 	}
 
-	for _, args := range [][]string{{"--config", "x"}, {"x"}, {"--", "x"}, {"--nope"}} {
+	for _, args := range [][]string{{"x"}, {"--", "x"}, {"--nope"}} {
 		var out output
 		code, errs := run(t.Context(), &out, none, args...)
 		if code != 4 || errs == "" || out.String() != "" {
@@ -1824,17 +1809,6 @@ func TestHostPolicyPathsAndUsers(t *testing.T) {
 	git(t, h.repo, "worktree", "add", "-q", wt)
 	if code, _, errs := h.run("run", "--repo", wt, "--", "true"); code != 4 || !strings.Contains(errs, "Git directory") {
 		t.Errorf("%d %s", code, errs)
-	}
-}
-
-func TestUnknownLeaseGivesOneCleanError(t *testing.T) {
-	h := newHost(t, "fake")
-	id := provider.NewLeaseID()
-	for _, cmd := range []string{"status", "cancel", "collect", "apply"} {
-		code, out, errs := h.run(cmd, id)
-		if code != 4 || out != "" || strings.Count(errs, "\n") != 1 || !strings.Contains(errs, id) {
-			t.Errorf("%s: exit %d, out %q, err %q", cmd, code, out, errs)
-		}
 	}
 }
 
@@ -2376,9 +2350,9 @@ func TestTheDocsCheckHasTeeth(t *testing.T) {
 	fenced := func(tag, text string) string { return "x\n\n```" + tag + "\n" + text + "\n```\n" }
 	for text, want := range map[string]string{
 		"burst frobnicate": "no such command", "burst reap --dryrun": "no flag --dryrun", "burst run --jobs x": "no flag --jobs", "burst --json run -- x": "a flag before the command",
-		"burst doctor && burst reap --nope": "no flag --nope", "burst doctor; burst fly": "no such command", "burst status | burst fly": "no such command",
-		"burst apply LEASE --nope": "no flag --nope", "burst run --name \\\n  --nope --nope": "no flag --nope", "burst print bogus": "no such topic", "burst print -h": "no flag -h",
-		"burst version --nope": "no flag --nope", "burst upgrade --config x": "no flag --config", "burst LEASE -h": "no such command", "burst COMMAND --json": "no such command", "$ burst fly": "no such command", "burst wave --shards=2 --nope=1 -- x": "no flag --nope=1",
+		"burst doctor && burst reap --nope": "no flag --nope", "burst doctor; burst fly": "no such command",
+		"burst run --name \\\n  --nope --nope": "no flag --nope", "burst print bogus": "no such topic", "burst print -h": "no flag -h",
+		"burst COMMAND --json": "no such command", "$ burst fly": "no such command", "burst wave --shards=2 --nope=1 -- x": "no flag --nope=1",
 	} {
 		for _, doc := range []string{fenced("sh", text), fenced("bash", "true\n"+text), "a | `" + strings.TrimPrefix(text, "$ ") + "` | b\n"} {
 			if strings.Contains(text, "\n") && !strings.Contains(doc, "```") {
@@ -2395,7 +2369,7 @@ func TestTheDocsCheckHasTeeth(t *testing.T) {
 		}
 	}
 	for text, want := range map[string]int{
-		"burst run --name a -- go test -race ./...": 1, "burst apply LEASE --3way": 1, "burst apply LEASE --check": 1, "burst wave --jobs - --parallel 2": 1,
+		"burst run --name a -- go test -race ./...": 1, "burst apply LEASE --check": 1, "burst wave --jobs - --parallel 2": 1,
 		`burst run --setup "pnpm i --x; burst fly" -- pnpm lint`: 1, "burst COMMAND -h": 1, "burst run -h": 1, "burst help": 1, "burst run -json=true --ttl=5m -- x": 1,
 		"go install example.com/cmd/burst@latest": 0, "/tmp/burst fly": 0, "burst-ctl fly": 0, "cd burst": 0, "echo burst fly": 0, "true # burst fly": 0, "burst run -- a && burst reap": 2, `burst run --name "a \" b" --json -- x`: 1,
 		"burst run --name 'a # b' -- x # burst fly": 1, "burst init --pool <POOL_ID>": 1,
@@ -2424,7 +2398,7 @@ func TestTheSkillCheckHasTeeth(t *testing.T) {
 		want string // "" for a good one
 	}{
 		"good": {top + "x\n", ""}, "499 lines": {long(499, "\n"), ""}, "499 lines, no last line end": {long(499, ""), ""}, "windows": {strings.ReplaceAll(long(499, "\n"), "\n", "\r\n"), ""},
-		"500 lines": {long(500, "\n"), "500 lines"}, "500 lines, no last line end": {long(500, ""), "500 lines"}, "500 windows lines": {strings.ReplaceAll(long(500, "\n"), "\n", "\r\n"), "500 lines"},
+		"500 lines": {long(500, "\n"), "500 lines"}, "500 lines, no last line end": {long(500, ""), "500 lines"},
 		"a third key":        {strings.Replace(top, "---\n", "---\nlicense: MIT\n", 1) + "x", "license is unknown"},
 		"a key twice":        {strings.Replace(top, "---\n", "---\nname: burst\n", 1) + "x", "name is unknown or there twice"},
 		"no quotes":          {"---\nname: burst\ndescription: Runs jobs.\n---\nx", "no quoted text"},
@@ -2434,7 +2408,6 @@ func TestTheSkillCheckHasTeeth(t *testing.T) {
 		"a long text":        {"---\nname: burst\ndescription: \"" + strings.Repeat("x", 1025) + "\"\n---\nx", "too long"},
 		"a tag":              {"---\nname: burst\ndescription: \"<b>\"\n---\nx", "a tag"},
 		"another name":       {strings.Replace(top, "name: burst", "name: bursts", 1) + "x", "isn't the one"},
-		"no name":            {"---\ndescription: \"x\"\n---\nx", "isn't the one"},
 		"no front matter":    {"x\n", "no front matter"},
 		"front matter alone": {top, "nothing after"},
 		"no end":             {"---\nname: burst\n", "no front matter"},

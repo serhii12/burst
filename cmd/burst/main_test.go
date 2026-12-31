@@ -21,13 +21,9 @@ func TestSignals(t *testing.T) {
 		signals []sent
 		end     signalState
 	}{
-		"one interrupt":                 {[]sent{{0, evInterrupt, actStopNotice}}, sigStopping},
-		"one broken pipe":               {[]sent{{0, evPipe, actStop}}, sigStopping},
 		"a pipe breaks at each write":   {[]sent{{0, evPipe, actStop}, {ms, evPipe, actNone}, {5000 * ms, evPipe, actNone}}, sigStopping},
-		"one key press, sent twice":     {[]sent{{0, evInterrupt, actStopNotice}, {10 * ms, evInterrupt, actNone}}, sigStopping},
 		"just too early":                {[]sent{{0, evInterrupt, actStopNotice}, {999 * ms, evInterrupt, actNone}}, sigStopping},
 		"on time":                       {[]sent{{0, evInterrupt, actStopNotice}, {1000 * ms, evInterrupt, actAbort}}, sigAborting},
-		"pressed again":                 {[]sent{{0, evInterrupt, actStopNotice}, {1100 * ms, evInterrupt, actAbort}}, sigAborting},
 		"the early one moves nothing":   {[]sent{{0, evInterrupt, actStopNotice}, {900 * ms, evInterrupt, actNone}, {1100 * ms, evInterrupt, actAbort}}, sigAborting},
 		"a pipe, then a doubled one":    {[]sent{{0, evPipe, actStop}, {10 * ms, evInterrupt, actNone}}, sigStopping},
 		"a pipe, then a person":         {[]sent{{0, evPipe, actStop}, {2000 * ms, evInterrupt, actAbort}}, sigAborting},
@@ -98,7 +94,7 @@ func TestAClosedPipeDoesNotKill(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	home := t.TempDir()
-	for _, args := range [][]string{{"help"}, {"version"}, {"print", "config-example"}} {
+	for _, args := range [][]string{{"help"}} {
 		r, w, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)

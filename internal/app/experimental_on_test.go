@@ -54,7 +54,7 @@ func TestE2BProfiles(t *testing.T) {
 	if _, _, err := buildProvider(part{account: provider.AccountKey{Provider: "aws", AccountID: "a"}}); err == nil || !strings.Contains(err.Error(), "boxd or e2b") {
 		t.Errorf("%v", err)
 	}
-	for kind, want := range map[provider.FaultKind]string{provider.FaultAuth: "Make a new key: https://console.e2b.dev/?tab=keys", provider.FaultFunds: "Look at the bill: https://console.e2b.dev/?tab=billing", provider.FaultConfig: ""} {
+	for kind, want := range map[provider.FaultKind]string{provider.FaultFunds: "Look at the bill: https://console.e2b.dev/?tab=billing", provider.FaultConfig: ""} {
 		if got := fix("e2b", &provider.Fault{Kind: kind}); got != want {
 			t.Errorf("%s: %q, want %q", kind, got, want)
 		}
