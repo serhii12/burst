@@ -58,6 +58,42 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: go test -fuzz=FuzzInspect -fuzztime=15s ./internal/patch
 
+  sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: # the oldest version that each SDK takes, and a new one
+          - { os: ubuntu-latest, node: "22.x" }
+          - { os: macos-latest, node: "26.x" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Build the binaries that the SDKs are tested with
+        run: |
+          go build -o "$RUNNER_TEMP/burst" ./cmd/burst
+          go test -c -o "$RUNNER_TEMP/burst-fake" ./internal/app
+          echo "BURST_BIN=$RUNNER_TEMP/burst" >> "$GITHUB_ENV"
+          echo "BURST_FAKE_BIN=$RUNNER_TEMP/burst-fake" >> "$GITHUB_ENV"
+
+      - name: TypeScript SDK (types, tests, packages)
+        working-directory: sdk/typescript
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+          npm test
+
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -76,13 +112,13 @@ jobs:
 
   checks-passed:
     if: always()
-    needs: [test, secrets]
+    needs: [test, sdk, secrets]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Verify all jobs passed
         run: |
-          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.secrets.result }}" != "success" ]; then
-            echo "Required checks failed: test=${{ needs.test.result }} secrets=${{ needs.secrets.result }}"
+          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.sdk.result }}" != "success" ] || [ "${{ needs.secrets.result }}" != "success" ]; then
+            echo "Required checks failed: test=${{ needs.test.result }} sdk=${{ needs.sdk.result }} secrets=${{ needs.secrets.result }}"
             exit 1
           fi

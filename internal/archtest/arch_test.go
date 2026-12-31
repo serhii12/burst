@@ -1079,6 +1079,12 @@ func (l *loader) units(t *testing.T, pkg string, parsed map[string]*ast.File, mi
 	return out
 }
 
+// foreign reports whether a directory holds what others wrote: test data, the tools of the
+// SDKs, or the files of an editor.
+func foreign(name string) bool {
+	return name == "testdata" || name == "node_modules" || strings.HasPrefix(name, ".")
+}
+
 func TestArchitecture(t *testing.T) {
 	root, err := filepath.Abs("../..")
 	if err != nil {
@@ -1086,7 +1092,7 @@ func TestArchitecture(t *testing.T) {
 	}
 	src, dirs, unchecked := newTree(root), map[string]bool{}, map[string]bool{}
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() && d.Name() == "testdata" {
+		if err == nil && d.IsDir() && p != root && foreign(d.Name()) {
 			return filepath.SkipDir
 		}
 		if err == nil && strings.HasSuffix(p, ".go") {

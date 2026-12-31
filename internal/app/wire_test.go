@@ -1061,3 +1061,95 @@ func (g *trigger) Write(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
+
+const madeFrom = `Made from schemas/v1.json by "BURST_UPDATE=1 go test ./internal/app". Don't edit it.`
+
+// TestSDKRecords keeps the types of the SDKs equal to the schema, byte for byte.
+func TestSDKRecords(t *testing.T) {
+	d := readSchema(t)
+	golden(t, "../../sdk/typescript/src/records.gen.ts", []byte(typescript(d)))
+}
+
+func words(raw []json.RawMessage) []string {
+	var out []string
+	for _, r := range raw {
+		out = append(out, string(r))
+	}
+	return out
+}
+
+func typescript(d *schema) string {
+	var b strings.Builder
+	var typed func(s *schema) string
+	typed = func(s *schema) string {
+		switch {
+		case s.Ref != "":
+			name, _ := d.resolve(s.Ref)
+			return name
+		case s.Const != nil:
+			return string(s.Const)
+		case s.Enum != nil:
+			return strings.Join(words(s.Enum), " | ")
+		case s.Type == "array":
+			return "readonly " + typed(s.Items) + "[]"
+		case s.Type == "integer":
+			return "number"
+		}
+		return s.Type
+	}
+	note := func(indent, text string) {
+		if text != "" {
+			fmt.Fprintf(&b, "%s/** %s */\n", indent, text)
+		}
+	}
+	fmt.Fprintf(&b, "// %s\n", madeFrom)
+	var required strings.Builder
+	for _, def := range d.Defs {
+		b.WriteString("\n")
+		note("", def.s.Description)
+		switch {
+		case def.s.Type == "object":
+			fmt.Fprintf(&b, "export interface %s {\n", def.name)
+			for _, p := range def.s.Properties {
+				note("  ", p.s.Description)
+				optional := "?"
+				if slices.Contains(def.s.Required, p.name) {
+					optional = ""
+				}
+				fmt.Fprintf(&b, "  readonly %s%s: %s;\n", p.name, optional, typed(p.s))
+			}
+			b.WriteString("}\n")
+		case def.s.OneOf != nil:
+			fmt.Fprintf(&b, "export type %s =", def.name)
+			for i, form := range def.s.OneOf {
+				end := ""
+				if i == len(def.s.OneOf)-1 {
+					end = ";"
+				}
+				fmt.Fprintf(&b, "\n  | %s%s // %s", form.Const, end, form.Description)
+			}
+			b.WriteString("\n")
+		default:
+			fmt.Fprintf(&b, "export type %s = %s;\n", def.name, typed(def.s))
+		}
+	}
+	var names []string
+	for _, form := range d.OneOf {
+		name, s := d.resolve(form.Ref)
+		names = append(names, name)
+		fmt.Fprintf(&required, "  %s: [%s],\n", name, quoted(s.Required))
+	}
+	b.WriteString("\n")
+	note("", d.Description)
+	fmt.Fprintf(&b, "export type WireRecord =\n  | %s;\n", strings.Join(names, "\n  | "))
+	fmt.Fprintf(&b, "\n/** The fields that each record always has. */\nexport const REQUIRED = {\n%s} as const;\n", required.String())
+	return b.String()
+}
+
+func quoted(list []string) string {
+	var out []string
+	for _, s := range list {
+		out = append(out, strconv.Quote(s))
+	}
+	return strings.Join(out, ", ")
+}
