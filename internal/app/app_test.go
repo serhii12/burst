@@ -325,6 +325,46 @@ func TestBoatWithPersonalLoginsNeverRunsAJob(t *testing.T) {
 	}
 }
 
+// TestAnUnprovenIsolationNeverRunsAJob: the cloud takes the create request, but the machine that
+// it shows isn't the one that the profile asked for.
+func TestAnUnprovenIsolationNeverRunsAJob(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		cloud, options, code string
+		drift                func(view map[string]any)
+	}{
+		"boat enforces nothing": {"boat", `{"org":"acct-boat","deny_egress":true}`, "network_not_enforced", func(view map[string]any) { object(t, view, "network")["status"] = "none" }},
+		"boat is open":          {"boat", `{"org":"acct-boat","egress":["a.com"]}`, "network_mismatch", func(view map[string]any) { object(t, view, "network")["mode"] = "open" }},
+		"boat lets others in":   {"boat", `{"org":"acct-boat","inbound":"boat-only"}`, "network_mismatch", func(view map[string]any) { object(t, view, "network")["inboundAllow"] = []string{"x"} }},
+		"instabox has a vault":  {"instabox", `{"template_id":"agent-browser","restricted":true}`, "vault_attached", func(view map[string]any) { view["vault"] = true }},
+		"a vault, open network": {"instabox", `{"template_id":"agent-browser"}`, "vault_attached", func(view map[string]any) { view["vault"] = true }},
+		"instabox is open":      {"instabox", `{"template_id":"agent-browser","restricted":true}`, "network_mismatch", func(view map[string]any) { view["networkPolicy"] = map[string]any{"outbound": "open"} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, tt.cloud)
+			h.edit(func(c map[string]any) {
+				object(t, c, "profiles", tt.cloud)["options"] = json.RawMessage(tt.options)
+			})
+			sim := h.clouds[tt.cloud]
+			sim.Drift = tt.drift
+			if tt.cloud == "boat" {
+				sim.Tier = "500" // the plan that has network rules
+			}
+			code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "echo", "ran")
+			commands, creates := len(sim.Requests("POST", "/commands"))+len(sim.Requests("POST", "/exec")), 0
+			for _, r := range sim.Requests("POST", "") {
+				if strings.HasSuffix(r.Path, "/sandboxes") || strings.HasSuffix(r.Path, "/machines") {
+					creates++
+				}
+			}
+			if code != 2 || strings.Contains(out, "ran") || !strings.Contains(errs, tt.code) || commands != 0 || creates != 1 || len(sim.Requests("DELETE", "")) != 1 || len(sim.Alive()) != 0 {
+				t.Errorf("exit %d out %q, %d creates, %d commands, alive %v\n%s", code, out, creates, commands, sim.Alive(), errs)
+			}
+		})
+	}
+}
+
 func TestShardsAndPrefixes(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")

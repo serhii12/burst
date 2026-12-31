@@ -167,6 +167,98 @@ func TestCollectOfAGoneSandboxSendsNothing(t *testing.T) {
 	})
 }
 
+// doubtful answers like its Fake, and changes each answer about a sandbox once doubt is set.
+type doubtful struct {
+	*providertest.Fake
+	doubt func(provider.Observation) (provider.Observation, error)
+}
+
+func (d *doubtful) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
+	obs, err := d.Fake.Inspect(ctx, ref)
+	if d.doubt == nil || err != nil || obs.Phase == provider.PhaseGone {
+		return obs, err
+	}
+	return d.doubt(obs)
+}
+
+// rewrite changes a lease on the disk, between two processes.
+func (l *lab) rewrite(id string, change func(*lease.Lease)) {
+	l.t.Helper()
+	file := l.store.Path(id, "lease.json")
+	raw, err := l.store.Disk().ReadFile(file)
+	var ls lease.Lease
+	if err := errors.Join(err, json.Unmarshal(raw, &ls)); err != nil {
+		l.t.Fatal(err)
+	}
+	change(&ls)
+	raw, err = json.Marshal(ls)
+	if err := errors.Join(err, l.store.Disk().WriteAtomic(file, raw, 0o600, false)); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+// TestCollectRunsNothingInADoubtfulSandbox: the controller has died, and the sandbox is still
+// ours. But it isn't ready or its isolation isn't proven, so it only gets deleted.
+func TestCollectRunsNothingInADoubtfulSandbox(t *testing.T) {
+	in := func(phase provider.Phase) func(provider.Observation) (provider.Observation, error) {
+		return func(obs provider.Observation) (provider.Observation, error) { obs.Phase = phase; return obs, nil }
+	}
+	refused := func(phase provider.Phase, kind provider.FaultKind, code string) func(provider.Observation) (provider.Observation, error) {
+		return func(obs provider.Observation) (provider.Observation, error) {
+			obs.Phase = phase
+			return obs, &provider.Fault{Kind: kind, Effect: provider.EffectAccepted, Op: "inspect", Code: code}
+		}
+	}
+	for name, tt := range map[string]struct {
+		doubt   func(provider.Observation) (provider.Observation, error)
+		outcome lease.Outcome // unless the lease remembers a failure
+		detail  string
+	}{
+		"isolation unproven":     {refused(provider.PhaseUnknown, provider.FaultIsolation, "network_mismatch"), lease.OutcomeInfraFailed, "network_mismatch"},
+		"ready, but no deadline": {refused(provider.PhaseReady, provider.FaultConfig, "no_delete_at"), lease.OutcomeInfraFailed, "no_delete_at"},
+		"pending":                {in(provider.PhasePending), lease.OutcomeInfraFailed, "sandbox is pending"},
+		"unknown":                {in(provider.PhaseUnknown), lease.OutcomeInfraFailed, "sandbox is unknown"},
+		"failed":                 {in(provider.PhaseFailed), lease.OutcomeInfraFailed, "sandbox is failed"},
+		"inactive":               {in(provider.PhaseInactive), lease.OutcomeLost, "sandbox is inactive"},
+	} {
+		for _, at := range []lease.Phase{lease.Running, lease.Collecting} {
+			for _, known := range []bool{false, true} { // how the work ended
+				t.Run(fmt.Sprintf("%s/%s/known=%v", name, at, known), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						f := &doubtful{Fake: providertest.NewFake("a")}
+						l := newLab(t, profile("one", f))
+						dead := l.halt(at)
+						outcome, detail, one := tt.outcome, tt.detail, 1
+						if known {
+							outcome, detail = lease.OutcomeJobFailed, "exit 1"
+						}
+						l.rewrite(dead.ID, func(ls *lease.Lease) {
+							if ls.Outcome, ls.Exit, ls.Detail = lease.OutcomeNone, nil, ""; known {
+								ls.Outcome, ls.Exit, ls.Detail = lease.OutcomeJobFailed, &one, "exit 1"
+							}
+						})
+						var sent []string
+						f.OnCall = func(op string, _ provider.Ref) {
+							if op == "exec" || op == "put" || op == "get" {
+								sent = append(sent, op)
+							}
+						}
+						f.doubt = tt.doubt
+						looks := f.Calls("inspect")
+						res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+						if ls := res.Lease; err != nil || ls.Outcome != outcome || !strings.Contains(ls.Detail, detail) || ls.Phase != lease.Deleted || len(f.IDs()) != 0 || f.Calls("delete") != 1 {
+							t.Errorf("%d deletes, left %v, %+v %v", f.Calls("delete"), f.IDs(), ls, err)
+						}
+						if len(sent) != 0 || f.Calls("inspect")-looks != 2 { // one look before the work, one before the delete
+							t.Errorf("sent %v after %d looks", sent, f.Calls("inspect")-looks)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
 // TestBootLeavesAForeignSandboxAlone: the create names a sandbox whose labels don't
 // prove that it's ours, from the first look on or only at the end of the boot.
 func TestBootLeavesAForeignSandboxAlone(t *testing.T) {
