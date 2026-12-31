@@ -104,7 +104,7 @@ func (a *Adapter) readyDetail(ctx context.Context, op string, ref provider.Ref) 
 		f.Op, f.Effect = op, provider.EffectRejected
 		return accessToken{}, f
 	}
-	obs, token, err := a.detail(ctx, provider.Ref{ID: ref.ID}, ref.NotAfter)
+	obs, token, err := a.detail(ctx, provider.Ref{ID: ref.ID}, ref.NotAfter, true)
 	if err != nil {
 		return unsent(provider.AsFault(err))
 	}
@@ -132,7 +132,7 @@ func (a *Adapter) classifyEnvd(ctx context.Context, op string, ref provider.Ref,
 // corroborate asks the control plane once about a sandbox that didn't answer. Without a clear
 // word f stays as it is. The caller has given its turn at the Pacer back.
 func (a *Adapter) corroborate(ctx context.Context, op string, ref provider.Ref, f *provider.Fault) *provider.Fault {
-	obs, _, err := a.detail(ctx, provider.Ref{ID: ref.ID}, time.Time{})
+	obs, _, err := a.detail(ctx, provider.Ref{ID: ref.ID}, time.Time{}, false)
 	if err != nil {
 		return f
 	}
@@ -180,7 +180,27 @@ func guestHeader(ref provider.Ref, token accessToken) http.Header {
 	return http.Header{"E2b-Sandbox-Id": {ref.ID}, "E2b-Sandbox-Port": {envdPort}, "X-Access-Token": {token.reveal()}}
 }
 
-func plain(encoding string) bool { return encoding == "" || strings.EqualFold(encoding, "identity") }
+// plain reports whether the header name speaks of no encoding. A second value can contradict
+// the first one, and Header.Get would hide it.
+func plain(h http.Header, name string) bool {
+	switch values := h.Values(name); len(values) {
+	case 0:
+		return true
+	case 1:
+		return values[0] == "" || strings.EqualFold(values[0], "identity")
+	}
+	return false
+}
+
+// carriesStream wants the one type of a command, and no encoding around or inside of it.
+func carriesStream(h http.Header) bool {
+	kinds := h.Values("Content-Type")
+	if len(kinds) != 1 || !plain(h, "Content-Encoding") || !plain(h, "Connect-Content-Encoding") {
+		return false
+	}
+	kind, _, err := mime.ParseMediaType(kinds[0])
+	return err == nil && kind == streamType
+}
 
 // Exec implements provider.Provider. The cloud knows no key for a command, so it is sent once.
 func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
@@ -235,8 +255,7 @@ func (a *Adapter) start(ctx context.Context, r httpx.Req) (provider.ExecResult, 
 		return provider.ExecResult{}, err
 	}
 	defer resp.Body.Close()
-	kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || kind != streamType || resp.StatusCode != http.StatusOK || !plain(resp.Header.Get("Content-Encoding")) || !plain(resp.Header.Get("Connect-Content-Encoding")) {
+	if resp.StatusCode != http.StatusOK || !carriesStream(resp.Header) {
 		return provider.ExecResult{}, notEnvd("exec", resp.StatusCode)
 	}
 	return readExecStream(resp.Body, resp.ContentLength)
@@ -304,17 +323,25 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 		return 0, a.classifyEnvd(ctx, "get", ref, err)
 	}
 	defer resp.Body.Close()
-	if !plain(resp.Header.Get("Content-Encoding")) {
+	if !plain(resp.Header, "Content-Encoding") {
 		return 0, &provider.Fault{Kind: provider.FaultTerminal, Effect: provider.EffectRejected, Provider: name, Op: "get", Status: resp.StatusCode, Code: "encoded_reply"}
 	}
-	if kind := resp.Header.Get("Content-Type"); resp.StatusCode != http.StatusOK || kind != "" && !carriesFile(kind) {
+	if resp.StatusCode != http.StatusOK || !carriesFile(resp.Header) {
 		return 0, notEnvd("get", resp.StatusCode)
 	}
 	return httpx.CopyBody(w, resp, limit, name)
 }
 
-// carriesFile refuses the types that an error page or an error reply has.
-func carriesFile(contentType string) bool {
-	kind, _, err := mime.ParseMediaType(contentType)
-	return err == nil && kind != "application/json" && kind != "text/html"
+// carriesFile refuses the types that an error page or an error reply has, and more than one
+// type. A reply without any is fine.
+func carriesFile(h http.Header) bool {
+	switch kinds := h.Values("Content-Type"); {
+	case len(kinds) == 0, len(kinds) == 1 && kinds[0] == "":
+		return true
+	case len(kinds) > 1:
+		return false
+	default:
+		kind, _, err := mime.ParseMediaType(kinds[0])
+		return err == nil && kind != "application/json" && kind != "text/html"
+	}
 }

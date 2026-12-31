@@ -581,9 +581,9 @@ func (a *Adapter) keepsEgress(d sandboxDetail) bool {
 	return is(d.Internet, true) && len(n.DenyOut) == 0
 }
 
-// detail reads one sandbox and judges it. The token is empty unless the sandbox may work.
-// While a deletion runs, a flaw is no error: the engine must see that the sandbox lives on.
-func (a *Adapter) detail(ctx context.Context, ref provider.Ref, notAfter time.Time) (provider.Observation, accessToken, error) {
+// detail reads one sandbox and judges it. The token is empty unless the sandbox may work, and
+// a flaw is no error while a deletion runs, or the engine would miss that the sandbox lives on.
+func (a *Adapter) detail(ctx context.Context, ref provider.Ref, notAfter time.Time, replay bool) (provider.Observation, accessToken, error) {
 	op, none := "inspect", accessToken{}
 	if ref.DeleteOp != "" {
 		op = "delete"
@@ -593,7 +593,7 @@ func (a *Adapter) detail(ctx context.Context, ref provider.Ref, notAfter time.Ti
 		return obs, none, provider.Reject(provider.FaultTerminal, name, op, "the sandbox ID is not valid")
 	}
 	var d sandboxDetail
-	meta, err := a.ctl.JSON(ctx, httpx.Req{Method: "GET", Path: "/sandboxes/" + ref.ID, Replay: true, Strict: true, Cleanup: ref.DeleteOp != "", NotAfter: notAfter}, &d, replyMax)
+	meta, err := a.ctl.JSON(ctx, httpx.Req{Method: "GET", Path: "/sandboxes/" + ref.ID, Replay: replay, Strict: true, Cleanup: ref.DeleteOp != "", NotAfter: notAfter}, &d, replyMax)
 	if err != nil {
 		if f := ctlFault(op, err); f.Kind != provider.FaultGone {
 			return obs, none, f
@@ -634,7 +634,7 @@ func (a *Adapter) detail(ctx context.Context, ref provider.Ref, notAfter time.Ti
 
 // Inspect implements provider.Provider.
 func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
-	obs, _, err := a.detail(ctx, ref, time.Time{})
+	obs, _, err := a.detail(ctx, ref, time.Time{}, true)
 	return obs, err
 }
 

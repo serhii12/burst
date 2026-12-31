@@ -1103,13 +1103,15 @@ func TestDataPlaneAsksTheControlPlane(t *testing.T) {
 	for name, answer := range map[string]func(http.ResponseWriter){"502": bad, "502 page": page, "unavailable": word} {
 		for state, tt := range map[string]struct {
 			change func(*providertest.E2B, string)
+			status int // of the control plane from then on, 0 for its real answer
 			kind   provider.FaultKind
 			code   string
 		}{
-			"gone":    {func(c *providertest.E2B, id string) { c.Kill(id) }, provider.FaultGone, "sandbox_gone"},
-			"paused":  {func(c *providertest.E2B, id string) { c.Pause(id) }, provider.FaultInactive, "paused"},
-			"running": {func(*providertest.E2B, string) {}, provider.FaultRetryable, map[string]string{"502": "", "502 page": "foreign_reply", "unavailable": "unavailable"}[name]},
-			"silent":  {nil, provider.FaultRetryable, map[string]string{"502": "", "502 page": "foreign_reply", "unavailable": "unavailable"}[name]},
+			"gone":    {func(c *providertest.E2B, id string) { c.Kill(id) }, 0, provider.FaultGone, "sandbox_gone"},
+			"paused":  {func(c *providertest.E2B, id string) { c.Pause(id) }, 0, provider.FaultInactive, "paused"},
+			"running": {func(*providertest.E2B, string) {}, 0, provider.FaultRetryable, map[string]string{"502": "", "502 page": "foreign_reply", "unavailable": "unavailable"}[name]},
+			"silent":  {func(*providertest.E2B, string) {}, 400, provider.FaultRetryable, map[string]string{"502": "", "502 page": "foreign_reply", "unavailable": "unavailable"}[name]},
+			"down":    {func(*providertest.E2B, string) {}, 503, provider.FaultRetryable, map[string]string{"502": "", "502 page": "foreign_reply", "unavailable": "unavailable"}[name]},
 		} {
 			for _, op := range []string{"exec", "put", "get"} {
 				if name == "unavailable" && op != "exec" {
@@ -1124,13 +1126,12 @@ func TestDataPlaneAsksTheControlPlane(t *testing.T) {
 					c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
 						switch {
 						case r.Header.Get("E2b-Sandbox-Id") != "":
-							if broke = true; tt.change != nil {
-								tt.change(c, ref.ID)
-							}
+							broke = true
+							tt.change(c, ref.ID)
 							answer(w)
 							return true
-						case broke && tt.change == nil:
-							providertest.WriteJSON(w, 400, providertest.E2BError(400, ""))
+						case broke && tt.status != 0:
+							providertest.WriteJSON(w, tt.status, providertest.E2BError(tt.status, ""))
 							return true
 						}
 						return false
@@ -1238,6 +1239,57 @@ func TestExecRepliesOfAnotherKind(t *testing.T) {
 		} else {
 			want(t, name, err, provider.FaultRetryable, provider.EffectUncertain, "foreign_reply")
 		}
+	}
+}
+
+// unread is a body that nobody may touch.
+type unread struct{ t *testing.T }
+
+func (u unread) Read([]byte) (int, error) {
+	u.t.Error("the body was read")
+	return 0, io.EOF
+}
+
+// TestHeadersThatDisagree: a second value of a header can contradict the first one, so the body
+// may be anything.
+func TestHeadersThatDisagree(t *testing.T) {
+	const page, squeezed, inside = "Content-Type", "Content-Encoding", "Connect-Content-Encoding"
+	for name, tt := range map[string]struct {
+		op     string
+		header string
+		values []string
+		code   string
+	}{
+		"exec, two types":                 {"exec", page, []string{streamType, "text/html"}, "foreign_reply"},
+		"exec, the same type twice":       {"exec", page, []string{streamType, streamType}, "foreign_reply"},
+		"exec, two types in one":          {"exec", page, []string{streamType + ", text/html"}, "foreign_reply"},
+		"exec, no type":                   {"exec", page, nil, "foreign_reply"},
+		"exec, gzip comes second":         {"exec", squeezed, []string{"identity", "gzip"}, "foreign_reply"},
+		"exec, gzip after nothing":        {"exec", squeezed, []string{"", "gzip"}, "foreign_reply"},
+		"exec, identity twice":            {"exec", squeezed, []string{"identity", "identity"}, "foreign_reply"},
+		"exec, messages with gzip second": {"exec", inside, []string{"identity", "gzip"}, "foreign_reply"},
+		"exec, messages identity twice":   {"exec", inside, []string{"identity", "identity"}, "foreign_reply"},
+		"get, two types":                  {"get", page, []string{fileType, "text/html"}, "foreign_reply"},
+		"get, a type after nothing":       {"get", page, []string{"", "application/json"}, "foreign_reply"},
+		"get, the same type twice":        {"get", page, []string{fileType, fileType}, "foreign_reply"},
+		"get, gzip comes second":          {"get", squeezed, []string{"identity", "gzip"}, "encoded_reply"},
+		"get, gzip after nothing":         {"get", squeezed, []string{"", "gzip"}, "encoded_reply"},
+		"get, identity twice":             {"get", squeezed, []string{"identity", "identity"}, "encoded_reply"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := offline(t, func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "api.e2b.app" {
+					return ready(), nil
+				}
+				resp := good(200, map[string]string{"exec": streamType, "get": fileType}[tt.op], unread{t}, -1)
+				resp.Header[tt.header] = tt.values
+				return resp, nil
+			})
+			err := guestCalls(t, a, provider.Ref{ID: "i", WorkDir: workDir})[tt.op]()
+			if f := provider.AsFault(err); f == nil || f.Code != tt.code {
+				t.Errorf("%+v, want code %q", f, tt.code)
+			}
+		})
 	}
 }
 
