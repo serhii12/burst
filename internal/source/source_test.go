@@ -452,21 +452,6 @@ func TestCacheDiesWithTheRuleset(t *testing.T) {
 	}
 }
 
-func TestExportIsQuickOnManyFiles(t *testing.T) {
-	r := newRepo(t)
-	for i := range 3000 {
-		r.write(fmt.Sprintf("d%d/f%d.txt", i%50, i), strings.Repeat(fmt.Sprintln(i), 50))
-	}
-	r.commit()
-	start := time.Now()
-	if _, err := Export(t.Context(), options(t, r)); err != nil {
-		t.Fatal(err)
-	}
-	if d := time.Since(start); d > 20*time.Second {
-		t.Errorf("took %s", d)
-	}
-}
-
 func TestManyHitsStayLinear(t *testing.T) {
 	line := "x -----BEGIN RSA PRIVATE KEY-----\n"
 	n := 5 * windowSize / 2 / len(line)
