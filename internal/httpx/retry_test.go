@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"errors"
+	"net/http"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -35,8 +36,9 @@ func TestEachTryMovesTheCall(t *testing.T) {
 		stopped = attempt{err: errors.New("canceled"), fault: provider.Fault{Kind: provider.FaultCanceled}, unsent: true}
 		ended   = away
 		patient = away
+		waiting = lost
 	)
-	ended.over, patient.pause = true, maxInlineRetry+1
+	ended.over, patient.pause, waiting.pause = true, maxInlineRetry+1, maxInlineRetry+1
 	for name, tt := range map[string]struct {
 		once  bool // the request must not be sent twice
 		tries []attempt
@@ -55,6 +57,7 @@ func TestEachTryMovesTheCall(t *testing.T) {
 		"refused":                           {false, []attempt{denied}, callFailedClean},
 		"too late":                          {false, []attempt{late}, callFailedClean},
 		"away three times":                  {false, []attempt{away, away, away}, callFailedUncertain},
+		"cut, with a long wait":             {false, []attempt{waiting}, callFailedUncertain},
 		"away for long":                     {false, []attempt{patient}, callFailedUncertain},
 		"away, and the time is up":          {false, []attempt{ended}, callFailedUncertain},
 		"no such 5xx is passing":            {false, []attempt{broken}, callFailedUncertain},
@@ -145,6 +148,42 @@ func TestARefusalIsReadOnceAndNotRepeated(t *testing.T) {
 				}
 				if f := ToFault("x", "create", err, classify); f.Effect != want {
 					t.Errorf("effect %d: %+v", f.Effect, f)
+				}
+			})
+		})
+	}
+}
+
+// TestAFaultOfTheReaderAsksForItsPause: a reply inside 2xx can hold a refusal of its own. Its
+// wait counts like Retry-After, and a long one is for the caller to handle.
+func TestAFaultOfTheReaderAsksForItsPause(t *testing.T) {
+	for name, tt := range map[string]struct {
+		kind   provider.FaultKind
+		status int
+		after  time.Duration
+		replay bool
+		sent   int
+	}{
+		"no wait":              {provider.FaultRetryable, 503, 0, true, 3},
+		"a short wait":         {provider.FaultRetryable, 503, maxInlineRetry, true, 3},
+		"a long wait":          {provider.FaultRetryable, 503, maxInlineRetry + time.Millisecond, true, 1},
+		"a refusal":            {provider.FaultConfig, 400, 0, true, 1},
+		"not to be repeated":   {provider.FaultRetryable, 503, 0, false, 1},
+		"no status of its own": {provider.FaultRetryable, 0, 0, true, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				wire := &steps{list: []step{{status: 200, body: "x"}}}
+				start := time.Now()
+				_, err := New(Options{BaseURL: "https://x.invalid", Transport: wire}).Call(t.Context(), Req{Method: "POST", Path: "/", Raw: []byte("a"), Replay: tt.replay}, func(*http.Response) error {
+					return &provider.Fault{Kind: tt.kind, Status: tt.status, RetryAfter: tt.after}
+				})
+				want := tt.status
+				if want == 0 {
+					want = 200
+				}
+				if f := provider.AsFault(err); f == nil || f.Status != want || f.Kind != tt.kind || wire.sent != tt.sent || tt.after > 0 && time.Since(start) != time.Duration(tt.sent-1)*tt.after {
+					t.Errorf("%d requests in %s: %+v", wire.sent, time.Since(start), f)
 				}
 			})
 		})

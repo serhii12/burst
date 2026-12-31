@@ -1,9 +1,10 @@
 // Package httpx is the Module for bounded HTTPS calls to a sandbox cloud.
 //
-// Its Interface has two calls, JSON and Stream. Its Implementation never
-// follows a redirect, never reads a proxy variable, caps every reply, retries
-// only what the caller marked as safe, and never puts a header, a body or a
-// URL in an error.
+// Its Interface has three calls: JSON, Call for a reply that the caller reads by
+// itself, and Stream for one that stays open. Its Implementation never follows a
+// redirect, never reads a proxy variable, caps every reply that it reads, retries
+// only what the caller marked as safe, and never puts a header, a body or a URL
+// in an error.
 package httpx
 
 import (
@@ -97,13 +98,14 @@ func New(o Options) *Client {
 	}
 }
 
-// Req is one request.
+// Req is one request. At most one of JSON, Raw and Body is set.
 type Req struct {
 	Method string
 	Path   string // below the base URL. A full https URL only with NoAuth
 	Query  url.Values
 	Header http.Header
 	JSON   any
+	Raw    []byte // a complete body of any media type, see Content-Type in Header
 	Body   io.Reader
 	Size   int64 // exact length, required with Body
 	// Replay marks a request that is safe to send twice: a GET, or a mutation
@@ -142,16 +144,39 @@ func (e *StatusError) Error() string { return fmt.Sprintf("HTTP %d", e.Status) }
 // JSON sends r and decodes the reply into out, which may be nil. It ignores unknown fields.
 // An outage in a later try never hides that an earlier one got an answer.
 func (c *Client) JSON(ctx context.Context, r Req, out any, maxResp int64) (*Meta, error) {
-	var payload []byte
-	if r.JSON != nil {
-		var err error
-		if payload, err = json.Marshal(r.JSON); err != nil {
-			return nil, local("encode request: %w", err)
+	return c.Call(ctx, r, func(resp *http.Response) error {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+		if err != nil {
+			return err
 		}
+		if int64(len(body)) > maxResp {
+			return &provider.Fault{Kind: provider.FaultTerminal, Err: fmt.Errorf("reply is larger than %d bytes", maxResp)}
+		}
+		if r.Strict {
+			if err := Unambiguous(body); err != nil {
+				return &provider.Fault{Kind: provider.FaultTerminal, Code: "ambiguous_reply", Err: errors.New("the reply is not JSON with one value per name")}
+			}
+		}
+		if out != nil {
+			if err := json.Unmarshal(body, out); err != nil {
+				// The text of a JSON error can quote the reply, so drop it.
+				return &provider.Fault{Kind: provider.FaultTerminal, Err: errors.New("reply is not the expected JSON")}
+			}
+		}
+		return nil
+	})
+}
+
+// Call sends r and hands each reply inside 2xx to read, which must not keep it. It sends r
+// again by the rules of JSON. A fault of read is one try, and so is a body that breaks off.
+func (c *Client) Call(ctx context.Context, r Req, read func(*http.Response) error) (*Meta, error) {
+	payload, err := r.payload()
+	if err != nil {
+		return nil, err
 	}
 	call := callRetry{replay: r.Replay && r.Body == nil}
 	for {
-		meta, err := c.once(ctx, r, payload, out, maxResp)
+		meta, err := c.once(ctx, r, payload, read)
 		call = call.after(c.read(ctx, err))
 		switch {
 		case call.stage == callSucceeded:
@@ -170,30 +195,23 @@ func (c *Client) JSON(ctx context.Context, r Req, out any, maxResp int64) (*Meta
 	}
 }
 
-func (c *Client) once(ctx context.Context, r Req, payload []byte, out any, maxResp int64) (*Meta, error) {
+// once closes the reply before it returns, so no pause keeps a slot of the Pacer.
+func (c *Client) once(ctx context.Context, r Req, payload []byte, read func(*http.Response) error) (*Meta, error) {
 	resp, err := c.send(ctx, r, payload)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
-	if err != nil {
-		f := transport(err)
-		f.Status = resp.StatusCode // the cloud did answer, so this is no outage
-		return nil, f
-	}
-	if int64(len(body)) > maxResp {
-		return nil, &provider.Fault{Kind: provider.FaultTerminal, Status: resp.StatusCode, Err: fmt.Errorf("reply is larger than %d bytes", maxResp)}
-	}
-	if r.Strict {
-		if err := Unambiguous(body); err != nil {
-			return nil, &provider.Fault{Kind: provider.FaultTerminal, Status: resp.StatusCode, Code: "ambiguous_reply", Err: errors.New("the reply is not JSON with one value per name")}
-		}
-	}
-	if out != nil {
-		if err := json.Unmarshal(body, out); err != nil {
-			// The text of a JSON error can quote the reply, so drop it.
-			return nil, &provider.Fault{Kind: provider.FaultTerminal, Status: resp.StatusCode, Err: errors.New("reply is not the expected JSON")}
+	if read != nil {
+		if err := read(resp); err != nil {
+			f, ok := errors.AsType[*provider.Fault](err)
+			if !ok {
+				f = transport(err)
+			}
+			if f.Status == 0 {
+				f.Status = resp.StatusCode // the cloud did answer, so this is no outage
+			}
+			return nil, f
 		}
 	}
 	return &Meta{Status: resp.StatusCode, Header: resp.Header}, nil
@@ -202,14 +220,26 @@ func (c *Client) once(ctx context.Context, r Req, payload []byte, out any, maxRe
 // Stream sends r once and returns the open reply. The caller closes the body.
 // A status outside 2xx becomes a StatusError.
 func (c *Client) Stream(ctx context.Context, r Req) (*http.Response, error) {
-	var payload []byte
-	if r.JSON != nil {
-		var err error
-		if payload, err = json.Marshal(r.JSON); err != nil {
-			return nil, local("encode request: %w", err)
-		}
+	payload, err := r.payload()
+	if err != nil {
+		return nil, err
 	}
 	return c.send(ctx, r, payload)
+}
+
+// payload returns a body that is complete in memory, or nil.
+func (r Req) payload() ([]byte, error) {
+	if r.JSON != nil && r.Raw != nil || r.Body != nil && (r.JSON != nil || r.Raw != nil) {
+		return nil, local("request sets more than one body")
+	}
+	if r.JSON == nil {
+		return r.Raw, nil
+	}
+	payload, err := json.Marshal(r.JSON)
+	if err != nil {
+		return nil, local("encode request: %w", err)
+	}
+	return payload, nil
 }
 
 func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Response, error) {
@@ -220,13 +250,8 @@ func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Respons
 	var body io.Reader
 	size := int64(0)
 	switch {
-	case payload != nil:
+	case len(payload) > 0:
 		body, size = bytes.NewReader(payload), int64(len(payload))
-		if !r.Replay {
-			// net/http resends a request by itself when it can rewind the body and
-			// sees an Idempotency-Key. An opaque reader can't be rewound.
-			body = struct{ io.Reader }{body}
-		}
 	case r.Body != nil:
 		if r.Size < 0 {
 			return nil, local("request body has no known size")
@@ -234,6 +259,11 @@ func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Respons
 		if size = r.Size; size > 0 {
 			body = r.Body
 		}
+	}
+	if body != nil && !r.Replay {
+		// net/http resends a request by itself when it can rewind the body and
+		// sees an Idempotency-Key. An opaque reader can't be rewound.
+		body = struct{ io.Reader }{body}
 	}
 	req, err := http.NewRequestWithContext(ctx, r.Method, target, body)
 	if err != nil {
@@ -243,9 +273,9 @@ func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Respons
 	for k, v := range r.Header {
 		req.Header[http.CanonicalHeaderKey(k)] = v
 	}
-	if payload != nil {
+	if r.JSON != nil {
 		req.Header.Set("Content-Type", "application/json")
-	} else if r.Body != nil && req.Header.Get("Content-Type") == "" {
+	} else if (r.Raw != nil || r.Body != nil) && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/octet-stream")
 	}
 	req.Header.Set("User-Agent", c.agent)

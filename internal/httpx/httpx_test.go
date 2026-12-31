@@ -210,45 +210,165 @@ func TestParseRetryAfter(t *testing.T) {
 // TestCreateIsOnePostOnTheWire uses the real transport. It resends a POST with an
 // Idempotency-Key by itself when a kept connection dies, unless the body is opaque.
 func TestCreateIsOnePostOnTheWire(t *testing.T) {
-	for _, replay := range []bool{false, true} {
-		t.Run(fmt.Sprintf("replay=%v", replay), func(t *testing.T) {
-			var posts atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodGet {
-					io.WriteString(w, "{}")
+	kinds := map[string]func(*Req){
+		"json": func(r *Req) { r.JSON = 1 },
+		"raw":  func(r *Req) { r.Raw = []byte("1") },
+		"body": func(r *Req) { r.Body, r.Size = strings.NewReader("1"), 1 },
+	}
+	for kind, fill := range kinds {
+		for _, replay := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/replay=%v", kind, replay), func(t *testing.T) {
+				var posts atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodGet {
+						io.WriteString(w, "{}")
+						return
+					}
+					if got, err := io.ReadAll(r.Body); string(got) != "1" || err != nil {
+						t.Errorf("body %q %v", got, err)
+					}
+					if posts.Add(1) > 1 {
+						io.WriteString(w, "{}")
+						return
+					}
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if tcp, ok := conn.(*net.TCPConn); ok {
+						tcp.SetLinger(0) // a reset, not a clean end
+					}
+					conn.Close()
+				}))
+				defer srv.Close()
+				c := New(Options{BaseURL: srv.URL})
+				if _, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/warm", Replay: true}, nil, 100); err != nil {
+					t.Fatal(err) // this connection is reused by the POST
+				}
+				post := Req{Method: "POST", Path: "/", Replay: replay, Header: http.Header{"Idempotency-Key": {"k"}}}
+				fill(&post)
+				_, err := c.JSON(t.Context(), post, nil, 100)
+				if replay {
+					if err != nil || posts.Load() != 2 {
+						t.Errorf("the control run made %d posts (%v), so this test proves nothing", posts.Load(), err)
+					}
 					return
 				}
-				io.Copy(io.Discard, r.Body)
-				if posts.Add(1) > 1 {
-					io.WriteString(w, "{}")
-					return
+				if f := provider.AsFault(err); posts.Load() != 1 || f == nil || f.Effect != provider.EffectUncertain {
+					t.Errorf("%d posts, %v", posts.Load(), err)
 				}
-				conn, _, err := http.NewResponseController(w).Hijack()
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				if tcp, ok := conn.(*net.TCPConn); ok {
-					tcp.SetLinger(0) // a reset, not a clean end
-				}
-				conn.Close()
-			}))
-			defer srv.Close()
-			c := New(Options{BaseURL: srv.URL})
-			if _, err := c.JSON(t.Context(), Req{Method: "GET", Path: "/warm", Replay: true}, nil, 100); err != nil {
-				t.Fatal(err) // this connection is reused by the POST
+			})
+		}
+	}
+}
+
+func TestOneBodyPerRequest(t *testing.T) {
+	var got atomic.Value
+	c := client(t, func(_ http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got.Store(fmt.Sprintf("%s|%s|%d", r.Header.Get("Content-Type"), body, r.ContentLength))
+	})
+	typed := http.Header{"Content-Type": {"application/grpc-web+proto"}}
+	for name, tt := range map[string]struct {
+		req  Req
+		want string // empty for a request that must stay at home
+	}{
+		"none":              {Req{}, "||0"},
+		"json":              {Req{JSON: 1}, "application/json|1|1"},
+		"json with a type":  {Req{JSON: 1, Header: typed}, "application/json|1|1"},
+		"raw":               {Req{Raw: []byte("ab")}, "application/octet-stream|ab|2"},
+		"raw with a type":   {Req{Raw: []byte("ab"), Header: typed}, "application/grpc-web+proto|ab|2"},
+		"empty raw":         {Req{Raw: []byte{}, Header: typed}, "application/grpc-web+proto||0"},
+		"body":              {Req{Body: strings.NewReader("ab"), Size: 2}, "application/octet-stream|ab|2"},
+		"body with a type":  {Req{Body: strings.NewReader("ab"), Size: 2, Header: typed}, "application/grpc-web+proto|ab|2"},
+		"json and raw":      {Req{JSON: 1, Raw: []byte("ab")}, ""},
+		"json and body":     {Req{JSON: 1, Body: strings.NewReader("ab"), Size: 2}, ""},
+		"raw and body":      {Req{Raw: []byte("ab"), Body: strings.NewReader("ab"), Size: 2}, ""},
+		"empty raw and one": {Req{Raw: []byte{}, JSON: 1}, ""},
+	} {
+		tt.req.Method, tt.req.Path = "POST", "/"
+		for _, stream := range []bool{true, false} {
+			if tt.req.Body != nil {
+				tt.req.Body = strings.NewReader("ab")
 			}
-			_, err := c.JSON(t.Context(), Req{Method: "POST", Path: "/", JSON: 1, Replay: replay, Header: http.Header{"Idempotency-Key": {"k"}}}, nil, 100)
-			if replay {
-				if err != nil || posts.Load() != 2 {
-					t.Errorf("the control run made %d posts (%v), so this test proves nothing", posts.Load(), err)
+			got.Store("")
+			var err error
+			if stream {
+				var resp *http.Response
+				if resp, err = c.Stream(t.Context(), tt.req); err == nil {
+					resp.Body.Close()
 				}
-				return
+			} else {
+				_, err = c.Call(t.Context(), tt.req, nil)
 			}
-			if f := provider.AsFault(err); posts.Load() != 1 || f == nil || f.Effect != provider.EffectUncertain {
-				t.Errorf("%d posts, %v", posts.Load(), err)
+			if tt.want != "" && err != nil || got.Load() != tt.want {
+				t.Errorf("%s, stream %v: sent %q, want %q (%v)", name, stream, got.Load(), tt.want, err)
 			}
+			if f := provider.AsFault(err); tt.want == "" && (f == nil || f.Effect != provider.EffectRejected) {
+				t.Errorf("%s, stream %v: %v", name, stream, err)
+			}
+		}
+	}
+}
+
+// watched is a reply that notes its end.
+type watched struct {
+	io.Reader
+	open *atomic.Int32
+}
+
+func (w watched) Close() error { w.open.Add(-1); return nil }
+
+// TestCallHoldsNoReplyInItsPause: with one slot of the Pacer, a reply that stays open during
+// the pause would block the account.
+func TestCallHoldsNoReplyInItsPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var open, sent atomic.Int32
+		p := NewPacer(1, 0, 0)
+		c := New(Options{BaseURL: "https://x.invalid", Pacer: p, Transport: wireFunc(func(r *http.Request) *http.Response {
+			if body, err := io.ReadAll(r.Body); string(body) != "ask" || err != nil {
+				t.Errorf("try %d sent %q %v", sent.Load(), body, err)
+			}
+			open.Add(1)
+			sent.Add(1)
+			return &http.Response{StatusCode: 200, Header: http.Header{"X": {"1"}}, Body: watched{strings.NewReader("abc"), &open}}
+		})})
+		go func() {
+			time.Sleep(100 * time.Millisecond) // shorter than any pause
+			if open.Load() != 0 || len(p.all) != 0 || len(p.general) != 0 {
+				t.Errorf("in the pause %d replies are open, with %d and %d slots", open.Load(), len(p.all), len(p.general))
+			}
+		}()
+		meta, err := c.Call(t.Context(), Req{Method: "POST", Path: "/", Raw: []byte("ask"), Replay: true}, func(resp *http.Response) error {
+			if sent.Load() < 3 {
+				return io.ErrUnexpectedEOF // the reply broke off
+			}
+			return nil
 		})
+		if err != nil || meta.Status != 200 || meta.Header.Get("X") != "1" || sent.Load() != 3 || open.Load() != 0 || len(p.all) != 0 {
+			t.Errorf("%+v %v after %d requests, %d open", meta, err, sent.Load(), open.Load())
+		}
+	})
+}
+
+// TestCallKeepsTheAnswer: a reply that breaks off is an answer of the cloud and no outage.
+func TestCallKeepsTheAnswer(t *testing.T) {
+	broken := func(err error) error {
+		_, got := New(Options{BaseURL: "https://x.invalid", Transport: &steps{list: []step{{status: 200, body: "x"}}}}).Call(t.Context(), Req{Method: "POST", Path: "/"}, func(*http.Response) error { return err })
+		return got
+	}
+	for name, tt := range map[string]struct {
+		err  error
+		want provider.FaultKind
+	}{
+		"cut":      {io.ErrUnexpectedEOF, provider.FaultRetryable},
+		"canceled": {context.Canceled, provider.FaultCanceled},
+		"a fault":  {&provider.Fault{Kind: provider.FaultTerminal}, provider.FaultTerminal},
+	} {
+		if f := provider.AsFault(broken(tt.err)); f == nil || f.Kind != tt.want || f.Status != 200 || f.Outage() {
+			t.Errorf("%s: %+v", name, f)
+		}
 	}
 }
 
