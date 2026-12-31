@@ -277,6 +277,77 @@ func TestBinaryBombs(t *testing.T) {
 	}
 }
 
+// TestTheGrammarHoldsEachFileTogether puts lines that are fine alone into a wrong place.
+func TestTheGrammarHoldsEachFileTogether(t *testing.T) {
+	const (
+		head   = "diff --git a/b b/b\n"
+		mode   = "new file mode 100644\n"
+		paths  = "--- /dev/null\n+++ b/b\n"
+		hunk   = "@@ -0,0 +1 @@\n+x\n"
+		binary = "GIT binary patch\nliteral 3\nC00000\n\nliteral 0\nHcmV?d00001\n\n"
+	)
+	pol := DefaultPolicy()
+	pol.AllowBinary = true
+	for name, tt := range map[string]struct {
+		patch string
+		rule  string // empty when stage 1 lets it through
+	}{
+		"nothing":                      {"", ""},
+		"only a header":                {head + mode, ""},
+		"text":                         {head + mode + paths + hunk, ""},
+		"two hunks":                    {head + mode + paths + hunk + hunk, ""},
+		"binary":                       {head + mode + binary, ""},
+		"one file after each other":    {head + mode + binary + head + mode + paths + hunk + head + mode + head + mode, ""},
+		"two binary bodies":            {head + mode + binary + binary, "malformed_patch"},
+		"a hunk after a binary body":   {head + mode + binary + hunk, "malformed_patch"},
+		"paths after a binary body":    {head + mode + binary + paths + hunk, "malformed_patch"},
+		"a mode after a binary body":   {head + binary + mode, "malformed_patch"},
+		"a binary body after a hunk":   {head + mode + paths + hunk + binary, "malformed_patch"},
+		"a binary body after paths":    {head + mode + paths + binary, "malformed_patch"},
+		"a hunk without paths":         {head + mode + hunk, "malformed_patch"},
+		"a new path alone":             {head + mode + "+++ b/b\n" + hunk, "malformed_patch"},
+		"an old path alone":            {head + mode + "--- /dev/null\n" + hunk, "malformed_patch"},
+		"a mode after the paths":       {head + paths + mode + hunk, "malformed_patch"},
+		"a mode between the paths":     {head + "--- /dev/null\n" + mode + "+++ b/b\n" + hunk, "malformed_patch"},
+		"two pairs of paths":           {head + mode + paths + paths + hunk, "malformed_patch"},
+		"the end after the old path":   {head + mode + "--- /dev/null\n", "malformed_patch"},
+		"the end after the paths":      {head + mode + paths, "malformed_patch"},
+		"a file after the paths":       {head + mode + paths + head + mode, "malformed_patch"},
+		"a file after the old path":    {head + mode + "--- /dev/null\n" + head + mode, "malformed_patch"},
+		"a summary":                    {head + "Binary files a/b and b/b differ\n", "binary_patch"},
+		"a summary after binary data":  {head + mode + binary + "Binary files a/b and b/b differ\n", "malformed_patch"},
+		"a header before the first":    {mode + head, "malformed_patch"},
+		"something else in the header": {head + "rename from x\n", "malformed_patch"},
+	} {
+		err := validate(strings.NewReader(tt.patch), pol)
+		if r, refused := errors.AsType[*refusal](err); refused != (tt.rule != "") || refused && r.rule != tt.rule || !refused && err != nil {
+			t.Errorf("%s: %v, want %q", name, err, tt.rule)
+		}
+	}
+}
+
+// TestEachStateKnowsItsLines counts the grammar, so that no pair gets in unseen.
+func TestEachStateKnowsItsLines(t *testing.T) {
+	want := map[parseState]map[lineToken]parseState{
+		parseStart:       {tokDiffGit: parseFileHeader, tokEnd: parseDone},
+		parseFileHeader:  {tokDiffGit: parseFileHeader, tokExtHeader: parseFileHeader, tokOldPath: parseOldPath, tokBinaryPatch: parseAfterBinary, tokEnd: parseDone},
+		parseOldPath:     {tokNewPath: parseTextHeaders},
+		parseTextHeaders: {tokHunk: parseTextHunks},
+		parseTextHunks:   {tokHunk: parseTextHunks, tokDiffGit: parseFileHeader, tokEnd: parseDone},
+		parseAfterBinary: {tokDiffGit: parseFileHeader, tokEnd: parseDone},
+		parseDone:        {},
+	}
+	for from := parseStart; from <= parseDone; from++ {
+		for tok := tokOther; tok <= tokEnd; tok++ {
+			next, ok := nextParse(from, tok)
+			to, legal := want[from][tok]
+			if ok != legal || ok && next != to || !ok && next != from {
+				t.Errorf("state %d, token %d: %d %v", from, tok, next, ok)
+			}
+		}
+	}
+}
+
 func TestSymlinkPolicy(t *testing.T) {
 	w := newWorld(t, "sha256")
 	pol := DefaultPolicy()

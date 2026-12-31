@@ -27,7 +27,7 @@ func validate(r io.Reader, pol Policy) error {
 	for {
 		line, err := v.next()
 		if errors.Is(err, io.EOF) {
-			return nil
+			return v.enter(tokEnd)
 		}
 		if err != nil {
 			return err
@@ -38,13 +38,96 @@ func validate(r io.Reader, pol Policy) error {
 	}
 }
 
+// parseState is what the validator has just read of a file in the patch.
+type parseState uint8
+
+const (
+	parseStart parseState = iota
+	parseFileHeader
+	parseOldPath
+	parseTextHeaders
+	parseTextHunks
+	parseAfterBinary
+	parseDone
+)
+
+// lineToken is the kind of a line between two bodies. The end of the patch is one too.
+type lineToken uint8
+
+const (
+	tokOther lineToken = iota
+	tokDiffGit
+	tokExtHeader
+	tokOldPath
+	tokNewPath
+	tokHunk
+	tokBinaryPatch
+	tokBinarySummary
+	tokEnd
+)
+
+type parseKey struct {
+	state parseState
+	token lineToken
+}
+
+// nextParse is the whole grammar of a patch. What isn't here is refused, so a file has either
+// hunks below both of its paths, or one binary body, or nothing but its header.
+func nextParse(from parseState, tok lineToken) (parseState, bool) {
+	switch (parseKey{from, tok}) {
+	case parseKey{parseStart, tokDiffGit},
+		parseKey{parseFileHeader, tokDiffGit},
+		parseKey{parseTextHunks, tokDiffGit},
+		parseKey{parseAfterBinary, tokDiffGit}:
+		return parseFileHeader, true
+	case parseKey{parseFileHeader, tokExtHeader}:
+		return parseFileHeader, true
+	case parseKey{parseFileHeader, tokOldPath}:
+		return parseOldPath, true
+	case parseKey{parseOldPath, tokNewPath}:
+		return parseTextHeaders, true
+	case parseKey{parseTextHeaders, tokHunk},
+		parseKey{parseTextHunks, tokHunk}:
+		return parseTextHunks, true
+	case parseKey{parseFileHeader, tokBinaryPatch}:
+		return parseAfterBinary, true
+	case parseKey{parseStart, tokEnd},
+		parseKey{parseFileHeader, tokEnd},
+		parseKey{parseTextHunks, tokEnd},
+		parseKey{parseAfterBinary, tokEnd}:
+		return parseDone, true
+	}
+	return from, false
+}
+
+func tokenOf(line []byte) lineToken {
+	has := func(p string) bool { return bytes.HasPrefix(line, []byte(p)) }
+	switch {
+	case has("diff --git "):
+		return tokDiffGit
+	case has("old mode "), has("new mode "), has("new file mode "), has("deleted file mode "), has("index "):
+		return tokExtHeader
+	case has("--- "):
+		return tokOldPath
+	case has("+++ "):
+		return tokNewPath
+	case has("@@ -"):
+		return tokHunk
+	case has("GIT binary patch"):
+		return tokBinaryPatch
+	case has("Binary files "):
+		return tokBinarySummary
+	}
+	return tokOther
+}
+
 type validator struct {
 	in       *bufio.Reader
 	pol      Policy
 	n        int
+	state    parseState
 	files    int
 	expanded int64
-	hunks    bool // the current file has text hunks
 }
 
 func (v *validator) refuse(rule, format string, args ...any) error {
@@ -69,34 +152,51 @@ func (v *validator) next() ([]byte, error) {
 	return line[:len(line)-1], nil
 }
 
+// enter follows the grammar by one token, or says why it can't.
+func (v *validator) enter(tok lineToken) error {
+	next, ok := nextParse(v.state, tok)
+	if ok {
+		v.state = next
+		return nil
+	}
+	switch v.state {
+	case parseStart:
+		return v.refuse("malformed_patch", "text before the first file")
+	case parseOldPath:
+		return v.refuse("malformed_patch", "an old path without a new one")
+	case parseTextHeaders:
+		return v.refuse("malformed_patch", "two paths without a hunk")
+	case parseTextHunks:
+		return v.refuse("malformed_patch", "text after a hunk")
+	case parseAfterBinary:
+		return v.refuse("malformed_patch", "text after binary data")
+	}
+	if tok == tokBinarySummary {
+		return v.refuse("binary_patch", "a binary change without its data")
+	}
+	return v.refuse("malformed_patch", "unexpected header")
+}
+
+// header reads one line between two bodies, and the body that it announces.
 func (v *validator) header(line []byte) error {
-	has := func(p string) bool { return bytes.HasPrefix(line, []byte(p)) }
-	if has("diff --git ") {
+	tok := tokenOf(line)
+	if err := v.enter(tok); err != nil {
+		return err
+	}
+	switch tok {
+	case tokDiffGit:
 		if v.files++; v.files > v.pol.MaxFiles {
 			return v.refuse("too_many_files", "more than %d files", v.pol.MaxFiles)
 		}
-		v.hunks = false
-		return nil
-	}
-	switch {
-	case v.files == 0:
-		return v.refuse("malformed_patch", "text before the first file")
-	case has("@@ -"):
-		v.hunks = true
+	case tokHunk:
 		return v.hunk(line)
-	case v.hunks:
-		return v.refuse("malformed_patch", "text after a hunk")
-	case has("GIT binary patch"):
+	case tokBinaryPatch:
 		if !v.pol.AllowBinary {
 			return v.refuse("binary_patch", "binary data is not allowed")
 		}
 		return v.binary()
-	case has("Binary files "):
-		return v.refuse("binary_patch", "a binary change without its data")
-	case has("old mode "), has("new mode "), has("new file mode "), has("deleted file mode "), has("index "), has("--- "), has("+++ "):
-		return nil
 	}
-	return v.refuse("malformed_patch", "unexpected header")
+	return nil
 }
 
 // hunk consumes exactly the lines that the hunk header announces.
