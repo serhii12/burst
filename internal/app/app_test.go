@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -417,6 +418,289 @@ func TestUsageErrorsMakeNoSandbox(t *testing.T) {
 	for _, args := range [][]string{{"help"}, {"version"}, {"run", "-h"}, {"print", "cron"}} {
 		if code, _, _ := h.run(args...); code != 0 {
 			t.Errorf("%v: exit %d", args, code)
+		}
+	}
+}
+
+// records decodes NDJSON and wants each line to be one object.
+func records(t *testing.T, out string) []map[string]any {
+	t.Helper()
+	var all []map[string]any
+	for l := range strings.Lines(out) {
+		var r map[string]any
+		if err := json.Unmarshal([]byte(l), &r); err != nil {
+			t.Fatalf("not JSON: %q", l)
+		}
+		all = append(all, r)
+	}
+	return all
+}
+
+// safeNext wants a hint that is one line for burst, spends no money and changes no tree.
+func safeNext(t *testing.T, next string) {
+	t.Helper()
+	free := regexp.MustCompile(`^burst (help|status|doctor|reap|reap --stateless|print cron|print cron-reaper|[a-z]+ -h|(apply l[0-9a-f]{20} --check|collect l[0-9a-f]{20} --wait))$`)
+	if next != "" && !free.MatchString(next) {
+		t.Errorf("a program could run %q without asking", next)
+	}
+}
+
+// openLease runs a job whose sandbox can't be deleted, and returns its lease.
+func (h *host) openLease() lease.Lease {
+	h.t.Helper()
+	h.fake.Fail = func(op string, _ int) error {
+		if op == "delete" {
+			return provider.Reject(provider.FaultTerminal, "fake", op, "not now")
+		}
+		return nil
+	}
+	if code, _, errs := h.run("run", "--repo", h.repo, "--no-patch", "--", "true"); code != 3 {
+		h.t.Fatalf("exit %d\n%s", code, errs)
+	}
+	h.fake.Fail = nil
+	l := h.leases()
+	return l[len(l)-1]
+}
+
+// TestAFailureEndsWithOneErrorRecord: a program that asked for JSON hears of each early failure on
+// stdout, with the exit code. Without that wish stdout stays empty. A person reads the same text.
+func TestAFailureEndsWithOneErrorRecord(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	open, id, none := h.openLease(), provider.NewLeaseID(), filepath.Join(h.home, "none", "config.json")
+	run := func(args ...string) []string { return append([]string{"run", "--repo", h.repo}, args...) }
+	busy := func() func() {
+		held, ok, err := h.store().TryAcquire(open.ID)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		return func() { held.Release(t.Context()) }
+	}
+	denied := func() func() {
+		h.policy = filepath.Join(h.home, "policy.json")
+		os.WriteFile(h.policy, []byte("{"), 0o600)
+		return func() { h.policy += ".none" }
+	}
+	small := func() func() {
+		h.fake.T.MaxSourceBytes = 10
+		return func() { h.fake.T.MaxSourceBytes = 1 << 20 }
+	}
+	secret := func() func() {
+		os.WriteFile(filepath.Join(h.repo, "a.txt"), []byte("x "+providertest.Key), 0o644)
+		return func() { os.WriteFile(filepath.Join(h.repo, "a.txt"), []byte("one\n"), 0o644) }
+	}
+	foreign := func() func() {
+		old := open.RemoteID
+		h.fake.Edit(old, func(sb *provider.Sandbox) { sb.Owner = provider.Owner{} })
+		return func() {}
+	}
+	for _, tt := range []struct {
+		name string
+		args []string
+		with func() func() // sets the trap, and returns how to remove it
+		exit int
+		code string // "" when nobody asked for JSON
+		next string
+	}{
+		{"unknown command", []string{"fly", "--json"}, nil, 4, "unknown_command", "burst help"},
+		{"flag before the command", []string{"--json", "run", "--", "x"}, nil, 4, "unknown_command", "burst help"},
+		{"unknown command for a person", []string{"fly"}, nil, 4, "", ""},
+		{"bad flag after the wish", run("--json", "--nope", "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"bad flag before the wish", run("--nope", "--json", "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"bad value", []string{"prune", "--older", "soon", "--json"}, nil, 4, "usage", "burst prune -h"},
+		{"json=true", run("-json=true", "--nope", "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"the last wish counts", run("--json", "--nope", "--json=false", "--", "x"), nil, 4, "", ""},
+		{"a name is no wish", run("--name", "--json"), nil, 4, "", ""},
+		{"a name is no wish, bad flag", run("--name", "--json", "--nope", "--", "x"), nil, 4, "", ""},
+		{"a name and a wish", run("--name", "--json", "--json"), nil, 4, "usage", "burst run -h"},
+		{"a word of the job is no wish", run("--nope", "--", "echo", "--json"), nil, 4, "", ""},
+		{"a switch has no value", run("--no-patch", "--json"), nil, 4, "usage", "burst run -h"},
+		{"no lease named", []string{"collect", "--json"}, nil, 4, "usage", "burst collect -h"},
+		{"bad job", run("--json", "--ttl", "10m", "--timeout", "9m", "--", "x"), nil, 4, "usage", "burst run -h"},
+		{"print has no flags", []string{"print", "nope", "--json"}, nil, 4, "usage", "burst help"},
+		{"unknown lease, status", []string{"status", id, "--json"}, nil, 4, "not_found", "burst status"},
+		{"unknown lease, collect", []string{"collect", id, "--json"}, nil, 4, "not_found", "burst status"},
+		{"unknown lease, apply", []string{"apply", id, "--json"}, nil, 4, "not_found", "burst status"},
+		{"unknown wave, cancel", []string{"cancel", "--wave", "w0", "--json"}, nil, 4, "not_found", "burst status"},
+		{"no patch", []string{"apply", open.ID, "--json"}, nil, 4, "not_found", "burst status"},
+		{"no config", []string{"status", "--json", "--config", none}, nil, 4, "config", "burst doctor"},
+		{"unknown profile", run("--json", "--profile", "zz", "--", "x"), nil, 4, "config", "burst doctor"},
+		{"no repo", []string{"run", "--json", "--repo", h.home, "--", "x"}, nil, 4, "export", ""},
+		{"a secret in the tree", run("--json", "--", "true"), secret, 4, "export", ""},
+		{"too large after the export", run("--json", "--", "true"), small, 4, "export", ""},
+		{"denied", []string{"status", "--json"}, denied, 4, "policy_denied", ""},
+		{"denied before the help", []string{"run", "-h", "--json"}, denied, 4, "policy_denied", ""},
+		{"busy", []string{"collect", open.ID, "--json"}, busy, 4, "busy", "burst collect " + open.ID + " --wait"},
+		{"not ours any more", []string{"collect", open.ID, "--json"}, foreign, 3, "debt", "burst reap"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.with != nil {
+				defer tt.with()()
+			}
+			code, out, errs := h.run(tt.args...)
+			if code != tt.exit || !strings.HasPrefix(errs, "burst: ") && !strings.Contains(errs, "\nburst: ") {
+				t.Errorf("exit %d\n%s", code, errs)
+			}
+			all := records(t, out)
+			if tt.code == "" {
+				if len(all) != 0 {
+					t.Errorf("nobody asked for %s", out)
+				}
+				return
+			}
+			n := 0
+			for _, r := range all {
+				if r["event"] == "error" {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("%d error records\n%s", n, out)
+			}
+			end := all[len(all)-1]
+			next, _ := end["next"].(string)
+			message, _ := end["message"].(string)
+			if end["event"] != "error" || end["exit"] != float64(code) || end["code"] != tt.code || next != tt.next {
+				t.Errorf("%v, want the code %q and the hint %q", end, tt.code, tt.next)
+			}
+			if _, there := end["next"]; there != (tt.next != "") {
+				t.Error("an empty hint is no hint")
+			}
+			if message == "" || len(message) > maxSummary || strings.ContainsAny(message, "\n\t\x1b") || strings.Contains(message, providertest.Key) {
+				t.Errorf("message %q", message)
+			}
+			safeNext(t, next)
+		})
+	}
+	if code, out, errs := h.run("run", "--json", "-h"); code != 0 || out != "" || !strings.Contains(errs, "-parallel") && !strings.Contains(errs, "-attempts") {
+		t.Errorf("help is no failure: %d %q", code, out)
+	}
+}
+
+func TestExplainAndSummarize(t *testing.T) {
+	plain := errors.New("x")
+	for _, tt := range []struct {
+		code       int
+		err        error
+		word, next string
+	}{
+		{1, plain, "error", ""}, {2, plain, "infra", "burst doctor"}, {3, plain, "debt", "burst reap"}, {130, plain, "interrupted", "burst status"},
+		{4, &usageError{plain}, "config", "burst doctor"}, {4, badUsage("x"), "usage", "burst run -h"}, {1, fmt.Errorf("x: %w", lease.ErrBusy), "busy", "burst status"},
+		{4, &usageError{errors.Join(plain, coded("a", "", plain))}, "a", ""},
+		{4, &usageError{coded("outer", "", fmt.Errorf("y: %w", coded("inner", "burst help", plain)))}, "inner", "burst help"},
+	} {
+		if word, next := explain("run", tt.code, tt.err); word != tt.word || next != tt.next {
+			t.Errorf("%d %v: %q %q", tt.code, tt.err, word, next)
+		}
+	}
+	if coded("a", "", nil) != nil {
+		t.Error("no error got a code")
+	}
+	for in, want := range map[string]string{"a\nb": "a; b", "a\x1b[31m\tb\n\n c ": "a[31m b; c", strings.Repeat("\u20ac", 200): strings.Repeat("\u20ac", 166)} {
+		if got := summarize(errors.New(in)); got != want {
+			t.Errorf("%q: %q", in, got)
+		}
+	}
+}
+
+// TestHintsAreSafeCommands: a record names what to run next, only when that helps.
+func TestHintsAreSafeCommands(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	hints := func(args ...string) (int, map[string]string) {
+		t.Helper()
+		code, out, errs := h.run(args...)
+		got := map[string]string{}
+		for _, r := range records(t, out) {
+			next, there := r["next"].(string)
+			if there == (next == "") {
+				t.Errorf("an empty hint in %v", r)
+			}
+			safeNext(t, next)
+			key := r["event"]
+			if key == nil {
+				key = r["check"]
+			}
+			got[fmt.Sprint(key)] = next
+			if r["event"] == "done" && r["exit"] != float64(code) {
+				t.Errorf("exit %d, but %v\n%s", code, r, errs)
+			}
+		}
+		return code, got
+	}
+	job := func(script string) []string {
+		return []string{"run", "--json", "--repo", h.repo, "--", "bash", "-c", script}
+	}
+	if code, got := hints("doctor", "--json"); code != 0 || got["reaper"] != "burst print cron" || got["leases"] != "" {
+		t.Errorf("%d %v", code, got)
+	}
+	if code, got := hints(job("echo two >> a.txt")...); code != 0 || got["result"] != "burst apply "+h.leases()[0].ID+" --check" || got["done"] != "" {
+		t.Errorf("a patch: %d %v", code, got)
+	}
+	if code, got := hints(job("true")...); code != 0 || got["result"]+got["done"] != "" {
+		t.Errorf("no patch: %d %v", code, got)
+	}
+	if code, got := hints(job("mkdir -p .github/workflows; echo x > .github/workflows/w.yml")...); code != 1 || got["result"]+got["done"] != "" {
+		t.Errorf("a rejected patch: %d %v", code, got)
+	}
+	h.fake.Fail = func(op string, _ int) error {
+		if op == "delete" {
+			return provider.Reject(provider.FaultTerminal, "fake", op, "not now")
+		}
+		return nil
+	}
+	if code, got := hints(job("echo two >> a.txt")...); code != 3 || got["result"] != "burst reap" || got["done"] != "burst reap" {
+		t.Errorf("a debt: %d %v", code, got)
+	}
+	open := h.leases()[len(h.leases())-1]
+	open.Expires = time.Now().Add(-time.Hour) // on the disk, between two processes
+	raw, err := json.Marshal(open)
+	if err := errors.Join(err, os.WriteFile(h.store().Path(open.ID, "lease.json"), raw, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.Edit(open.RemoteID, func(sb *provider.Sandbox) { sb.Phase = provider.PhaseFailed })
+	h.run("reap")
+	if code, got := hints("doctor", "--json"); code != 1 || got["reaper"] != "burst reap" || got["leases"] != "burst reap" {
+		t.Errorf("an overdue debt: %d %v", code, got)
+	}
+	if code, got := hints("doctor", "--json", "--reaper"); code != 1 || got["reaper"] != "burst reap --stateless" {
+		t.Errorf("a reaper with trouble: %d %v", code, got)
+	}
+	h = newHost(t, "fake")
+	if code, got := hints("doctor", "--json", "--reaper"); code != 0 || got["reaper"] != "burst print cron-reaper" {
+		t.Errorf("a new reaper: %d %v", code, got)
+	}
+}
+
+// TestAFailedCopyKeepsTheLastWord: --out fails after the job itself went well. The last record must
+// tell the exit code of the process, also when a sandbox may still exist.
+func TestAFailedCopyKeepsTheLastWord(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	if code, _, errs := h.run("run", "--repo", h.repo, "--", "true"); code != 0 {
+		t.Fatalf("%d %s", code, errs)
+	}
+	fine, open := h.leases()[0], h.openLease()
+	taken := filepath.Join(h.home, "taken")
+	os.WriteFile(taken, []byte("a file, no directory"), 0o600)
+	for _, tt := range []struct {
+		id, out string
+		stuck   bool
+		exit    int
+	}{{fine.ID, filepath.Join(h.home, "bundle"), false, 0}, {fine.ID, taken, false, 2}, {open.ID, taken, true, 3}} {
+		if tt.stuck {
+			h.fake.Fail = func(op string, _ int) error {
+				if op == "delete" {
+					return provider.Reject(provider.FaultTerminal, "fake", op, "not now")
+				}
+				return nil
+			}
+		}
+		code, out, errs := h.run("collect", tt.id, "--json", "--out", tt.out)
+		all := records(t, out)
+		end := all[len(all)-1]
+		if code != tt.exit || end["event"] != "done" || end["exit"] != float64(code) || strings.Count(out, `"event":"done"`) != 1 || strings.Contains(out, `"event":"error"`) || strings.Contains(errs, "taken") != (tt.out == taken) {
+			t.Errorf("exit %d, want %d, last record %v\n%s", code, tt.exit, end, errs)
 		}
 	}
 }

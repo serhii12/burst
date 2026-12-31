@@ -19,6 +19,7 @@ import (
 	"github.com/serhii12/burst/internal/gitx"
 	"github.com/serhii12/burst/internal/guest"
 	"github.com/serhii12/burst/internal/lease"
+	"github.com/serhii12/burst/internal/patch"
 	"github.com/serhii12/burst/internal/provider"
 	"github.com/serhii12/burst/internal/source"
 )
@@ -27,6 +28,8 @@ const (
 	maxJobs    = 10000
 	maxJobLine = 32 << 10
 	setupTime  = 5 * time.Minute // of the TTL, for boot, upload and collection
+
+	codeExport = "export" // the tree is to blame, and no command of burst can repair it
 )
 
 // jobFlags are the flags that run and wave share.
@@ -66,7 +69,7 @@ func (a *app) run(ctx context.Context, args []string) (int, error) {
 	f := a.flags("run")
 	j.register(f)
 	name := f.String("name", "", "name of the job in the output")
-	pos, cmd, err := parse(f, args)
+	pos, cmd, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
@@ -86,7 +89,7 @@ func (a *app) wave(ctx context.Context, args []string) (int, error) {
 	parallel := f.Int("parallel", 0, "sandboxes at once")
 	file := f.String("jobs", "", "file with one JSON job per line, - for stdin")
 	shards := f.Int("shards", 0, "run CMD this many times, {i} is 1 to M and {n} is M")
-	pos, cmd, err := parse(f, args)
+	pos, cmd, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
@@ -192,7 +195,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	}
 	all, ttl, err := a.plan(ctx, j, rd, tasks)
 	if err != nil {
-		return 0, &usageError{err}
+		return 0, &usageError{coded(codeUsage, "", err)}
 	}
 	w := engine.WaveSpec{
 		Tasks: all, Size: size, TTL: ttl, Parallel: cmp.Or(parallel, c.Defaults.Parallel), MaxAttempts: cmp.Or(j.attempts, c.Defaults.MaxAttempts),
@@ -206,7 +209,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	}
 	repo, err := a.repo(ctx, j.repo)
 	if err != nil {
-		return 0, &usageError{err}
+		return 0, &usageError{coded(codeExport, "", err)}
 	}
 	for _, p := range j.include {
 		if err := a.policy.checkPath(ctx, "--include", filepath.Join(repo, p)); err != nil {
@@ -218,11 +221,11 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		if ctx.Err() != nil {
 			return engine.ExitInterrupted, err
 		}
-		return 0, &usageError{err}
+		return 0, &usageError{coded(codeExport, "", err)}
 	}
 	defer unlock()
 	if err := rd.engine.Check(w.Profiles, ttl, src.Manifest.Bytes); err != nil {
-		return 0, &usageError{err}
+		return 0, &usageError{coded(codeExport, "", err)} // the first check was fine, so it's the size
 	}
 	for _, r := range rd.engine.Preflight(ctx, w.Profiles) {
 		for _, text := range r.Info.Warnings {
@@ -438,13 +441,37 @@ type resultLine struct {
 	Report  string        `json:"report,omitempty"`
 	Skipped []string      `json:"skipped,omitempty"`
 	Detail  string        `json:"detail,omitempty"`
+	Next    string        `json:"next,omitzero"`
 }
+
+// resultNext returns the command that goes on after r, or "". It is always free, and applies
+// nothing.
+func resultNext(r engine.Result) string {
+	l := r.Lease
+	switch {
+	case r.Debt():
+		return nextReap
+	case l.PatchBytes > 0 && l.Verdict != "" && l.Verdict != patch.Reject && provider.ValidLease(l.ID):
+		return "burst apply " + l.ID + " --check"
+	}
+	return ""
+}
+
+const nextReap = "burst reap"
 
 // doneLine is the last JSON record of a run.
 type doneLine struct {
 	Event string `json:"event"`
 	Wave  string `json:"wave"`
 	Exit  int    `json:"exit"`
+	Next  string `json:"next,omitzero"`
+}
+
+func doneNext(code int) string {
+	if code == engine.ExitDebt {
+		return nextReap
+	}
+	return ""
 }
 
 func (a *app) summary(wave string, results []engine.Result, code int) {
@@ -455,14 +482,14 @@ func (a *app) summary(wave string, results []engine.Result, code int) {
 		if a.json {
 			line(a, resultLine{
 				Event: "result", Lease: l.ID, Task: l.Name, Profile: l.Profile, Outcome: l.Outcome, Cleanup: l.Cleanup, Exit: l.Exit,
-				Verdict: l.Verdict, Patch: l.PatchSHA, Report: reportDir(l), Skipped: l.Skipped, Detail: l.Detail,
+				Verdict: l.Verdict, Patch: l.PatchSHA, Report: reportDir(l), Skipped: l.Skipped, Detail: l.Detail, Next: resultNext(r),
 			})
 			continue
 		}
 		a.errorf("%s", describe(l))
 	}
 	if a.json {
-		line(a, doneLine{Event: "done", Wave: wave, Exit: code})
+		last(a, doneLine{Event: "done", Wave: wave, Exit: code, Next: doneNext(code)})
 	} else if debt {
 		a.errorf("a sandbox may still exist and cost money. Run: burst reap")
 	}

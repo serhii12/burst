@@ -16,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,7 +53,8 @@ type app struct {
 	config string // --config
 	json   bool
 
-	mu sync.Mutex // guards the two writers
+	mu     sync.Mutex // guards the two writers and closed
+	closed bool       // the last JSON record is out
 }
 
 const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up.
@@ -85,7 +88,31 @@ func (u *usageError) Error() string { return u.err.Error() }
 // Unwrap returns the cause.
 func (u *usageError) Unwrap() error { return u.err }
 
-func badUsage(format string, args ...any) error { return &usageError{fmt.Errorf(format, args...)} }
+func badUsage(format string, args ...any) error {
+	return &usageError{&codedError{code: codeUsage, err: fmt.Errorf(format, args...)}}
+}
+
+const codeUsage = "usage" // the help of the command tells more
+
+// codedError tells a program what is wrong, and what to run next if that helps.
+type codedError struct {
+	code, next string
+	err        error
+}
+
+// Error implements error.
+func (c *codedError) Error() string { return c.err.Error() }
+
+// Unwrap returns the cause.
+func (c *codedError) Unwrap() error { return c.err }
+
+// coded adds a code to err, unless a place closer to the cause has given one.
+func coded(code, next string, err error) error {
+	if _, ok := errors.AsType[*codedError](err); ok || err == nil {
+		return err
+	}
+	return &codedError{code: code, next: next, err: err}
+}
 
 // Main runs one command and returns the exit code.
 func Main(ctx context.Context, env Env) int {
@@ -116,31 +143,81 @@ func Main(ctx context.Context, env Env) int {
 	}
 	cmd, ok := commands[name]
 	if !ok {
-		a.errorf("unknown command %q, run: burst help", name)
-		return engine.ExitUsage
-	}
-	if name != "print" && name != "version" {
-		var err error
-		if a.policy, err = loadPolicy(ctx, a.policyPath, a.policyUID); err == nil {
-			err = a.policy.checkUser(os.Geteuid())
-		}
-		if err != nil {
-			a.errorf("%v", err)
-			return engine.ExitUsage
-		}
+		a.json = wantsJSON(nil, env.Args)
+		return a.fail(name, 0, &usageError{&codedError{code: "unknown_command", next: "burst help", err: fmt.Errorf("unknown command %q, run: burst help", name)}})
 	}
 	code, err := cmd(ctx, args)
-	if errors.Is(err, flag.ErrHelp) {
+	switch {
+	case errors.Is(err, flag.ErrHelp):
 		return engine.ExitOK
-	}
-	if err != nil {
-		a.errorf("%v", err)
-		if _, ok := errors.AsType[*usageError](err); ok {
-			return engine.ExitUsage
-		}
-		return max(code, engine.ExitJobFailed)
+	case err != nil:
+		return a.fail(name, code, err)
 	}
 	return code
+}
+
+// fail reports the error of a command and returns the exit code. A program that reads JSON hears
+// of it in the last record, which is this one unless the command has written its own.
+func (a *app) fail(command string, code int, err error) int {
+	a.errorf("%v", err)
+	if _, ok := errors.AsType[*usageError](err); ok {
+		code = engine.ExitUsage
+	}
+	code = max(code, engine.ExitJobFailed)
+	a.mu.Lock()
+	silent := !a.json || a.closed
+	a.mu.Unlock()
+	if !silent {
+		word, next := explain(command, code, err)
+		last(a, errorLine{Event: "error", Exit: code, Code: word, Message: summarize(err), Next: next})
+	}
+	return code
+}
+
+// errorLine is the last JSON record of a command that failed before it could write another one.
+type errorLine struct {
+	Event   string `json:"event"`
+	Exit    int    `json:"exit"`
+	Code    string `json:"code"` // one of a closed list, see explain
+	Message string `json:"message"`
+	Next    string `json:"next,omitzero"` // a safe command, or none
+}
+
+// explain returns the code of an error and a command that helps. It reads types and the exit
+// code, never the text.
+func explain(command string, code int, err error) (word, next string) {
+	c, known := errors.AsType[*codedError](err)
+	_, usage := errors.AsType[*usageError](err)
+	switch {
+	case known && c.code == codeUsage && c.next == "" && command == "print": // it has no flags, so no help either
+		return c.code, "burst help"
+	case known && c.code == codeUsage && c.next == "":
+		return c.code, "burst " + command + " -h"
+	case known:
+		return c.code, c.next
+	case errors.Is(err, lease.ErrBusy):
+		return "busy", "burst status"
+	case errors.Is(err, lease.ErrNotFound):
+		return "not_found", "burst status"
+	case usage:
+		return "config", "burst doctor"
+	case code == engine.ExitDebt:
+		return "debt", "burst reap"
+	case code == engine.ExitInfra:
+		return "infra", "burst doctor"
+	case code == engine.ExitInterrupted:
+		return "interrupted", "burst status"
+	}
+	return "error", ""
+}
+
+const maxSummary = 500 // bytes of an error in JSON
+
+// summarize puts an error on one short line that can't drive a terminal.
+func summarize(err error) string {
+	lines := strings.FieldsFunc(engine.Printable(err.Error()), func(r rune) bool { return r == '\n' })
+	text := strings.Join(strings.Fields(strings.Join(lines, "; ")), " ")
+	return strings.ToValidUTF8(text[:min(len(text), maxSummary)], "")
 }
 
 func (a *app) errorf(format string, args ...any) {
@@ -157,7 +234,7 @@ func (a *app) printf(format string, args ...any) {
 
 // record is everything that --json can print.
 type record interface {
-	check | doneLine | resultLine | engine.Event | engine.ReapReport | lease.Lease | patch.Verdict
+	check | doneLine | errorLine | resultLine | engine.Event | engine.ReapReport | lease.Lease | patch.Verdict
 }
 
 // line writes one NDJSON record.
@@ -171,6 +248,14 @@ func line[T record](a *app, v T) {
 	a.Stdout.Write(append(raw, '\n'))
 }
 
+// last writes a record that can end the output of a command. After it no error record follows.
+func last[T record](a *app, v T) {
+	a.mu.Lock()
+	a.closed = true
+	a.mu.Unlock()
+	line(a, v)
+}
+
 // flags starts a flag set with the flags of every command.
 func (a *app) flags(name string) *flag.FlagSet {
 	f := flag.NewFlagSet("burst "+name, flag.ContinueOnError)
@@ -178,6 +263,57 @@ func (a *app) flags(name string) *flag.FlagSet {
 	f.StringVar(&a.config, "config", a.configPath(), "config file")
 	f.BoolVar(&a.json, "json", false, "print JSON")
 	return f
+}
+
+// parse enforces the host policy and reads the flags of a command. The policy comes first, so
+// that a denied user doesn't even get the help.
+func (a *app) parse(ctx context.Context, f *flag.FlagSet, args []string) (pos, tail []string, err error) {
+	wants := wantsJSON(f, args) // for a failure before or in the flags
+	a.json = wants
+	if a.policy, err = loadPolicy(ctx, a.policyPath, a.policyUID); err == nil {
+		err = a.policy.checkUser(os.Geteuid())
+	}
+	if err != nil {
+		return nil, nil, &usageError{coded(codePolicy, "", err)}
+	}
+	a.json = false // the flags have the last word
+	if pos, tail, err = parse(f, args); err != nil {
+		a.json = wants
+	}
+	return pos, tail, err
+}
+
+// wantsJSON looks for --json without parsing the flags. The value of another flag is no wish, and
+// neither is a word of the job. f is nil when no flag is known.
+func wantsJSON(f *flag.FlagSet, args []string) bool {
+	if i := slices.Index(args, "--"); i >= 0 {
+		args = args[:i]
+	}
+	wants := false
+	for i := 0; i < len(args); i++ {
+		name, dashed := strings.CutPrefix(args[i], "-")
+		if !dashed {
+			continue
+		}
+		name, value, given := strings.Cut(strings.TrimPrefix(name, "-"), "=")
+		if name == "json" {
+			if on, err := strconv.ParseBool(value); !given {
+				wants = true
+			} else if err == nil {
+				wants = on
+			}
+			continue
+		}
+		if f == nil || given {
+			continue
+		}
+		if known := f.Lookup(name); known != nil {
+			if b, ok := known.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
+				i++ // its value
+			}
+		}
+	}
+	return wants
 }
 
 // parse accepts flags before and after the arguments. Everything after "--" is
@@ -194,7 +330,7 @@ func parse(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil, nil, err
 			}
-			return nil, nil, &usageError{err}
+			return nil, nil, &usageError{coded(codeUsage, "", err)}
 		}
 		if args = f.Args(); len(args) > 0 {
 			pos, args = append(pos, args[0]), args[1:]

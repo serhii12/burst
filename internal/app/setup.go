@@ -24,7 +24,7 @@ import (
 func (a *app) init(ctx context.Context, args []string) (int, error) {
 	f := a.flags("init")
 	pool := f.String("pool", "", "join the pool of another host instead of a new one")
-	if pos, _, err := parse(f, args); err != nil {
+	if pos, _, err := a.parse(ctx, f, args); err != nil {
 		return 0, err
 	} else if len(pos) > 0 {
 		return 0, badUsage("init takes no argument")
@@ -80,6 +80,7 @@ func (a *app) init(ctx context.Context, args []string) (int, error) {
 }
 
 func (a *app) print(ctx context.Context, args []string) (int, error) {
+	a.json = wantsJSON(nil, args) // it has no flags, but its error can still be a record
 	if len(args) != 1 {
 		return 0, badUsage("want: burst print cron|cron-reaper|launchd|systemd|config-example|reaper-config")
 	}
@@ -209,6 +210,7 @@ type check struct {
 	Name   string `json:"check"`
 	Level  string `json:"level"` // ok, warn or fail
 	Detail string `json:"detail,omitempty"`
+	Next   string `json:"next,omitzero"`
 }
 
 // visit is one run of the doctor.
@@ -218,10 +220,15 @@ type visit struct {
 }
 
 func (v *visit) say(level, name, format string, args ...any) {
+	v.advise(level, name, "", format, args...)
+}
+
+// advise also names the command that helps. The text for a person says so already.
+func (v *visit) advise(level, name, next, format string, args ...any) {
 	v.bad = v.bad || level == "fail"
-	c := check{Name: name, Level: level, Detail: engine.Printable(fmt.Sprintf(format, args...))}
+	c := check{Name: name, Level: level, Detail: engine.Printable(fmt.Sprintf(format, args...)), Next: next}
 	if v.a.json {
-		line(v.a, c)
+		last(v.a, c)
 	} else {
 		v.a.printf("%-4s  %s: %s\n", c.Level, c.Name, c.Detail)
 	}
@@ -238,7 +245,7 @@ func (v *visit) judge(name string, err error, format string, args ...any) {
 func (a *app) doctor(ctx context.Context, args []string) (int, error) {
 	f := a.flags("doctor")
 	reaper := f.Bool("reaper", false, "check a host that only deletes, with keys that only list and delete")
-	if pos, _, err := parse(f, args); err != nil {
+	if pos, _, err := a.parse(ctx, f, args); err != nil {
 		return 0, err
 	} else if len(pos) > 0 {
 		return 0, badUsage("doctor takes no argument")
@@ -393,15 +400,19 @@ func (v *visit) backstops(rd ready) {
 func (v *visit) reaper(s *lease.Store, u use) {
 	switch last, err := engine.ReadReapStatus(s); {
 	case errors.Is(err, fs.ErrNotExist) && u == reaperOnly:
-		v.say("warn", "reaper", "has never run here, see: burst print cron-reaper")
+		v.advise("warn", "reaper", "burst print cron-reaper", "has never run here, see: burst print cron-reaper")
 	case errors.Is(err, fs.ErrNotExist):
-		v.say("warn", "reaper", "has never run here, see: burst print cron")
+		v.advise("warn", "reaper", "burst print cron", "has never run here, see: burst print cron")
 	case err != nil:
 		v.say("fail", "reaper", "%v", err)
 	case time.Since(last.Time) > 5*time.Minute:
 		v.say("warn", "reaper", "last ran %s", last.Time.Local().Format(time.DateTime))
 	case last.ExitCode() != 0:
-		v.say("fail", "reaper", "the last run had problems, run: burst reap")
+		next := nextReap
+		if u == reaperOnly {
+			next += " --stateless"
+		}
+		v.advise("fail", "reaper", next, "the last run had problems, run: burst reap")
 	default:
 		v.say("ok", "reaper", "last ran %s", last.Time.Local().Format(time.DateTime))
 	}
@@ -416,7 +427,8 @@ func (v *visit) leases(s *lease.Store) {
 		}
 	}
 	if err == nil && open > 0 {
-		err = fmt.Errorf("%d are past their expiry and not confirmed deleted, run: burst reap", open)
+		v.advise("fail", "leases", nextReap, "%d are past their expiry and not confirmed deleted, run: burst reap", open)
+		return
 	}
 	v.judge("leases", err, "%d known, none is overdue", len(leases))
 }
