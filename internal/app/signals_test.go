@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"io"
 	"maps"
 	"os"
 	"os/signal"
@@ -27,7 +28,7 @@ func underSignals(command func(ctx context.Context, abort <-chan struct{}) int) 
 	defer signal.Stop(signals)
 	abort, done := make(chan struct{}), make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Go(func() { watch(signals, done, cancel, abort) })
+	wg.Go(func() { watch(signals, done, cancel, abort, os.Stderr) })
 	defer wg.Wait()
 	defer close(done)
 	return command(ctx, abort)
@@ -112,7 +113,7 @@ func stepSignal(state signalState, stoppingAt, now time.Time, ev signalEvent) (n
 }
 
 // watch acts on each signal until done is closed.
-func watch(signals <-chan os.Signal, done <-chan struct{}, stop func(), abort chan<- struct{}) {
+func watch(signals <-chan os.Signal, done <-chan struct{}, stop func(), abort chan<- struct{}, stderr io.Writer) {
 	state, stoppingAt, action := sigRunning, time.Time{}, actNone
 	for {
 		select {
@@ -130,7 +131,8 @@ func watch(signals <-chan os.Signal, done <-chan struct{}, stop func(), abort ch
 			stop()
 		case actStopNotice:
 			stop()
-			os.Stderr.WriteString("burst: stopping, sandboxes are being deleted. Press Ctrl-C again to give up\n")
+			// Nobody may read stderr. A full pipe must not keep the next signal waiting.
+			go io.WriteString(stderr, "burst: stopping, sandboxes are being deleted. Press Ctrl-C again to give up\n")
 		case actAbort:
 			close(abort)
 		}

@@ -47,6 +47,49 @@ func TestSignals(t *testing.T) {
 	}
 }
 
+// TestAFullStderrBlocksNoSignal: a program that starts burst may never read its stderr. Its
+// second interrupt must still give up, and burst must still end.
+func TestAFullStderrBlocksNoSignal(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	w.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+	n, err := w.Write(make([]byte, 1<<20))
+	if !errors.Is(err, os.ErrDeadlineExceeded) || n < 1<<16 {
+		t.Fatalf("the pipe took %d bytes: %v", n, err)
+	}
+	w.SetWriteDeadline(time.Time{})
+
+	signals, done, abort, ended := make(chan os.Signal), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		watch(signals, done, func() { close(stopped) }, abort, w)
+		close(ended)
+	}()
+	soon := func(what string, c <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-c:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s hangs behind a full stderr", what)
+		}
+	}
+	signals <- os.Interrupt
+	soon("the stop", stopped)
+	time.Sleep(doubled + 50*time.Millisecond) // the watcher reads the real clock
+	select {
+	case signals <- os.Interrupt:
+	case <-time.After(5 * time.Second):
+		t.Fatal("nobody takes the second interrupt")
+	}
+	soon("the abort", abort)
+	close(done)
+	soon("the end", ended)
+}
+
 // TestAClosedPipeDoesNotKill starts the real command behind a reader that is gone, as in
 // "burst run | head -1". A kill would skip the cleanup and leave a paid sandbox behind.
 func TestAClosedPipeDoesNotKill(t *testing.T) {
