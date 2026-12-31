@@ -204,15 +204,15 @@ Read [AGENTS.md](AGENTS.md) before changing code. `internal/archtest` mechanical
 
 `internal/provider/providertest` runs one shared conformance suite against the in-memory Fake, OpenAPI-validated simulated clouds, and (under `-tags live`) real paid accounts.
 
-## Status
+## Live checks (`make live`)
 
-All unit, race, fuzz, architecture, and simulated-cloud contract tests pass on macOS (CI runs them on both Ubuntu and macOS). **No paid cloud account has been called live yet.** Before relying on unattended waves, run `make live` on a disposable test account to verify:
+Unit, race, fuzz, architecture, and simulated-cloud contract tests run on both Ubuntu and macOS in CI. Before relying on unattended waves on a new provider or plan, run `make live` on a disposable account to confirm:
 
 - Detached jobs survive the end of `Exec` on each cloud (covered by `make live`).
 - Stock Heaven images include a non-root user (otherwise set `guest_user` or use a custom snapshot).
 - `ubuntu` can access Docker on `agent37-ubuntu` when using `wait_docker`.
-- Boat always returns `holdsCreatorLogins` on your plan (missing field fails closed and deletes the VM).
-- Unpublished provider request limits on Heaven and Agent37.
+- Boat returns `holdsCreatorLogins` on your plan (missing field fails closed and deletes the VM).
+- Account rate limits on Heaven and Agent37.
 
 ## Contributing
 

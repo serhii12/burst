@@ -278,6 +278,8 @@ if [ "${1:-}" = inner ]; then
   if [ -s "$W/job.argv" ]; then
     argv=()
     while IFS= read -r -d '' a; do argv+=("$a"); done < "$W/job.argv"
+    # Bash 3.2 returns 126 instead of POSIX 127 when exec misses a path.
+    case "${argv[0]}" in */*) [ -e "${argv[0]}" ] || { printf '%s: not found\n' "${argv[0]}" >&2; exit 127; } ;; *) command -v "${argv[0]}" >/dev/null 2>&1 || { printf '%s: not found\n' "${argv[0]}" >&2; exit 127; } ;; esac
     exec "${argv[@]}"
   fi
   exec bash "$W/job.cmd"
