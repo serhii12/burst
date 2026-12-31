@@ -1305,6 +1305,17 @@ func TestSecretsStayPut(t *testing.T) {
 		t.Error("nothing was redacted, so this proves nothing")
 	}
 	c.Detail = func(d map[string]any) { d["envdAccessToken"], d["trafficAccessToken"] = token, traffic }
+	c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool { // the guest gives its token back as a code
+		if r.Header.Get("E2b-Sandbox-Id") == "" {
+			return false
+		}
+		w.Header().Set("Content-Type", streamType)
+		w.Write(providertest.E2BFrame(2, map[string]any{"error": map[string]any{"code": token, "message": token}}))
+		return true
+	}
+	echoed := guestCalls(t, a, ref)["exec"]()
+	want(t, "an echoed token", echoed, provider.FaultRetryable, provider.EffectUncertain, "unknown_connect_error")
+	show(echoed)
 	c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
 		if r.Header.Get("E2b-Sandbox-Id") == "" {
 			return false

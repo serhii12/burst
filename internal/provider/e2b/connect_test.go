@@ -60,6 +60,11 @@ func TestExecTable(t *testing.T) {
 	if cells != 90 {
 		t.Errorf("%d cells, want 9 stages with 10 events", cells)
 	}
+	for s := stOpen; !s.terminal(); s++ {
+		if got := s.after(evMalformed + 1); got != stBad {
+			t.Errorf("stage %d after an event that nobody knows: %d", s, got)
+		}
+	}
 }
 
 func TestExecStreams(t *testing.T) {
@@ -104,7 +109,7 @@ func TestExecStreams(t *testing.T) {
 		"bad argument late":    {reply(message(begin), broken("invalid_argument")), provider.ExecResult{}, &fault{retry, open, "invalid_argument"}},
 		"exhausted early":      {broken("resource_exhausted"), provider.ExecResult{}, &fault{provider.FaultRateLimited, rejected, "resource_exhausted"}},
 		"exhausted late":       {reply(message(begin), broken("resource_exhausted")), provider.ExecResult{}, &fault{provider.FaultRateLimited, open, "resource_exhausted"}},
-		"hostile code":         {broken(`a\u001b[31m b`), provider.ExecResult{}, &fault{retry, open, "a31mb"}},
+		"hostile code":         {broken(`a\u001b[31m b`), provider.ExecResult{}, &fault{retry, open, "unknown_connect_error"}},
 
 		"nothing":                  {nil, provider.ExecResult{}, cut},
 		"only a start":             {message(begin), provider.ExecResult{}, cut},
@@ -189,6 +194,54 @@ func TestExecStreams(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestARefusalNeedsACleanEnd: a refusal lets the engine run the command again elsewhere, so the
+// reply has to end right after it.
+func TestARefusalNeedsACleanEnd(t *testing.T) {
+	const cut, bad = "stream_cut", "bad_stream"
+	for _, code := range []string{"unauthenticated", "permission_denied", "invalid_argument", "resource_exhausted"} {
+		refusal := trailer(`{"error":{"code":"` + code + `"}}`)
+		size := int64(len(refusal))
+		if _, err := readExecStream(bytes.NewReader(refusal), size); provider.AsFault(err).Effect != provider.EffectRejected {
+			t.Errorf("%s with a clean end: %+v", code, err)
+		}
+		for name, tt := range map[string]struct {
+			in   io.Reader
+			size int64
+			code string
+		}{
+			"a loose byte":          {bytes.NewReader(append(bytes.Clone(refusal), 'x')), -1, cut},
+			"half a frame":          {bytes.NewReader(reply(refusal, message(begin)[:9])), -1, cut},
+			"a start":               {bytes.NewReader(reply(refusal, message(begin))), -1, bad},
+			"a second trailer":      {bytes.NewReader(reply(refusal, trailer(`{}`))), -1, bad},
+			"the same once more":    {bytes.NewReader(reply(refusal, refusal)), -1, bad},
+			"an unknown frame":      {bytes.NewReader(reply(refusal, encodeFrame(1, []byte(begin)))), -1, bad},
+			"an error":              {io.MultiReader(bytes.NewReader(refusal), broken{}), -1, cut},
+			"an error with its end": {&alongside{bytes.Clone(refusal)}, -1, cut},
+			"a longer promise":      {bytes.NewReader(refusal), size + 1, cut},
+			"a shorter promise":     {bytes.NewReader(refusal), size - 1, cut},
+		} {
+			_, err := readExecStream(tt.in, tt.size)
+			if f := provider.AsFault(err); f.Effect != provider.EffectUncertain || f.Code != tt.code {
+				t.Errorf("%s, then %s: %+v, want code %q and an open effect", code, name, f, tt.code)
+			}
+		}
+	}
+}
+
+// TestOnlyKnownCodesComeThrough: the guest writes the code of an error, and it knows its token.
+func TestOnlyKnownCodesComeThrough(t *testing.T) {
+	for _, code := range []string{"canceled", "unknown", "not_found", "already_exists", "failed_precondition", "aborted", "out_of_range", "unimplemented", "internal", "unavailable", "data_loss"} {
+		_, err := readExecStream(bytes.NewReader(trailer(`{"error":{"code":"`+code+`"}}`)), -1)
+		want(t, code, err, provider.FaultRetryable, provider.EffectUncertain, code)
+	}
+	for _, code := range []string{"tok_isim0000000000000001_0123456789", "Unavailable", "unavailable ", "SENTINEL"} {
+		for about, before := range map[string][]byte{"early": nil, "late": message(begin)} {
+			_, err := readExecStream(bytes.NewReader(reply(before, trailer(`{"error":{"code":"`+code+`"}}`))), -1)
+			want(t, about+" "+code, err, provider.FaultRetryable, provider.EffectUncertain, "unknown_connect_error")
+		}
 	}
 }
 
@@ -321,7 +374,7 @@ func FuzzReadExecStream(f *testing.F) {
 	good := reply(message(begin), output("stdout", []byte("out")), output("stderr", []byte("err")), message(`{"event":{"keepalive":{}}}`), message(exitSeven), trailer(`{}`))
 	for _, seed := range [][]byte{
 		nil, good, good[:len(good)-1], append(bytes.Clone(good), 0), reply(message(begin), message(exitZero), trailer(`{}`)), message(begin),
-		trailer(`{"error":{"code":"unavailable","message":"x"}}`), reply(message(begin), trailer(`{"error":{"code":"deadline_exceeded"}}`)),
+		trailer(`{"error":{"code":"unavailable","message":"x"}}`), reply(message(begin), trailer(`{"error":{"code":"deadline_exceeded"}}`)), trailer(`{"error":{"code":"unauthenticated"}}`),
 		reply(message(begin), message(`{"event":{"end":{"exitCode":-1}}}`), trailer(`{}`)), encodeFrame(1, []byte(begin)), {0, 255, 255, 255, 255}, {2, 0, 0, 0, 2, '{'},
 	} {
 		f.Add(seed)
@@ -332,8 +385,14 @@ func FuzzReadExecStream(f *testing.F) {
 			t.Fatalf("%+v %v", res, err)
 		}
 		if err != nil {
-			if f := provider.AsFault(err); !reflect.DeepEqual(res, provider.ExecResult{}) || f.Kind == provider.FaultGone || f.Kind == provider.FaultAuth || f.Outage() || f.Code != provider.SafeCode(f.Code) {
+			f := provider.AsFault(err)
+			if !reflect.DeepEqual(res, provider.ExecResult{}) || f.Kind == provider.FaultGone || f.Kind == provider.FaultAuth || f.Outage() || f.Code != provider.SafeCode(f.Code) {
 				t.Fatalf("%+v %+v", res, f)
+			}
+			if f.Effect == provider.EffectRejected {
+				if _, err := readExecStream(bytes.NewReader(append(bytes.Clone(in), 0)), -1); provider.AsFault(err).Effect != provider.EffectUncertain {
+					t.Fatal("a refusal with something behind it still counts")
+				}
 			}
 		} else if _, err := readExecStream(bytes.NewReader(in[:len(in)-1]), -1); err == nil {
 			t.Fatal("a cut reply has an exit code")

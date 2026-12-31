@@ -26,6 +26,7 @@ const (
 	flagMessage = 0x00
 	flagTrailer = 0x02
 
+	codeUnknown     = "unknown_connect_error" // for each code that the protocol doesn't have
 	codeTimedOut    = "timed_out"
 	codeUnavailable = "unavailable" // a word of the protocol, sent when the guest is out of reach
 )
@@ -63,19 +64,49 @@ const (
 	evMalformed
 )
 
+type execKey struct {
+	stage execStage
+	event execEvent
+}
+
 // after is the whole protocol. Only start, end, a good trailer and a clean end of the reply,
-// in this order, lead to stDone.
+// in this order, lead to stDone. A pair that isn't here breaks the protocol.
 func (s execStage) after(ev execEvent) execStage {
 	if s.terminal() {
 		return s
 	}
-	return [stDone][evMalformed + 1]execStage{
-		//          start      data       keepalive  end      trailerOK trailerErr overflow    EOF       IOErr     malformed
-		stOpen:    {stRunning, stBad, stOpen, stBad, stBad, stFailed, stBad, stBroken, stBroken, stBad},
-		stRunning: {stBad, stRunning, stRunning, stEnded, stBad, stFailed, stOverflow, stBroken, stBroken, stBad},
-		stEnded:   {stBad, stBad, stEnded, stBad, stSealed, stFailed, stBad, stBroken, stBroken, stBad},
-		stSealed:  {stBad, stBad, stBad, stBad, stBad, stBad, stBad, stDone, stBroken, stBad},
-	}[s][ev]
+	switch (execKey{s, ev}) {
+	case execKey{stOpen, evStart},
+		execKey{stRunning, evData},
+		execKey{stRunning, evKeepalive}:
+		return stRunning
+	case execKey{stOpen, evKeepalive}:
+		return stOpen
+	case execKey{stRunning, evEnd},
+		execKey{stEnded, evKeepalive}:
+		return stEnded
+	case execKey{stEnded, evTrailerOK}:
+		return stSealed
+	case execKey{stSealed, evEOF}:
+		return stDone
+
+	case execKey{stOpen, evTrailerErr},
+		execKey{stRunning, evTrailerErr},
+		execKey{stEnded, evTrailerErr}:
+		return stFailed
+	case execKey{stRunning, evOverflow}:
+		return stOverflow
+	case execKey{stOpen, evEOF},
+		execKey{stRunning, evEOF},
+		execKey{stEnded, evEOF},
+		execKey{stOpen, evIOErr},
+		execKey{stRunning, evIOErr},
+		execKey{stEnded, evIOErr},
+		execKey{stSealed, evIOErr}:
+		return stBroken
+	default:
+		return stBad
+	}
 }
 
 // execMachine is one reply with all that it has said so far.
@@ -85,7 +116,7 @@ type execMachine struct {
 	stderr []byte // the tail alone
 	exited bool   // false for a process that a signal ended
 	code   int32
-	failed string // the code in the trailer
+	failed string // the code in the trailer, one of knownCode
 	early  bool   // the trailer came before any process
 }
 
@@ -96,6 +127,9 @@ func readExecStream(r io.Reader, size int64) (provider.ExecResult, error) {
 		flags, payload, ev := in.next()
 		if payload != nil {
 			ev = m.read(flags, payload)
+		}
+		if ev == evTrailerErr && m.stage == stOpen { // it may prove that nothing ran
+			ev = in.last(ev)
 		}
 		m.stage = m.stage.after(ev)
 	}
@@ -136,6 +170,18 @@ func (f *frames) next() (flags byte, payload []byte, ev execEvent) {
 		return 0, nil, evIOErr
 	}
 	return flags, payload, 0
+}
+
+// last returns ev, the event of the frame before, when the reply ends cleanly right after it.
+// Else it returns what broke the end.
+func (f *frames) last(ev execEvent) execEvent {
+	switch _, payload, rest := f.next(); {
+	case payload != nil:
+		return evMalformed
+	case rest != evEOF:
+		return rest
+	}
+	return ev
 }
 
 // fill is io.ReadFull that also reports an error next to the last bytes. Such a connection
@@ -259,8 +305,8 @@ func (m *execMachine) end(raw json.RawMessage) execEvent {
 	return evEnd
 }
 
-// trailer takes the last frame. The text of an error can quote anything, so only its code
-// is kept.
+// trailer takes the last frame. The text of an error can quote anything, and so can a code
+// that the protocol doesn't have. Only a known code is kept.
 func (m *execMachine) trailer(payload []byte) execEvent {
 	var t struct {
 		Error    json.RawMessage `json:"error"`
@@ -280,8 +326,18 @@ func (m *execMachine) trailer(payload []byte) execEvent {
 	if !decode(t.Error, &e) || e.Code == nil || *e.Code == "" {
 		return evMalformed
 	}
-	m.failed, m.early = *e.Code, m.stage == stOpen
+	m.failed, m.early = knownCode(*e.Code), m.stage == stOpen
 	return evTrailerErr
+}
+
+// knownCode returns a code of the Connect protocol as it is, and one fixed word for the rest.
+func knownCode(code string) string {
+	switch code {
+	case "canceled", "unknown", "invalid_argument", "deadline_exceeded", "not_found", "already_exists", "permission_denied", "resource_exhausted",
+		"failed_precondition", "aborted", "out_of_range", "unimplemented", "internal", codeUnavailable, "data_loss", "unauthenticated":
+		return code
+	}
+	return codeUnknown
 }
 
 // verdict turns the last stage into the result of the command. The cloud did answer, so its
@@ -308,7 +364,7 @@ func (m *execMachine) verdict() (provider.ExecResult, error) {
 
 // refused reads the code of a trailer. Before any process, some codes prove that none ran.
 func (m *execMachine) refused(f *provider.Fault) {
-	f.Code = provider.SafeCode(m.failed)
+	f.Code = m.failed
 	switch {
 	case m.failed == "deadline_exceeded":
 		f.Code = codeTimedOut
