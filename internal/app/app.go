@@ -8,11 +8,11 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -22,7 +22,6 @@ import (
 
 	"github.com/serhii12/burst/internal/engine"
 	"github.com/serhii12/burst/internal/lease"
-	"github.com/serhii12/burst/internal/patch"
 	"github.com/serhii12/burst/internal/provider"
 )
 
@@ -51,7 +50,10 @@ type app struct {
 	config string // --config
 	json   bool
 
-	mu sync.Mutex // guards the two writers
+	summed bool // a summary with the exit code is out
+
+	mu       sync.Mutex // guards the two writers
+	writeErr error      // the first record that got lost
 }
 
 const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up.
@@ -85,7 +87,9 @@ func (u *usageError) Error() string { return u.err.Error() }
 // Unwrap returns the cause.
 func (u *usageError) Unwrap() error { return u.err }
 
-func badUsage(format string, args ...any) error { return &usageError{fmt.Errorf(format, args...)} }
+func badUsage(format string, args ...any) error {
+	return refuse(codeUsage, "", fmt.Errorf(format, args...))
+}
 
 // Main runs one command and returns the exit code.
 func Main(ctx context.Context, env Env) int {
@@ -116,31 +120,14 @@ func Main(ctx context.Context, env Env) int {
 	}
 	cmd, ok := commands[name]
 	if !ok {
-		a.errorf("unknown command %q, run: burst help", name)
-		return engine.ExitUsage
-	}
-	if name != "print" && name != "version" {
-		var err error
-		if a.policy, err = loadPolicy(ctx, a.policyPath, a.policyUID); err == nil {
-			err = a.policy.checkUser(os.Geteuid())
-		}
-		if err != nil {
-			a.errorf("%v", err)
-			return engine.ExitUsage
-		}
+		a.json = wantsJSON(nil, env.Args)
+		return a.conclude(ctx, name, 0, refuse(codeUnknownCommand, "burst help", fmt.Errorf("unknown command %q, run: burst help", name)))
 	}
 	code, err := cmd(ctx, args)
 	if errors.Is(err, flag.ErrHelp) {
 		return engine.ExitOK
 	}
-	if err != nil {
-		a.errorf("%v", err)
-		if _, ok := errors.AsType[*usageError](err); ok {
-			return engine.ExitUsage
-		}
-		return max(code, engine.ExitJobFailed)
-	}
-	return code
+	return a.conclude(ctx, name, code, err)
 }
 
 func (a *app) errorf(format string, args ...any) {
@@ -155,26 +142,9 @@ func (a *app) printf(format string, args ...any) {
 	fmt.Fprint(a.Stdout, engine.Printable(fmt.Sprintf(format, args...)))
 }
 
-// record is everything that --json can print.
-type record interface {
-	check | doneLine | resultLine | engine.Event | engine.ReapReport | lease.Lease | patch.Verdict
-}
-
-// line writes one NDJSON record.
-func line[T record](a *app, v T) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		raw = []byte(`{"event":"error"}`)
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.Stdout.Write(append(raw, '\n'))
-}
-
 // flags starts a flag set with the flags of every command.
 func (a *app) flags(name string) *flag.FlagSet {
 	f := flag.NewFlagSet("burst "+name, flag.ContinueOnError)
-	f.SetOutput(a.Stderr)
 	f.StringVar(&a.config, "config", a.configPath(), "config file")
 	f.BoolVar(&a.json, "json", false, "print JSON")
 	return f
@@ -194,7 +164,7 @@ func parse(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 			if errors.Is(err, flag.ErrHelp) {
 				return nil, nil, err
 			}
-			return nil, nil, &usageError{err}
+			return nil, nil, refuse(codeUsage, "", err)
 		}
 		if args = f.Args(); len(args) > 0 {
 			pos, args = append(pos, args[0]), args[1:]
@@ -247,20 +217,24 @@ func (a *app) stateDir(c config) string {
 func (a *app) load(ctx context.Context, u use) (config, *lease.Store, error) {
 	path, err := filepath.Abs(a.config)
 	if err != nil {
-		return config{}, nil, &usageError{err}
+		return config{}, nil, refuse(codeConfig, "", err)
 	}
 	c, err := loadConfig(path, u)
 	if err != nil {
-		return c, nil, &usageError{err}
+		next := "burst doctor"
+		if errors.Is(err, fs.ErrNotExist) {
+			next = "burst init"
+		}
+		return c, nil, refuse(codeConfig, next, err)
 	}
 	for what, p := range map[string]string{"patch_dir": c.PatchDir, "state_dir": a.stateDir(c)} {
-		if err := a.policy.checkPath(ctx, what, p); err != nil {
+		if err := a.allowed(ctx, what, p); err != nil {
 			return c, nil, &usageError{err}
 		}
 	}
 	s, err := lease.Open(a.stateDir(c))
 	if err != nil {
-		return c, nil, &usageError{err}
+		return c, nil, refuse(codeConfig, "burst doctor", err)
 	}
 	return c, s, nil
 }
@@ -288,7 +262,7 @@ func (a *app) start(ctx context.Context, size provider.Size, u use) (ready, erro
 func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) (ready, error) {
 	keys, ring, partial, err := c.loadSecrets()
 	if err != nil {
-		return ready{}, &usageError{err}
+		return ready{}, refuse(codeConfig, "burst doctor", err)
 	}
 	const agent = "burst/" + Version
 	profiles, err := c.profiles(keys, size, agent, a.build)
@@ -296,7 +270,10 @@ func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) 
 		more, moreErr := c.reapers(keys, agent, a.build)
 		profiles, err = append(profiles, more...), errors.Join(err, moreErr)
 	}
-	r := ready{c: c, store: store, keys: keys, names: profiles, partial: errors.Join(partial, err)}
+	r := ready{c: c, store: store, keys: keys, names: profiles}
+	if err := errors.Join(partial, err); err != nil {
+		r.partial = &codedError{codeConfig, "burst doctor", err}
+	}
 	r.engine = engine.New(engine.Options{Store: store, Keys: ring, Pool: c.Pool, Profiles: profiles, Policy: c.patchPolicy(), PatchDir: c.PatchDir, Events: a.event})
 	return r, nil
 }

@@ -1,0 +1,16 @@
+{"time":"2026-12-31T10:20:30.456789Z","event":"log","lease":"l0123456789abcdef0123","task":"lint","profile":"fast","text":"größe \u003cok\u003e 漢字\n"}
+{"time":"2026-12-31T10:20:30.456789Z","event":"exported"}
+{"event":"result","lease":"l0123456789abcdef0123","task":"lint","profile":"fast","outcome":"job_failed","cleanup":"confirmed","exit":7,"verdict":"warn","patch":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","report":"report","skipped":["big.bin"],"detail":"exit 7"}
+{"event":"result","outcome":"infra_failed","cleanup":"none"}
+{"event":"done","wave":"w0123456789abcdef0123","exit":3}
+{"event":"done","wave":"w0123456789abcdef0123","exit":0}
+{"event":"status","lease":"l0123456789abcdef0123","wave":"w0123456789abcdef0123","task":"lint","pool":"p0123456789abcdef","account":{"provider":"fake","account_id":"acct-fake"},"profile":"fast","phase":"deleting","attempt":2,"created":"2026-12-31T10:20:30.456789Z","updated":"2026-12-31T10:20:30.456789Z","expires":"2026-12-31T11:05:30.456789Z","remote_id":"vm0001","repo":"/work/repo","outcome":"ok","exit":7,"cleanup":"removing","evidence":"provider_confirmed","detail":"slow","patch":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","patch_bytes":9007199254740993,"verdict":"clean","report":"report","skipped":["big.bin"],"debt":true}
+{"event":"status","lease":"l0123456789abcdef0123","pool":"p0123456789abcdef","account":{"provider":"fake","account_id":"acct-fake"},"profile":"fast","phase":"reserved","attempt":0,"created":"2026-12-31T10:20:30.456789Z","updated":"2026-12-31T10:20:30.456789Z","expires":"2026-12-31T11:05:30.456789Z","outcome":"","cleanup":"none","debt":false}
+{"version":1,"sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","bytes":321,"policy_hash":"h1","files":[{"path":".github/workflows/w.yml","status":"A","old_mode":"000000","mode":"100644","size":2}],"findings":[{"level":"reject","rule":"protected_path","path":".github/workflows/w.yml","override":true}],"level":"reject"}
+{"version":0,"sha256":"","bytes":0,"policy_hash":"","files":[],"findings":[],"level":""}
+{"time":"2026-12-31T10:20:30.456789Z","busy":true,"accounts":[{"account":"fake/acct-fake","seen":7,"kept":1,"deleted":2,"pending":1,"failed":1,"alerts":1,"debt":1,"list_ok":true,"errors":["list: 503"],"items":[{"action":"delete","reason":"expired","id":"vm0001","lease":"l0123456789abcdef0123"}]}]}
+{"time":"2026-12-31T10:20:30.456789Z","accounts":[{"account":"fake/acct-fake","seen":0,"kept":0,"deleted":0,"pending":0,"failed":0,"alerts":0,"list_ok":false}]}
+{"check":"config","level":"ok","detail":"is private and valid"}
+{"check":"git","level":"fail"}
+{"event":"error","exit":4,"code":"not_found","message":"lease not found on this machine: l0123456789abcdef0123","next":"burst status"}
+{"event":"error","exit":1,"code":"failed","message":"the patch needs --force"}

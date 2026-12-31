@@ -11,11 +11,12 @@ If you are a coding agent, read these in order:
 - [docs/providers.md](docs/providers.md): cloud adapter specs, quotas, pricing limits, and quirks
 - [CONTRIBUTING.md](CONTRIBUTING.md): local setup, test commands, and pull request checklist
 - [SECURITY.md](SECURITY.md): threat model, guarantees, and private vulnerability reporting
+- [schemas/v1.json](schemas/v1.json): JSON Schema of every record that `--json` prints, with [examples](schemas/v1.examples.ndjson)
 
 ## Package Map
 
 - `cmd/burst/`: thin CLI entrypoint and two-stage graceful signal handling
-- `internal/app/`: CLI dispatch, config loading, optional `/etc/burst/policy.json` guard, and setup helpers
+- `internal/app/`: CLI dispatch, config loading, optional `/etc/burst/policy.json` guard, setup helpers, and the `--json` records (`wire.go`)
 - `internal/engine/`: wave orchestration, run/recovery lifecycle, admission gate, deletion settlement, and reaper reconciliation
 - `internal/lease/`: durable atomic JSON + OS `flock` leases, account quota tracking, and deletion receipts
 - `internal/provider/`: 9-method `Provider` Seam, HMAC owner-proof keyring, typed faults, and 4 cloud Adapters (`boat`, `heaven`, `instabox`, `agent37`) + `fake` + `providertest`

@@ -24,7 +24,7 @@ import (
 func (a *app) init(ctx context.Context, args []string) (int, error) {
 	f := a.flags("init")
 	pool := f.String("pool", "", "join the pool of another host instead of a new one")
-	if pos, _, err := parse(f, args); err != nil {
+	if pos, _, err := a.parse(ctx, f, args); err != nil {
 		return 0, err
 	} else if len(pos) > 0 {
 		return 0, badUsage("init takes no argument")
@@ -36,15 +36,15 @@ func (a *app) init(ctx context.Context, args []string) (int, error) {
 	}
 	path, err := filepath.Abs(a.config)
 	if err != nil {
-		return 0, &usageError{err}
+		return 0, refuse(codeConfig, "", err)
 	}
 	dir := filepath.Dir(path)
 	for _, d := range []string{dir, filepath.Join(dir, "secrets"), a.stateDir(config{})} {
-		if err := a.policy.checkPath(ctx, "directory", d); err != nil {
+		if err := a.allowed(ctx, "directory", d); err != nil {
 			return 0, &usageError{err}
 		}
 		if err := fsx.MakePrivateDir(d); err != nil {
-			return 0, &usageError{err}
+			return 0, refuse(codeConfig, "", err)
 		}
 	}
 	key := make([]byte, 32)
@@ -80,6 +80,7 @@ func (a *app) init(ctx context.Context, args []string) (int, error) {
 }
 
 func (a *app) print(ctx context.Context, args []string) (int, error) {
+	a.json = wantsJSON(nil, args)
 	if len(args) != 1 {
 		return 0, badUsage("want: burst print cron|cron-reaper|launchd|systemd|config-example|reaper-config")
 	}
@@ -204,13 +205,6 @@ const reaperConfig = `{
 }
 `
 
-// check is one line of the doctor.
-type check struct {
-	Name   string `json:"check"`
-	Level  string `json:"level"` // ok, warn or fail
-	Detail string `json:"detail,omitempty"`
-}
-
 // visit is one run of the doctor.
 type visit struct {
 	a   *app
@@ -219,7 +213,7 @@ type visit struct {
 
 func (v *visit) say(level, name, format string, args ...any) {
 	v.bad = v.bad || level == "fail"
-	c := check{name, level, engine.Printable(fmt.Sprintf(format, args...))}
+	c := check{Name: name, Level: level, Detail: engine.Printable(fmt.Sprintf(format, args...))}
 	if v.a.json {
 		line(v.a, c)
 	} else {
@@ -238,7 +232,7 @@ func (v *visit) judge(name string, err error, format string, args ...any) {
 func (a *app) doctor(ctx context.Context, args []string) (int, error) {
 	f := a.flags("doctor")
 	reaper := f.Bool("reaper", false, "check a host that only deletes, with keys that only list and delete")
-	if pos, _, err := parse(f, args); err != nil {
+	if pos, _, err := a.parse(ctx, f, args); err != nil {
 		return 0, err
 	} else if len(pos) > 0 {
 		return 0, badUsage("doctor takes no argument")

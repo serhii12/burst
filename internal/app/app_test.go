@@ -34,6 +34,9 @@ func TestMain(m *testing.M) {
 			return buildProvider(p)
 		}}))
 	}
+	if os.Getenv("BURST_SDK_TEST_HELPER") == "1" {
+		os.Exit(fakeBurst())
+	}
 	providertest.Main(m)
 }
 
@@ -179,10 +182,15 @@ func (h *host) runCtx(ctx context.Context, live *output, args ...string) (int, s
 		live = &output{}
 	}
 	var errs output
-	env := map[string]string{"HOME": h.home}
-	code := Main(ctx, Env{Args: args, Stdin: strings.NewReader(h.stdin), Stdout: live, Stderr: &errs, getenv: func(k string) string { return env[k] }, policyPath: h.policy, policyUID: uint32(os.Geteuid()), build: h.build,
-		date: func(context.Context, string) (time.Time, error) { return time.Now().Add(h.skew), nil }}) // no test talks to a real cloud
+	code := Main(ctx, h.env(args, live, &errs))
+	h.checkWire(args, code, live.String())
 	return code, live.String(), errs.String()
+}
+
+func (h *host) env(args []string, stdout, stderr io.Writer) Env {
+	env := map[string]string{"HOME": h.home}
+	return Env{Args: args, Stdin: strings.NewReader(h.stdin), Stdout: stdout, Stderr: stderr, getenv: func(k string) string { return env[k] }, policyPath: h.policy, policyUID: uint32(os.Geteuid()), build: h.build,
+		date: func(context.Context, string) (time.Time, error) { return time.Now().Add(h.skew), nil }} // no test talks to a real cloud
 }
 
 func (h *host) store() *lease.Store {

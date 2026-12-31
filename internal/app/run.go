@@ -66,7 +66,7 @@ func (a *app) run(ctx context.Context, args []string) (int, error) {
 	f := a.flags("run")
 	j.register(f)
 	name := f.String("name", "", "name of the job in the output")
-	pos, cmd, err := parse(f, args)
+	pos, cmd, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
@@ -86,7 +86,7 @@ func (a *app) wave(ctx context.Context, args []string) (int, error) {
 	parallel := f.Int("parallel", 0, "sandboxes at once")
 	file := f.String("jobs", "", "file with one JSON job per line, - for stdin")
 	shards := f.Int("shards", 0, "run CMD this many times, {i} is 1 to M and {n} is M")
-	pos, cmd, err := parse(f, args)
+	pos, cmd, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
@@ -125,7 +125,7 @@ type jobLine struct {
 func (a *app) readJobs(ctx context.Context, name string, base engine.Task) ([]engine.Task, error) {
 	in := a.Stdin
 	if name != "-" {
-		if err := a.policy.checkPath(ctx, "--jobs", name); err != nil {
+		if err := a.allowed(ctx, "--jobs", name); err != nil {
 			return nil, err
 		}
 		f, err := os.Open(name)
@@ -192,7 +192,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	}
 	all, ttl, err := a.plan(ctx, j, rd, tasks)
 	if err != nil {
-		return 0, &usageError{err}
+		return 0, refuse(codeUsage, "", err)
 	}
 	w := engine.WaveSpec{
 		Tasks: all, Size: size, TTL: ttl, Parallel: cmp.Or(parallel, c.Defaults.Parallel), MaxAttempts: cmp.Or(j.attempts, c.Defaults.MaxAttempts),
@@ -202,14 +202,14 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		w.Profiles = strings.Split(j.profiles, ",")
 	}
 	if err := rd.engine.Check(w.Profiles, ttl, 0); err != nil {
-		return 0, &usageError{err}
+		return 0, refuse(codeUsage, "", err)
 	}
 	repo, err := a.repo(ctx, j.repo)
 	if err != nil {
-		return 0, &usageError{err}
+		return 0, refuse(codeExport, "", err)
 	}
 	for _, p := range j.include {
-		if err := a.policy.checkPath(ctx, "--include", filepath.Join(repo, p)); err != nil {
+		if err := a.allowed(ctx, "--include", filepath.Join(repo, p)); err != nil {
 			return 0, &usageError{err}
 		}
 	}
@@ -218,11 +218,11 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		if ctx.Err() != nil {
 			return engine.ExitInterrupted, err
 		}
-		return 0, &usageError{err}
+		return 0, refuse(codeExport, "", err)
 	}
 	defer unlock()
 	if err := rd.engine.Check(w.Profiles, ttl, src.Manifest.Bytes); err != nil {
-		return 0, &usageError{err}
+		return 0, refuse(codeExport, "", err)
 	}
 	for _, r := range rd.engine.Preflight(ctx, w.Profiles) {
 		for _, text := range r.Info.Warnings {
@@ -235,11 +235,9 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	w.Source = src
 	results, err := rd.engine.Wave(ctx, w)
 	if err != nil {
-		return 0, &usageError{err}
+		return 0, refuse(codeUsage, "", err)
 	}
-	code := engine.ExitCode(results, ctx.Err() != nil)
-	a.summary(src.Wave, results, code)
-	return code, nil
+	return a.summary(ctx, src.Wave, results, engine.ExitCode(results, ctx.Err() != nil), nil), nil
 }
 
 // plan turns the flags into checked tasks.
@@ -331,7 +329,7 @@ func (a *app) checkTask(t engine.Task, ttl time.Duration, keys secrets) error {
 // envFile reads job variables. A key made for the job is fine. A provider key
 // of this machine or a personal login token is not.
 func (a *app) envFile(ctx context.Context, name string, keys secrets) ([]guest.EnvVar, error) {
-	if err := a.policy.checkPath(ctx, "--env-file", name); err != nil {
+	if err := a.allowed(ctx, "--env-file", name); err != nil {
 		return nil, err
 	}
 	f, err := os.Open(name)
@@ -372,7 +370,7 @@ func (a *app) repo(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := a.policy.checkPath(ctx, "--repo", abs); err != nil {
+	if err := a.allowed(ctx, "--repo", abs); err != nil {
 		return "", err
 	}
 	top, err := source.TopLevel(ctx, abs)
@@ -388,7 +386,7 @@ func (a *app) repo(ctx context.Context, dir string) (string, error) {
 		return "", err
 	}
 	for what, p := range map[string]string{"repo": top, "Git directory": strings.TrimSuffix(string(common), "\n")} {
-		if err := a.policy.checkPath(ctx, what, p); err != nil {
+		if err := a.allowed(ctx, what, p); err != nil {
 			return "", err
 		}
 	}
@@ -424,52 +422,30 @@ func (a *app) export(ctx context.Context, repo string, j jobFlags, rd ready) (en
 	return src, unlock, nil
 }
 
-// resultLine is the JSON form of one result.
-type resultLine struct {
-	Event   string        `json:"event"`
-	Lease   string        `json:"lease,omitempty"`
-	Task    string        `json:"task,omitempty"`
-	Profile string        `json:"profile,omitempty"`
-	Outcome lease.Outcome `json:"outcome"`
-	Cleanup lease.Cleanup `json:"cleanup"`
-	Exit    *int          `json:"exit,omitempty"`
-	Verdict string        `json:"verdict,omitempty"`
-	Patch   string        `json:"patch,omitempty"`
-	Report  string        `json:"report,omitempty"`
-	Skipped []string      `json:"skipped,omitempty"`
-	Detail  string        `json:"detail,omitempty"`
-}
-
-// doneLine is the last JSON record of a run.
-type doneLine struct {
-	Event string `json:"event"`
-	Wave  string `json:"wave"`
-	Exit  int    `json:"exit"`
-}
-
-func (a *app) summary(wave string, results []engine.Result, code int) {
+// summary tells how each job ended and returns the exit code of the process. A problem
+// after the jobs comes before the last record, which has the same exit code.
+func (a *app) summary(ctx context.Context, wave string, results []engine.Result, code int, after error) int {
 	debt := false
 	for _, r := range results {
 		l := r.Lease
 		debt = debt || r.Debt()
 		if a.json {
-			line(a, resultLine{"result", l.ID, l.Name, l.Profile, l.Outcome, l.Cleanup, l.Exit, l.Verdict, l.PatchSHA, reportDir(l), l.Skipped, l.Detail})
+			line(a, resultOf(l))
 			continue
 		}
 		a.errorf("%s", describe(l))
 	}
+	if after != nil {
+		a.problem("collect", code, after)
+	}
+	code = a.settle(ctx, code)
 	if a.json {
-		line(a, doneLine{"done", wave, code})
+		line(a, doneLine{Event: "done", Wave: wave, Exit: code})
+		a.summed = true
 	} else if debt {
 		a.errorf("a sandbox may still exist and cost money. Run: burst reap")
 	}
-}
-
-func reportDir(l lease.Lease) string {
-	if l.Report {
-		return "report"
-	}
-	return ""
+	return code
 }
 
 // describe says in one line how a job ended and what to do next.
