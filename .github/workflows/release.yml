@@ -33,7 +33,7 @@ jobs:
     outputs:
       tag: ${{ steps.bundle.outputs.tag }}
       sums_sha256: ${{ steps.bundle.outputs.sums_sha256 }}
-      sums_b64: ${{ steps.bundle.outputs.sums_b64 }}
+      formula_sha256: ${{ steps.bundle.outputs.formula_sha256 }}
     env:
       TAG: ${{ github.ref_name }}
     steps:
@@ -80,8 +80,8 @@ jobs:
           export BURST_DIST="$RUNNER_TEMP/dist" BURST_TAG="$TAG"
           go test -count=1 ./internal/app -run 'TestInstallScript|TestFormulaScript'
           go test -count=1 ./internal/release -run TestRealArchive
-          sh .github/release/formula.sh "$TAG" <"$BURST_DIST/SHA256SUMS" >"$RUNNER_TEMP/burst.rb"
-          ruby -c "$RUNNER_TEMP/burst.rb"
+          sh .github/release/formula.sh "$TAG" <"$BURST_DIST/SHA256SUMS" >"$BURST_DIST/burst.rb"
+          ruby -c "$BURST_DIST/burst.rb"
 
       - name: Name the result
         id: bundle
@@ -90,7 +90,7 @@ jobs:
           {
             echo "tag=$TAG"
             echo "sums_sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)"
-            echo "sums_b64=$(base64 -w0 SHA256SUMS)"
+            echo "formula_sha256=$(sha256sum burst.rb | cut -d' ' -f1)"
           } >>"$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -99,6 +99,7 @@ jobs:
           path: |
             ${{ runner.temp }}/dist/burst_*.tar.gz
             ${{ runner.temp }}/dist/SHA256SUMS
+            ${{ runner.temp }}/dist/burst.rb
             ${{ runner.temp }}/dist/bin/burst_*
           if-no-files-found: error
           retention-days: 7
@@ -145,8 +146,7 @@ jobs:
       contents: write
     outputs:
       tag: ${{ needs.build.outputs.tag }}
-      sums_sha256: ${{ needs.build.outputs.sums_sha256 }}
-      sums_b64: ${{ needs.build.outputs.sums_b64 }}
+      formula_sha256: ${{ needs.build.outputs.formula_sha256 }}
     env:
       TAG: ${{ needs.build.outputs.tag }}
       SUMS_SHA256: ${{ needs.build.outputs.sums_sha256 }}
@@ -187,8 +187,8 @@ jobs:
           same_files
           gh release edit "$TAG" --draft=false --latest
 
-  # Writes one file in another repo. The token lives only as long as this job, and only after
-  # the formula has proven to be valid.
+  # Writes one file in another repo. It never sees the source, and the token lives only as long
+  # as this job, and only after the formula has proven to be the one of the build.
   tap:
     if: github.repository == 'serhii12/burst'
     needs: publish
@@ -198,19 +198,17 @@ jobs:
     environment: homebrew-tap
     env:
       TAG: ${{ needs.publish.outputs.tag }}
-      SUMS_SHA256: ${{ needs.publish.outputs.sums_sha256 }}
-      SUMS_B64: ${{ needs.publish.outputs.sums_b64 }}
+      FORMULA_SHA256: ${{ needs.publish.outputs.formula_sha256 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
+          name: release
+          path: bundle
 
-      - name: Write the formula
+      - name: Check the formula again
         run: |
-          cd "$RUNNER_TEMP"
-          printf '%s' "$SUMS_B64" | base64 -d >SHA256SUMS
-          echo "$SUMS_SHA256  SHA256SUMS" | sha256sum --check --strict
-          sh "$GITHUB_WORKSPACE/.github/release/formula.sh" "$TAG" <SHA256SUMS >burst.rb
+          cd bundle
+          echo "$FORMULA_SHA256  burst.rb" | sha256sum --check --strict
           ruby -c burst.rb
 
       - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
@@ -226,7 +224,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
         run: |
-          cd "$RUNNER_TEMP"
+          cd bundle
           api=repos/serhii12/homebrew-tap/contents/Formula/burst.rb
           sha=''
           if gh api "$api" >have.json 2>have.err; then

@@ -3,7 +3,9 @@ package app
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -105,6 +107,51 @@ func TestFormulaScript(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(temp); len(left) != 0 {
 		t.Errorf("left %v", left)
+	}
+}
+
+// TestPackageScript packs files that end exactly at a block of the tar, so nothing is filled up.
+func TestPackageScript(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	repo, tools, out := filepath.Join(dir, "repo"), filepath.Join(dir, "tools"), filepath.Join(dir, "out")
+	script := filepath.Join(repo, ".github/release/package.sh")
+	os.MkdirAll(filepath.Dir(script), 0o755)
+	os.Mkdir(tools, 0o755)
+	os.WriteFile(script, []byte(content(t, filepath.Join(repoRoot(t), ".github/release/package.sh"))), 0o755)
+	want := map[string]string{"burst": strings.Repeat("b", 1024), "LICENSE": strings.Repeat("l", 512), "README.md": strings.Repeat("r", 513)}
+	os.WriteFile(filepath.Join(repo, "LICENSE"), []byte(want["LICENSE"]), 0o644)
+	os.WriteFile(filepath.Join(repo, "README.md"), []byte(want["README.md"]), 0o644)
+	tool(t, tools, "go", `while [ "$1" != -o ]; do shift; done; printf '%s' '`+want["burst"]+`' >"$2"`)
+	real, err := exec.LookPath("head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Linux allows what macOS refuses.
+	tool(t, tools, "head", `[ "$1 $2" != "-c 0" ] || { echo "head: illegal byte count -- 0" >&2; exit 1; }; exec '`+real+`' "$@"`)
+	cmd := exec.Command("sh", script, "v1.2.3", out)
+	cmd.Env = []string{"PATH=" + tools + ":" + os.Getenv("PATH"), "TMPDIR=" + dir}
+	if text, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, text)
+	}
+	for _, target := range providertest.Targets() {
+		zr, err := gzip.NewReader(strings.NewReader(content(t, filepath.Join(out, providertest.AssetName("v1.2.3", target)))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := tar.NewReader(zr)
+		for _, name := range []string{"burst", "LICENSE", "README.md"} {
+			h, err := tr.Next()
+			if err != nil {
+				t.Fatalf("%s: %s: %v", target, name, err)
+			}
+			if raw, err := io.ReadAll(tr); err != nil || h.Name != name || h.Format != tar.FormatUSTAR || string(raw) != want[name] {
+				t.Errorf("%s: %s has %d bytes as %v (%v), want %d of %s", target, h.Name, len(raw), h.Format, err, len(want[name]), name)
+			}
+		}
+		if _, err := tr.Next(); err != io.EOF {
+			t.Errorf("%s: %v after the last file", target, err)
+		}
 	}
 }
 
@@ -881,7 +928,7 @@ func TestReleaseContract(t *testing.T) {
 		"install.sh":                    {"repo=https://github.com/serhii12/burst\n", "assets=" + providertest.AssetURL + "\n", "asset=burst_${tag}_${os}_${arch}.tar.gz", "/releases/download/$tag/SHA256SUMS"},
 		".github/release/package.sh":    {"name=burst_${tag}_${os}_${arch}.tar.gz", "darwin/amd64 darwin/arm64 linux/amd64 linux/arm64"},
 		".github/release/formula.sh":    {"url=https://github.com/serhii12/burst/releases/download/$tag/burst_$tag\n"},
-		".github/workflows/release.yml": {"sh .github/release/package.sh \"$TAG\"", "formula.sh\" \"$TAG\""},
+		".github/workflows/release.yml": {"sh .github/release/package.sh \"$TAG\"", "sh .github/release/formula.sh \"$TAG\""},
 		"internal/release/release.go":   {`"https://github.com"`, `"/serhii12/burst/releases"`, `"` + providertest.AssetURL + `"`},
 		"Makefile":                      {"darwin/arm64 darwin/amd64 linux/amd64 linux/arm64"},
 	} {
@@ -927,8 +974,11 @@ func TestReleaseWorkflow(t *testing.T) {
 		if strings.Join(got, ",") != allowed[name] {
 			t.Errorf("%s may %v, want %q", name, got, allowed[name])
 		}
-		if checkout := strings.Count(job, "actions/checkout@"); checkout != strings.Count(job, "persist-credentials: false") || checkout > 0 && (name == "attest" || name == "publish") {
+		if checkout := strings.Count(job, "actions/checkout@"); checkout != strings.Count(job, "persist-credentials: false") || checkout > 0 && !slices.Contains(got, "contents: read") {
 			t.Errorf("%s has %d checkouts", name, checkout)
+		}
+		if (name == "attest" || name == "publish" || name == "tap") && (strings.Contains(job, "actions/checkout@") || !regexp.MustCompile(`(?s)actions/download-artifact@.*sha256sum --check --strict`).MatchString(job)) {
+			t.Errorf("%s takes something else than the checked files of the build", name)
 		}
 		if name != "tap" && strings.Contains(job, "secrets.") {
 			t.Errorf("%s holds a secret", name)

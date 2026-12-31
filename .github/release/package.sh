@@ -31,7 +31,11 @@ sha256_of() {
 	printf '%s\n' "${sum%% *}"
 }
 
-zeros() { head -c "$1" /dev/zero; }
+# The head of macOS refuses to print 0 bytes.
+zeros() {
+	[ "$1" -gt 0 ] || return 0
+	head -c "$1" /dev/zero
+}
 
 # entry <file> <name> <mode> prints one USTAR member of root from 1970. GNU tar and bsdtar end
 # the numbers in a header differently, and burst upgrade takes only the strict form.
