@@ -9,6 +9,8 @@ useDefault = true
 description = "Synthetic secret-scanner and test-fixture tokens"
 paths = [
   '''^internal/source/scan_test\.go$''',
+  '''^internal/source/source_test\.go$''',
+  '''^internal/provider/providertest/cloud\.go$''',
   '''^internal/app/.*_test\.go$''',
   '''^internal/provider/.*_test\.go$''',
   '''^internal/engine/.*_test\.go$''',
