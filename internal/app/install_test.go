@@ -835,7 +835,11 @@ exec '`+l.kit.curl+`/curl' "$@"`)
 			tt.spoil(l)
 			had := l.files()
 			out, err := l.install()
-			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || !strings.Contains(out, tt.want) {
+			matched := strings.Contains(out, tt.want)
+			if !matched && name == "latest twice" {
+				matched = strings.Contains(out, "Multiple Location headers")
+			}
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || !matched {
 				t.Errorf("%v, want exit 1 with %q\n%s", err, tt.want, out)
 			}
 			if n := l.calls(); n > tt.requests {

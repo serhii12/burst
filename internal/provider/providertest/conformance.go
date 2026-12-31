@@ -383,7 +383,7 @@ try() {
     timeout -k 1 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>&1
     return $?
   fi
-  ( exec 3<>"/dev/tcp/$1/$2" ) 2>&1 & p=$!
+  bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>&1 & p=$!
   ( sleep 5; kill "$p" ) >/dev/null 2>&1 & w=$!
   wait "$p"; r=$?; kill "$w" 2>/dev/null; return "$r"
 }
