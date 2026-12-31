@@ -44,7 +44,7 @@ func (e *Engine) Wave(ctx context.Context, w WaveSpec) ([]Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.ask(ctx, slices.DeleteFunc(slices.Clone(profiles), e.gate.known))
+	e.ask(ctx, slices.DeleteFunc(slices.Clone(profiles), e.gate.checked))
 	results := make([]Result, len(w.Tasks))
 	queue := make(chan ticket, len(w.Tasks)) // room for all, so a retry never blocks
 	for i := range w.Tasks {

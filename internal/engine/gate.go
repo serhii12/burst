@@ -13,9 +13,7 @@ import (
 )
 
 const (
-	memoryMarginMiB  = 2048
 	preflightTimeout = 30 * time.Second
-	maxRechecks      = 5           // preflights in a row that may fail without a clear reason, or next to a debt
 	cancelLook       = time.Second // how often a waiter looks for a cancel marker
 )
 
@@ -25,33 +23,14 @@ type gate struct {
 	store *lease.Store
 	turn  chan struct{} // one placement at a time, so waiters don't crowd the disk
 
-	mu      sync.Mutex
-	notify  chan struct{}
-	dead    map[string]error // lane key to cause
-	strike  map[string]int
-	account map[provider.AccountKey]provider.AccountInfo
-	lanes   map[string]*lane // by profile name
-}
-
-// lane is the admission of one profile. It is closed until a preflight says yes,
-// so a check that never ran or never ended can't lead to a paid create.
-type lane struct {
-	open  bool
-	err   error     // of the last preflight
-	again time.Time // when to ask next
-	fails int       // in a row, without a deadline from the cloud
-	noes  int       // in a row, of any kind
+	mu     sync.Mutex
+	notify chan struct{}
+	known  admission
 }
 
 func newGate(s *lease.Store) *gate {
-	return &gate{
-		store: s, turn: make(chan struct{}, 1), notify: make(chan struct{}),
-		dead: map[string]error{}, strike: map[string]int{}, account: map[provider.AccountKey]provider.AccountInfo{}, lanes: map[string]*lane{},
-	}
+	return &gate{store: s, turn: make(chan struct{}, 1), notify: make(chan struct{}), known: admission{}}
 }
-
-func accountLane(k provider.AccountKey) string { return "a:" + k.String() }
-func profileLane(p Profile) string             { return "p:" + p.Name }
 
 // wake tells every waiter to look again.
 func (g *gate) wake() {
@@ -61,13 +40,44 @@ func (g *gate) wake() {
 	g.notify = make(chan struct{})
 }
 
-func (g *gate) cause(p Profile) error {
+func (g *gate) lane(p Profile) lane {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if err := g.dead[accountLane(p.Provider.Traits().Account)]; err != nil {
-		return err
+	return g.known.lane(p)
+}
+
+func (g *gate) limits(p Profile) lease.Limits {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return limitsFor(p, g.known[p.Provider.Traits().Account].info)
+}
+
+func (g *gate) apply(p Profile, ev gateEvent) (cool time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ev.now, ev.jitter = time.Now(), rand.N(time.Second)
+	return g.known.apply(p, ev)
+}
+
+// tell applies ev, lets other processes know of a cooldown and wakes the waiters.
+func (g *gate) tell(ctx context.Context, p Profile, ev gateEvent) {
+	defer g.wake()
+	cool := g.apply(p, ev)
+	if cool.IsZero() {
+		return
 	}
-	return g.dead[profileLane(p)]
+	ctx, cancel := detached(ctx, nil, lockLimit)
+	defer cancel()
+	// A lost cooldown only costs one more refused call.
+	_ = g.store.Cool(ctx, p.Provider.Traits().Account, lease.AccountLane, cool)
+}
+
+// cause returns why nothing in this process can open p any more, or nil.
+func (g *gate) cause(p Profile) error {
+	if l := g.lane(p); l.state == laneDead {
+		return l.err
+	}
+	return nil
 }
 
 // check asks the cloud whether p may work, and opens or closes its lane.
@@ -85,87 +95,32 @@ func (g *gate) check(ctx context.Context, p Profile) (provider.AccountInfo, erro
 // learn stores the answer of a preflight. The result also covers a demand that
 // the cloud doesn't check, but that could never be met.
 func (g *gate) learn(ctx context.Context, p Profile, info provider.AccountInfo, err error) error {
+	ev := gateEvent{kind: preflightPassed}
 	if err == nil {
-		g.mu.Lock()
-		g.account[p.Provider.Traits().Account] = info
-		g.lanes[p.Name] = &lane{open: true}
-		g.mu.Unlock()
-		err = g.impossible(p)
+		ev.info, err = &info, impossible(p, limitsFor(p, info))
 	}
 	if err != nil {
-		g.refuse(ctx, p, err)
+		ev.kind, ev.err = preflightRefused, err
 	}
-	g.wake()
+	g.tell(ctx, p, ev)
 	return err
 }
 
-// known reports whether p was ever checked by this process.
-func (g *gate) known(p Profile) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.lanes[p.Name] != nil
-}
+// checked reports whether this process knows anything about p yet.
+func (g *gate) checked(p Profile) bool { return g.lane(p).state != laneUnchecked }
 
-// refuse closes the lane of p. A clear reason closes it for this process. A
-// passing one sets the time of the next look, never before the cloud wants it.
+// refuse closes the lane of p after a preflight that failed.
 func (g *gate) refuse(ctx context.Context, p Profile, err error) {
-	f, now := provider.AsFault(err), time.Now()
-	g.mu.Lock()
-	l := g.lanes[p.Name]
-	if l == nil {
-		l = &lane{}
-		g.lanes[p.Name] = l
-	}
-	l.open, l.err = false, err
-	l.noes++
-	if f.Wait(now) == 0 {
-		l.fails++
-	}
-	l.again = now.Add(max(f.Wait(now), time.Second<<min(l.fails, 6)))
-	final := l.fails >= maxRechecks
-	switch f.Kind {
-	case provider.FaultRetryable, provider.FaultCapacity, provider.FaultRateLimited, provider.FaultCanceled:
-	case provider.FaultAuth, provider.FaultFunds: // report closes the account
-	default:
-		final = true
-	}
-	if final && g.dead[profileLane(p)] == nil {
-		g.dead[profileLane(p)] = err
-	}
-	g.mu.Unlock()
-	g.report(ctx, p, err)
+	g.tell(ctx, p, gateEvent{kind: preflightRefused, err: err})
 }
 
-// impossible finds a demand that no release can ever meet, such as a machine
-// with more RAM than the whole account may keep awake.
-func (g *gate) impossible(p Profile) error {
-	t, lim := p.Provider.Traits(), g.limits(p)
-	if lim.MemoryMiB > 0 && t.AwakeMiB > lim.MemoryMiB {
-		return provider.Reject(provider.FaultConfig, t.Provider, "preflight", "one machine needs %d MiB of awake RAM, the account allows %d after the safety margin, choose a smaller --size", t.AwakeMiB, lim.MemoryMiB)
+// report learns from the result of a provider call. nil clears the backoff.
+func (g *gate) report(ctx context.Context, p Profile, err error) {
+	ev := gateEvent{kind: callPassed}
+	if err != nil {
+		ev = gateEvent{kind: callFailed, err: err}
 	}
-	return nil
-}
-
-func (g *gate) limits(p Profile) lease.Limits {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	info := g.account[p.Provider.Traits().Account]
-	lim := lease.Limits{
-		MaxLive: p.Account.MaxLive, ProfileMaxLive: p.MaxLive,
-		PerMinute: tighter(p.Account.PerMinute, info.Starts.PerMinute), PerHour: tighter(p.Account.PerHour, info.Starts.PerHour), PerDay: tighter(p.Account.PerDay, info.Starts.PerDay),
-	}
-	if info.MemoryLimitMiB > 0 {
-		lim.MemoryMiB = max(info.MemoryLimitMiB-memoryMarginMiB, 1)
-	}
-	return lim
-}
-
-// tighter returns the smaller of two caps, where zero means no cap.
-func tighter(a, b int) int {
-	if a <= 0 || b > 0 && b < a {
-		return max(b, 0)
-	}
-	return a
+	g.tell(ctx, p, ev)
 }
 
 // offer is the answer of one look at all profiles.
@@ -187,22 +142,26 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 		}
 	}
 	for _, p := range profiles {
-		if err := g.cause(p); err != nil {
-			o.causes = append(o.causes, fmt.Errorf("%s: %w", p.Name, err))
+		l := g.lane(p)
+		if l.state == laneDead {
+			o.causes = append(o.causes, fmt.Errorf("%s: %w", p.Name, l.err))
 			continue
 		}
 		t := p.Provider.Traits()
 		l2 := draft
 		l2.ID, l2.Account, l2.Profile, l2.AwakeMiB = provider.NewLeaseID(), t.Account, p.Name, t.AwakeMiB
 		l2.Expires = time.Now().Add(ttl).UTC().Truncate(time.Second)
-		if l := g.lane(p); !l.open {
-			stuck, err := g.hopeless(ctx, l, l2, g.limits(p))
+		switch l.state {
+		case laneUnchecked:
+			continue // recheck asks about it now
+		case laneCooldown, laneReask:
+			b, err := g.store.Backlog(ctx, l2, g.limits(p))
 			switch {
 			case err != nil:
 				return o, fmt.Errorf("look at the slots: %w", err)
-			case stuck:
+			case l.hopeless(b):
 				o.stuck++
-				g.giveUp(p, l)
+				g.apply(p, gateEvent{kind: debtStays}) // the cloud isn't asked again for nothing
 			default:
 				soon(l.again)
 			}
@@ -218,7 +177,7 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 		case denied.Stuck: // comes first, because no cooldown brings a slot back
 			o.stuck++
 		case denied.Ask:
-			g.shut(p, denied.RetryAt)
+			g.apply(p, gateEvent{kind: windowFilled, again: denied.RetryAt})
 			soon(denied.RetryAt)
 		case !denied.RetryAt.IsZero():
 			soon(denied.RetryAt)
@@ -229,23 +188,6 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 	return o, nil
 }
 
-// lane returns the state of p. A profile that was never checked is due now.
-func (g *gate) lane(p Profile) lane {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if l := g.lanes[p.Name]; l != nil {
-		return *l
-	}
-	return lane{}
-}
-
-// shut closes the lane of p until the cloud has been asked again at t.
-func (g *gate) shut(p Profile, t time.Time) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.lanes[p.Name] = &lane{again: t}
-}
-
 // owed reports whether old sandboxes that nobody deletes keep a refused profile
 // from its slot, here or, when the cloud calls itself full, over there.
 func (g *gate) owed(ctx context.Context, profiles []Profile, draft lease.Lease) bool {
@@ -253,12 +195,15 @@ func (g *gate) owed(ctx context.Context, profiles []Profile, draft lease.Lease) 
 		t := p.Provider.Traits()
 		draft.Account, draft.Profile, draft.AwakeMiB = t.Account, p.Name, t.AwakeMiB
 		b, err := g.store.Backlog(ctx, draft, g.limits(p))
-		if err == nil && (b.Blocked || b.Debt && (g.cause(p) == nil || crowded(g.cause(p)))) {
+		if err == nil && (b.Blocked || b.Debt && blameless(g.cause(p))) {
 			return true
 		}
 	}
 	return false
 }
+
+// blameless reports whether cause leaves it open that a debt keeps the profile shut.
+func blameless(cause error) bool { return cause == nil || crowded(cause) }
 
 // crowded reports a refusal for lack of room, which an old sandbox can cause.
 func crowded(err error) bool {
@@ -269,34 +214,10 @@ func crowded(err error) bool {
 	return kind == provider.FaultCapacity || kind == provider.FaultRateLimited
 }
 
-// hopeless reports whether no time can open a closed lane for draft, because old
-// sandboxes that nobody deletes hold its slots here or, it seems, in the cloud.
-func (g *gate) hopeless(ctx context.Context, l lane, draft lease.Lease, lim lease.Limits) (bool, error) {
-	if l.again.IsZero() {
-		return false, nil // the first preflight is still to come
-	}
-	b, err := g.store.Backlog(ctx, draft, lim)
-	return b.Blocked || b.Debt && l.err != nil && l.noes >= maxRechecks, err
-}
-
-// giveUp ends a lane that an old debt has kept shut for too long. The cloud isn't
-// asked about it again, however long another lane goes on waiting.
-func (g *gate) giveUp(p Profile, l lane) {
-	if l.err == nil || l.noes < maxRechecks {
-		return
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if key := profileLane(p); g.dead[key] == nil {
-		g.dead[key] = fmt.Errorf("%w: %w", errStuck, l.err)
-	}
-}
-
 // recheck asks again about each closed lane whose time has come.
 func (g *gate) recheck(ctx context.Context, profiles []Profile) (asked bool) {
 	for _, p := range profiles {
-		l := g.lane(p)
-		if due := !l.open && !time.Now().Before(l.again); due && g.cause(p) == nil && ctx.Err() == nil {
+		if g.lane(p).due(time.Now()) && ctx.Err() == nil {
 			asked = true
 			_, _ = g.check(ctx, p) // the lane remembers the answer
 		}
@@ -376,40 +297,5 @@ func (g *gate) free(ctx context.Context, h *lease.Held) {
 	defer cancel()
 	if err := h.FreeSlot(ctx); err == nil { // Release tries again after an error
 		g.wake()
-	}
-}
-
-// report learns from the result of a provider call. nil clears the backoff.
-func (g *gate) report(ctx context.Context, p Profile, err error) {
-	defer g.wake()
-	account, profile := accountLane(p.Provider.Traits().Account), profileLane(p)
-	if err == nil {
-		g.mu.Lock()
-		delete(g.strike, account)
-		g.mu.Unlock()
-		return
-	}
-	f := provider.AsFault(err)
-	switch f.Kind {
-	case provider.FaultAuth, provider.FaultFunds:
-		g.mu.Lock()
-		g.dead[account] = err
-		g.mu.Unlock()
-	case provider.FaultConfig, provider.FaultIsolation:
-		g.mu.Lock()
-		g.dead[profile] = err
-		g.mu.Unlock()
-	case provider.FaultRateLimited, provider.FaultCapacity:
-		g.mu.Lock()
-		n := min(g.strike[account], 6)
-		g.strike[account]++
-		g.mu.Unlock()
-		now := time.Now()
-		back := time.Second<<n + rand.N(time.Second)
-		until := now.Add(max(f.Wait(now), back))
-		ctx, cancel := detached(ctx, nil, lockLimit)
-		defer cancel()
-		// A lost cooldown only costs one more refused call.
-		_ = g.store.Cool(ctx, p.Provider.Traits().Account, lease.AccountLane, until)
 	}
 }
