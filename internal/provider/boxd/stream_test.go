@@ -85,6 +85,8 @@ func TestExecStream(t *testing.T) {
 		"an exit, then a bad end":       {body: say(exit0) + c.refuse(13, hidden, "").body, code: "internal", kind: provider.FaultRetryable},
 		"no agent, but after some data": {body: say(out) + c.refuse(14, "cannot connect to VM agent: x", "").body, code: "unavailable", kind: provider.FaultRetryable},
 		"unavailable for another cause": {body: c.refuse(14, "we cannot connect to VM agent", "").body, code: "unavailable", kind: provider.FaultRetryable},
+		"it sleeps, says the reason":    {body: c.refuse(9, "", unreachable).body, code: unreachable, kind: provider.FaultInactive, effect: provider.EffectRejected},
+		"no room, says the reason":      {body: c.refuse(8, "cannot connect to VM agent", unreachable).body, code: unreachable, kind: provider.FaultRateLimited, effect: provider.EffectRejected},
 		"a reason that sounds like it":  {body: c.refuse(14, "", unreachable).body, code: unreachable, kind: provider.FaultRetryable},
 	} {
 		c.over["Exec"] = func(request) *answer { return &answer{body: tt.body, cut: tt.cut} }

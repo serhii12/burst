@@ -52,14 +52,14 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 	defer cancel()
 	waits := []time.Duration{time.Second, 3 * time.Second}
 	for try := 0; ; try++ {
-		res, f := a.run(limited, call{errand: e, method: execute, lane: l, message: encodeCommand(id, cmd.Script)})
+		res, unstarted, f := a.run(limited, call{errand: e, method: execute, lane: l, message: encodeCommand(id, cmd.Script)})
 		switch {
 		case f == nil:
 			return res, nil
 		case f.Kind == provider.FaultCanceled && limited.Err() != nil && ctx.Err() == nil:
 			f.Kind, f.Code, f.Err = provider.FaultRetryable, "timed_out", limited.Err()
 			return none, f
-		case f.Code != unreachable || f.Effect != provider.EffectRejected || try == len(waits):
+		case !unstarted || try == len(waits):
 			return none, f
 		}
 		if end, ok := limited.Deadline(); ok && time.Until(end) <= waits[try] {
@@ -84,12 +84,12 @@ func sleep(ctx context.Context, d time.Duration) error {
 }
 
 // run sends a command once and reads its output. It has completed only after exactly one
-// message about its exit, nothing behind that, and a good end of the reply.
-func (a *Adapter) run(ctx context.Context, c call) (provider.ExecResult, *provider.Fault) {
-	var none, res provider.ExecResult
+// message about its exit and a good end. unstarted is true only for the refusal that proves it.
+func (a *Adapter) run(ctx context.Context, c call) (res provider.ExecResult, unstarted bool, f *provider.Fault) {
+	var none provider.ExecResult
 	r, err := a.open(ctx, c, false)
 	if err != nil {
-		return none, provider.AsFault(err)
+		return none, false, provider.AsFault(err)
 	}
 	defer r.http.Body.Close()
 	exited, dropped := false, 0
@@ -99,18 +99,18 @@ func (a *Adapter) run(ctx context.Context, c call) (provider.ExecResult, *provid
 			break
 		}
 		if err != nil {
-			return none, c.broken(ctx, err)
+			return none, false, c.broken(ctx, err)
 		}
 		out, err := decodeOutput(message)
 		if err != nil {
-			return none, c.broken(ctx, err)
+			return none, false, c.broken(ctx, err)
 		}
 		over := false
 		switch end := len(message) == 0 || out.hasExit; {
 		case exited:
-			return none, c.broken(ctx, replyError("goes on after the exit of the command"))
+			return none, false, c.broken(ctx, replyError("goes on after the exit of the command"))
 		case end && len(out.data) > 0:
-			return none, c.broken(ctx, replyError("mixes output with an exit"))
+			return none, false, c.broken(ctx, replyError("mixes output with an exit"))
 		case end:
 			exited, res.Exit = true, int(out.exit)
 		case out.stderr:
@@ -127,23 +127,24 @@ func (a *Adapter) run(ctx context.Context, c call) (provider.ExecResult, *provid
 			}
 		}
 		if over || r.frames > maxFrames {
-			return none, &provider.Fault{Kind: provider.FaultTerminal, Provider: name, Op: c.op, Status: http.StatusOK, Code: "truncated"}
+			return none, false, &provider.Fault{Kind: provider.FaultTerminal, Provider: name, Op: c.op, Status: http.StatusOK, Code: "truncated"}
 		}
 	}
 	if r.end.code != 0 {
-		f := c.refused(ctx, r)
-		if r.end.code == statusUnavailable && r.frames == 0 && strings.HasPrefix(r.end.message, "cannot connect to VM agent") {
+		f = c.refused(ctx, r)
+		unstarted = r.end.code == statusUnavailable && r.frames == 0 && strings.HasPrefix(r.end.message, "cannot connect to VM agent")
+		if unstarted {
 			f.Effect, f.Code = provider.EffectRejected, unreachable
 		}
-		return none, f
+		return none, unstarted, f
 	}
 	if !exited {
-		f := c.broken(ctx, replyError("doesn't say how the command ended"))
+		f = c.broken(ctx, replyError("doesn't say how the command ended"))
 		f.Code = "no_exit_code"
-		return none, f
+		return none, false, f
 	}
 	res.Completed, res.Stderr = true, provider.Tail(res.Stderr)
-	return res, nil
+	return res, false, nil
 }
 
 // upload is the body of FsWrite: one message about the file, then its bytes in pieces. It
