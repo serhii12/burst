@@ -444,6 +444,13 @@ func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) 
 	if json.Unmarshal(raw, &got) != nil || got == nil {
 		return false, unproven
 	}
+	for name := range got {
+		for _, known := range []string{"mode", "allow", "httpsAllow", "inbound", "inboundAllow", "status", "updatedAt"} {
+			if name != known && strings.EqualFold(name, known) {
+				return false, unproven // a rule in another spelling would pass for a missing one
+			}
+		}
+	}
 	switch status, ok := text(got["status"]); {
 	case !ok:
 		return false, unproven
@@ -601,7 +608,7 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 		req.KeepFiles = new(bool) // false: remove credential files of the snapshot
 	}
 	out, err := call[single](ctx, a, "create", httpx.Req{
-		Method: "POST", Path: "/sandboxes", JSON: req,
+		Method: "POST", Path: "/sandboxes", JSON: req, Strict: true,
 		Header: http.Header{"Idempotency-Key": {fmt.Sprintf("%s-%d", s.Owner.Lease, s.Attempt)}},
 	}, "sandbox.created")
 	if err != nil {

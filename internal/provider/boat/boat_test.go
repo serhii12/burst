@@ -698,6 +698,11 @@ func TestOnlyProvenNetworkRulesRunAJob(t *testing.T) {
 		"inboundAllow is an object":  {deny, with(denied + `,"inboundAllow":{}`), provider.PhaseUnknown, unproven},
 		"httpsAllow of an asked one": {allow, with(listed + `,"allow":["b.com","https://a.com/x"],"httpsAllow":["b.com"]`), provider.PhaseUnknown, mismatch},
 
+		"inboundAllow in other case":  {deny, with(denied + `,"InboundAllow":["1.2.3.4"]`), provider.PhaseUnknown, unproven},
+		"httpsAllow in other case":    {deny, with(denied + `,"HTTPSALLOW":["a.com"]`), provider.PhaseUnknown, unproven},
+		"inbound in other case":       {deny, with(denied + `,"Inbound":"open"`), provider.PhaseUnknown, unproven},
+		"an empty rule in other case": {deny, with(denied + `,"InboundAllow":[]`), provider.PhaseUnknown, unproven},
+
 		"one entry less":         {allow, with(listed + `,"allow":["b.com"]`), provider.PhaseUnknown, mismatch},
 		"one entry more":         {allow, with(listed + `,"allow":["b.com","https://a.com/x","c.com"]`), provider.PhaseUnknown, mismatch},
 		"another entry":          {allow, with(listed + `,"allow":["b.com","https://a.com/X"]`), provider.PhaseUnknown, mismatch},
@@ -749,6 +754,8 @@ func TestACreateReplyProvesNoNetworkRules(t *testing.T) {
 		phase  provider.Phase
 		code   string
 	}{
+		"logins twice":             {nil, `,"holdsCreatorLogins":true,"holdsCreatorLogins":false`, provider.PhaseUnknown, "ambiguous_reply"},
+		"logins in two spellings":  {nil, `,"holdsCreatorLogins":false,"HoldsCreatorLogins":true`, provider.PhaseUnknown, "ambiguous_reply"},
 		"rules wanted":             {func(c *Config) { c.DenyEgress = true }, `,"holdsCreatorLogins":false`, provider.PhasePending, ""},
 		"rules wanted, bad ones":   {func(c *Config) { c.InboundClosed = true }, `,"holdsCreatorLogins":false,"network":7`, provider.PhasePending, ""},
 		"no rules wanted":          {nil, `,"holdsCreatorLogins":false`, provider.PhaseReady, ""},
@@ -767,7 +774,14 @@ func TestACreateReplyProvesNoNetworkRules(t *testing.T) {
 		if f := provider.AsFault(err); f != nil {
 			code = f.Code
 		}
-		if obs.Phase != tt.phase || code != tt.code || obs.Ref.ID != "bx_aaaaaaaa" || obs.Owner != s.Owner || len(c.Requests("", "")) != 1 {
+		id, owner := "bx_aaaaaaaa", s.Owner
+		if tt.code == "ambiguous_reply" { // nothing in it counts, so the caller must look for the sandbox
+			id, owner = "", provider.Owner{}
+			if f := provider.AsFault(err); f != nil && f.Effect != provider.EffectUncertain {
+				t.Errorf("%s: %+v", name, f)
+			}
+		}
+		if obs.Phase != tt.phase || code != tt.code || obs.Ref.ID != id || obs.Owner != owner || len(c.Requests("", "")) != 1 {
 			t.Errorf("%s: %+v %v", name, obs, err)
 		}
 	}
