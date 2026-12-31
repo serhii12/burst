@@ -20,12 +20,12 @@ func TestEachDeletionEventHasItsPlace(t *testing.T) {
 		return deletionStep{delGone, noteGone, proof}
 	}
 	running := map[deletionEvent]deletionStep{
-		evAbsent: gone(lease.EvidenceNotFound), evLookGone: gone(lease.EvidenceOperation),
+		evLookGone:    gone(lease.EvidenceOperation),
 		evLookRunning: {next: delRunning}, evLookSilent: {next: delRunning}, evLookAwake: {next: delAwake},
-		evLookFailed: {next: delForgotten, note: noteForget}, evLookRefused: {next: delBlocked, note: noteStalled},
+		evLookFailed: {next: delGivenUp, note: noteForget}, evLookRefused: {next: delBlocked, note: noteStalled},
 		evForeign: {next: delDisputed, note: noteStalled}, evTimeUp: {next: delPending},
 	}
-	awake := map[deletionEvent]deletionStep{evTimeUp: {next: delForgotten, note: noteForget}}
+	awake := map[deletionEvent]deletionStep{evTimeUp: {next: delIgnored, note: noteForget}}
 	for ev, at := range running {
 		if ev != evTimeUp {
 			awake[ev] = at
@@ -33,11 +33,11 @@ func TestEachDeletionEventHasItsPlace(t *testing.T) {
 	}
 	want := map[deletionState]map[deletionEvent]deletionStep{
 		delHidden: {
-			evProven: {next: delDue}, evAbsent: gone(lease.EvidenceNotFound), evLookRunning: {next: delRunning}, evLookSilent: {next: delPending},
+			evProven: {next: delDue}, evLookGone: gone(lease.EvidenceNotFound), evLookRunning: {next: delObserved}, evLookSilent: {next: delPending},
 			evLookRefused: {next: delBlocked}, evLookFailed: {next: delBlocked}, evForeign: {next: delDisputed}, evTimeUp: {next: delUntried},
 		},
 		delDue: {
-			evAbsent: gone(lease.EvidenceNotFound), evAskGone: gone(lease.EvidenceProvider), evAskTaken: {next: delRunning, note: noteRuns},
+			evLookGone: gone(lease.EvidenceNotFound), evAskGone: gone(lease.EvidenceProvider), evAskTaken: {next: delRunning, note: noteRuns},
 			evAskFailed: {next: delFailing}, evForeign: {next: delDisputed, note: noteRefused}, evTimeUp: {next: delUntried},
 		},
 		delFailing: {
@@ -46,6 +46,10 @@ func TestEachDeletionEventHasItsPlace(t *testing.T) {
 		},
 		delRunning: running,
 		delAwake:   awake,
+		delObserved: {
+			evLookGone: gone(lease.EvidenceNotFound), evLookRefused: {next: delBlocked}, evLookFailed: {next: delBlocked},
+			evForeign: {next: delDisputed}, evTimeUp: {next: delPending},
+		},
 	}
 	for s := delHidden; s <= delUntried; s++ {
 		for ev := evProven; ev <= evTimeUp; ev++ {
@@ -67,32 +71,60 @@ func TestEachDeletionEventHasItsPlace(t *testing.T) {
 	}
 }
 
+// TestARemovalByOthersIsNeverOurs: the cloud already removes a hidden sandbox. Without a request
+// of ours there is nothing to write down before the end, and the end is no work of ours.
+func TestARemovalByOthersIsNeverOurs(t *testing.T) {
+	seen := delHidden.after(evLookRunning)
+	if seen.note != noteNothing || seen.next.ended() {
+		t.Fatalf("%+v", seen)
+	}
+	for _, ev := range []deletionEvent{evLookRunning, evLookAwake, evLookSilent, evLookFailed, evLookRefused, evForeign, evTimeUp} {
+		if at := seen.next.after(ev); at.note != noteNothing || at.next == delGone {
+			t.Errorf("event %d: %+v", ev, at)
+		}
+	}
+	if at := seen.next.after(evLookGone); at.next != delGone || at.proof != lease.EvidenceNotFound {
+		t.Errorf("the end: %+v", at)
+	}
+	if at := seen.next.after(evLookAwake).next.after(evTimeUp); at.note != noteNothing || at.next != delPending {
+		t.Errorf("it came back: %+v", at)
+	}
+}
+
+// TestAFailedOperationIsNoTimeout: both forget the operation, but only one of them is an answer
+// of the cloud. The state alone has to tell which one it was.
+func TestAFailedOperationIsNoTimeout(t *testing.T) {
+	failed, late := delRunning.after(evLookFailed), delRunning.after(evLookAwake).next.after(evTimeUp)
+	if failed.next == late.next || !failed.next.ended() || !late.next.ended() || failed.note != noteForget || late.note != noteForget {
+		t.Errorf("%+v and %+v", failed, late)
+	}
+}
+
 func TestAnswersAboutADeletion(t *testing.T) {
 	away := &provider.Fault{Kind: provider.FaultRetryable}
 	blocked := &provider.Fault{Effect: provider.EffectAccepted, Code: "deletion_blocked"}
 	at := func(p provider.Phase) provider.Observation { return provider.Observation{Phase: p} }
 	for name, tt := range map[string]struct {
-		obs         provider.Observation
-		err         error
-		asked, late bool
-		want        deletionEvent
+		obs  provider.Observation
+		err  error
+		late bool
+		want deletionEvent
 	}{
-		"gone":                         {at(provider.PhaseGone), nil, true, false, evLookGone},
-		"gone without us":              {at(provider.PhaseGone), nil, false, false, evAbsent},
-		"an error that calls it gone":  {at(provider.PhaseGone), blocked, true, false, evLookRefused},
-		"still removing":               {at(provider.PhaseRemoving), nil, true, false, evLookRunning},
-		"no phase":                     {at(provider.PhaseUnknown), nil, true, false, evLookRunning},
-		"ready":                        {at(provider.PhaseReady), nil, true, false, evLookAwake},
-		"asleep":                       {at(provider.PhaseInactive), nil, true, false, evLookAwake},
-		"failed, but the sandbox did":  {at(provider.PhaseFailed), nil, true, false, evLookAwake},
-		"the operation failed":         {at(provider.PhaseFailed), blocked, true, false, evLookFailed},
-		"blocked":                      {at(provider.PhaseUnknown), blocked, true, false, evLookRefused},
-		"away":                         {at(provider.PhaseUnknown), away, true, false, evLookSilent},
-		"no answer in time":            {at(provider.PhaseUnknown), blocked, true, true, evLookSilent},
-		"about another one":            {at(provider.PhaseUnknown), errForeign, true, true, evForeign},
-		"about another one, it's gone": {at(provider.PhaseUnknown), fmt.Errorf("x: %w", errForeign), false, false, evForeign},
+		"gone":                         {at(provider.PhaseGone), nil, false, evLookGone},
+		"an error that calls it gone":  {at(provider.PhaseGone), blocked, false, evLookRefused},
+		"still removing":               {at(provider.PhaseRemoving), nil, false, evLookRunning},
+		"no phase":                     {at(provider.PhaseUnknown), nil, false, evLookRunning},
+		"ready":                        {at(provider.PhaseReady), nil, false, evLookAwake},
+		"asleep":                       {at(provider.PhaseInactive), nil, false, evLookAwake},
+		"failed, but the sandbox did":  {at(provider.PhaseFailed), nil, false, evLookAwake},
+		"the operation failed":         {at(provider.PhaseFailed), blocked, false, evLookFailed},
+		"blocked":                      {at(provider.PhaseUnknown), blocked, false, evLookRefused},
+		"away":                         {at(provider.PhaseUnknown), away, false, evLookSilent},
+		"no answer in time":            {at(provider.PhaseUnknown), blocked, true, evLookSilent},
+		"about another one":            {at(provider.PhaseUnknown), errForeign, true, evForeign},
+		"about another one, it's gone": {at(provider.PhaseUnknown), fmt.Errorf("x: %w", errForeign), false, evForeign},
 	} {
-		if got := lookEvent(tt.obs, tt.err, tt.asked, tt.late); got != tt.want {
+		if got := lookEvent(tt.obs, tt.err, tt.late); got != tt.want {
 			t.Errorf("a look, %s: %d, want %d", name, got, tt.want)
 		}
 	}
@@ -186,10 +218,10 @@ func TestConfirmTellsHowItEnded(t *testing.T) {
 		want deletionState
 		took time.Duration
 	}{
-		"failed":        {provider.Observation{Ref: provider.Ref{ID: "vm"}, Phase: provider.PhaseFailed}, failed, delForgotten, 250 * time.Millisecond},
+		"failed":        {provider.Observation{Ref: provider.Ref{ID: "vm"}, Phase: provider.PhaseFailed}, failed, delGivenUp, 250 * time.Millisecond},
 		"blocked":       {provider.Observation{Ref: provider.Ref{ID: "vm"}}, blocked, delBlocked, 250 * time.Millisecond},
 		"another one":   {provider.Observation{Ref: provider.Ref{ID: "vm-2"}, Phase: provider.PhaseGone}, nil, delDisputed, 250 * time.Millisecond},
-		"alive":         {provider.Observation{Ref: provider.Ref{ID: "vm"}, Phase: provider.PhaseReady}, nil, delForgotten, time.Minute},
+		"alive":         {provider.Observation{Ref: provider.Ref{ID: "vm"}, Phase: provider.PhaseReady}, nil, delIgnored, time.Minute},
 		"still running": {provider.Observation{Ref: provider.Ref{ID: "vm"}, Phase: provider.PhaseRemoving}, nil, delPending, time.Minute},
 	} {
 		synctest.Test(t, func(t *testing.T) {

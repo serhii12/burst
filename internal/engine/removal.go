@@ -182,9 +182,9 @@ func (s *sweep) vet(ctx context.Context, r *removal, limit time.Duration) bool {
 	defer cancel()
 	obs, err := look(short, s.p, provider.Ref{ID: r.ref.ID})
 	s.learn(r.ref.ID, obs)
-	ev := lookEvent(obs, err, false, short.Err() != nil)
+	ev := lookEvent(obs, err, short.Err() != nil)
 	switch {
-	case ev == evAbsent:
+	case ev == evLookGone:
 		if r.held != nil {
 			r.done, r.reason = actClose, "gone"
 		}
@@ -246,7 +246,7 @@ func (s *sweep) settle(ctx context.Context, r *removal, ev deletionEvent, err er
 		s.note(actPending, "out_of_time", r.ref.ID, r.lease)
 		s.release(ctx, r.held)
 		return true
-	case delForgotten:
+	case delGivenUp, delIgnored:
 		r.ref.DeleteOp = ""
 	}
 	if diskErr := s.write(r, at, err); diskErr != nil { // the next sweep knows the sandbox, but must ask again
@@ -258,12 +258,12 @@ func (s *sweep) settle(ctx context.Context, r *removal, ev deletionEvent, err er
 	if r.disk != nil {
 		s.error(r.disk)
 	}
-	switch {
-	case at.next == delDisputed: // it says nothing about this sandbox, so nobody touches either of them
+	switch at.next {
+	case delDisputed: // it says nothing about this sandbox, so nobody touches either of them
 		s.error(err)
 		s.note(actAlert, "unverified", r.ref.ID, r.lease)
 		s.out.Debt++
-	case at.next == delPending || ev == evTimeUp && at.next == delForgotten:
+	case delPending, delIgnored:
 		s.judge(ctx, errRemoving, r.done, r.reason, r.ref.ID, r.lease)
 	default:
 		s.judge(ctx, err, r.done, r.reason, r.ref.ID, r.lease)
@@ -349,7 +349,7 @@ func (s *sweep) step(ctx context.Context, r *removal) bool {
 	defer cancel()
 	obs, err := look(short, s.p, provider.Ref{ID: r.ref.ID, DeleteOp: r.ref.DeleteOp})
 	s.learn(r.ref.ID, obs)
-	ev := lookEvent(obs, err, r.asks > 0 || r.ref.DeleteOp != "", short.Err() != nil)
+	ev := lookEvent(obs, err, short.Err() != nil)
 	if ev == evLookSilent {
 		r.quiet = time.Now().Add(provider.AsFault(err).Wait(time.Now()))
 	}

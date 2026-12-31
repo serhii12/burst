@@ -15,19 +15,21 @@ import (
 type deletionState uint8
 
 const (
-	delHidden  deletionState = iota // no scan shows it, so the cloud must say whose it is first
-	delDue                          // proven to be ours, and nobody has asked for its deletion
-	delFailing                      // each request so far has failed
-	delRunning                      // the cloud works on it, only the proof is missing
-	delAwake                        // the cloud should work on it, but the last look showed it alive
+	delHidden   deletionState = iota // no scan shows it, so the cloud must say whose it is first
+	delDue                           // proven to be ours, and nobody has asked for its deletion
+	delFailing                       // each request so far has failed
+	delRunning                       // the cloud works on our request, only the proof is missing
+	delAwake                         // the cloud should work on it, but the last look showed it alive
+	delObserved                      // the cloud removes it, and no request of ours is known
 
-	delGone      // the first of the states that end a pass
-	delForgotten // the cloud has given it up, so the next pass sends a new request
-	delBlocked   // the cloud neither goes on nor gives it up
-	delRefused   // no request was taken
-	delPending   // the cloud still works on it, or nobody knows
-	delDisputed  // an answer named another sandbox, so nobody touches either of them
-	delUntried   // its turn never came
+	delGone     // the first of the states that end a pass
+	delGivenUp  // the cloud has given our request up, so the next pass sends a new one
+	delIgnored  // it stayed alive until the end of the pass, so the next one asks again too
+	delBlocked  // the cloud neither goes on nor gives it up
+	delRefused  // no request was taken
+	delPending  // the cloud still works on it, or nobody knows
+	delDisputed // an answer named another sandbox, so nobody touches either of them
+	delUntried  // its turn never came
 )
 
 func (s deletionState) ended() bool { return s >= delGone }
@@ -37,7 +39,6 @@ type deletionEvent uint8
 
 const (
 	evProven  deletionEvent = iota // it's ours, and there is a reason to delete it
-	evAbsent                       // it's gone, although nobody here has asked for that
 	evAskGone                      // the evAsk events answer a request
 	evAskTaken
 	evAskFailed
@@ -80,19 +81,22 @@ func (s deletionState) after(ev deletionEvent) deletionStep {
 	switch (deletionKey{s, ev}) {
 	case deletionKey{delHidden, evProven}:
 		return deletionStep{next: delDue}
-	case deletionKey{delHidden, evAbsent},
-		deletionKey{delDue, evAbsent},
-		deletionKey{delRunning, evAbsent},
-		deletionKey{delAwake, evAbsent}:
+	case deletionKey{delHidden, evLookGone}, // nobody here has asked for that
+		deletionKey{delDue, evLookGone},
+		deletionKey{delObserved, evLookGone}:
 		return deletionStep{next: delGone, note: noteGone, proof: lease.EvidenceNotFound}
-	case deletionKey{delHidden, evLookRunning}: // somebody else has asked
-		return deletionStep{next: delRunning}
-	case deletionKey{delHidden, evLookSilent}:
+	case deletionKey{delHidden, evLookRunning}:
+		return deletionStep{next: delObserved}
+	case deletionKey{delHidden, evLookSilent},
+		deletionKey{delObserved, evTimeUp}:
 		return deletionStep{next: delPending}
 	case deletionKey{delHidden, evLookRefused},
-		deletionKey{delHidden, evLookFailed}:
+		deletionKey{delHidden, evLookFailed},
+		deletionKey{delObserved, evLookRefused},
+		deletionKey{delObserved, evLookFailed}:
 		return deletionStep{next: delBlocked}
-	case deletionKey{delHidden, evForeign}:
+	case deletionKey{delHidden, evForeign},
+		deletionKey{delObserved, evForeign}:
 		return deletionStep{next: delDisputed}
 	case deletionKey{delHidden, evTimeUp},
 		deletionKey{delDue, evTimeUp}:
@@ -125,9 +129,10 @@ func (s deletionState) after(ev deletionEvent) deletionStep {
 		deletionKey{delAwake, evLookAwake}: // a cloud may lag behind, so only the end of the pass decides
 		return deletionStep{next: delAwake}
 	case deletionKey{delRunning, evLookFailed},
-		deletionKey{delAwake, evLookFailed},
-		deletionKey{delAwake, evTimeUp}:
-		return deletionStep{next: delForgotten, note: noteForget}
+		deletionKey{delAwake, evLookFailed}:
+		return deletionStep{next: delGivenUp, note: noteForget}
+	case deletionKey{delAwake, evTimeUp}:
+		return deletionStep{next: delIgnored, note: noteForget}
 	case deletionKey{delRunning, evLookRefused},
 		deletionKey{delAwake, evLookRefused}:
 		return deletionStep{next: delBlocked, note: noteStalled}
@@ -153,14 +158,12 @@ func askEvent(obs provider.Observation, err error) deletionEvent {
 	return evAskTaken
 }
 
-// lookEvent reads the answer to a question about a deletion. asked says that a request of
-// burst is behind it. late says that the question ran out of time.
-func lookEvent(obs provider.Observation, err error, asked, late bool) deletionEvent {
+// lookEvent reads the answer to a question about a deletion. late says that the question ran
+// out of time. Only the state knows whether a request of burst is behind the deletion.
+func lookEvent(obs provider.Observation, err error, late bool) deletionEvent {
 	switch {
-	case err == nil && obs.Phase == provider.PhaseGone && asked:
-		return evLookGone
 	case err == nil && obs.Phase == provider.PhaseGone:
-		return evAbsent
+		return evLookGone
 	case errors.Is(err, errForeign):
 		return evForeign
 	case err != nil && obs.Phase == provider.PhaseFailed:
@@ -182,14 +185,13 @@ func (e *Engine) intend(h *lease.Held, work lease.Work) error {
 	return err
 }
 
-// record writes a step into the lease of the sandbox. It repeats the begin of the deletion if
-// the disk has refused that. A lease through which nobody has asked has nothing to forget.
+// record writes a step into the lease of the sandbox. It adds the begin of the deletion if the
+// disk has refused that, or if only a receipt knew of the request.
 func record(h *lease.Held, at deletionStep, op string, cause error, work lease.Work) error {
-	begun := h.Lease().Phase == lease.Deleting
-	if at.note == noteNothing || !begun && (at.note == noteForget || at.note == noteStalled) {
+	if at.note == noteNothing {
 		return nil
 	}
-	if !begun {
+	if h.Lease().Phase != lease.Deleting {
 		if err := h.Apply(lease.DeletionBegins{Work: work}); err != nil {
 			return err
 		}
@@ -213,7 +215,7 @@ func (e *Engine) remove(ctx context.Context, h *lease.Held, p provider.Provider,
 	}
 	_ = e.intend(h, work) // record repeats it
 	if c == absent {
-		return record(h, delDue.after(evAbsent), "", nil, work)
+		return record(h, delDue.after(evLookGone), "", nil, work)
 	}
 	ref := h.Lease().Ref()
 	obs, err := provider.Observation{Ref: ref, Phase: provider.PhaseRemoving}, error(nil)
@@ -267,7 +269,7 @@ func confirm(ctx context.Context, p provider.Provider, ref provider.Ref, patienc
 		}
 		pause = 0
 		obs, err := look(ctx, p, ref)
-		ev := lookEvent(obs, err, true, ctx.Err() != nil)
+		ev := lookEvent(obs, err, ctx.Err() != nil)
 		at := state.after(ev)
 		if at.next.ended() {
 			return at, err
