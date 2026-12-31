@@ -48,6 +48,10 @@ func unclear(status int) provider.Fault {
 	return f
 }
 
+// down reports whether status says that the cloud itself is in trouble. Nothing above 599
+// is a status of HTTP.
+func down(status int) bool { return status >= 500 && status <= 599 }
+
 func byStatus(status int) provider.Fault {
 	f := provider.Fault{Kind: provider.FaultTerminal, Effect: provider.EffectRejected}
 	switch {

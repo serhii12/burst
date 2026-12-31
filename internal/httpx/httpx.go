@@ -25,11 +25,7 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-const (
-	maxRetries     = 2
-	maxInlineRetry = 3 * time.Second
-	defaultErrBody = 64 << 10
-)
+const defaultErrBody = 64 << 10
 
 // Options configures a Client.
 type Options struct {
@@ -153,67 +149,25 @@ func (c *Client) JSON(ctx context.Context, r Req, out any, maxResp int64) (*Meta
 			return nil, local("encode request: %w", err)
 		}
 	}
-	uncertain := false
-	var answer error // the first failure that was no outage
-	for try := 0; ; try++ {
+	call := callRetry{replay: r.Replay && r.Body == nil}
+	for {
 		meta, err := c.once(ctx, r, payload, out, maxResp)
-		if err == nil {
+		call = call.after(c.read(ctx, err))
+		switch {
+		case call.stage == callSucceeded:
 			return meta, nil
+		case call.stage.terminal():
+			return nil, call.verdict(time.Now())
 		}
-		wait, again := c.retryable(err)
-		if f, ok := errors.AsType[*provider.Fault](err); ok && f.Effect == provider.EffectUncertain {
-			uncertain = true
-		}
-		if se, ok := errors.AsType[*StatusError](err); ok {
-			se.PriorUncertain = uncertain
-			if down(se.Status) && c.fault(se).Effect == provider.EffectRejected {
-				again = false
-			} else if down(se.Status) {
-				uncertain = true
-			}
-		}
-		if answer == nil && !c.read(err).Outage() {
-			answer = err
-		}
-		if !again || !r.Replay || r.Body != nil || try >= maxRetries || ctx.Err() != nil {
-			return nil, c.verdict(err, answer, uncertain)
-		}
+		wait := call.last.pause
 		if wait == 0 {
 			wait = 200*time.Millisecond + rand.N(1300*time.Millisecond)
 		}
 		if err := sleep(ctx, wait); err != nil {
-			return nil, c.verdict(transport(err), answer, uncertain)
+			f := transport(err)
+			return nil, call.after(attempt{err: f, fault: *f, unsent: true}).verdict(time.Now())
 		}
 	}
-}
-
-// down reports whether status says that the cloud itself is in trouble. Nothing above 599
-// is a status of HTTP.
-func down(status int) bool { return status >= 500 && status <= 599 }
-
-// read gives the meaning of a failed try.
-func (c *Client) read(err error) *provider.Fault {
-	if se, ok := errors.AsType[*StatusError](err); ok {
-		return c.fault(se)
-	}
-	return provider.AsFault(err)
-}
-
-// verdict picks the error of a whole call. The last one counts, unless it is an outage and
-// an earlier try got an answer. The pause that the outage asks for stays.
-func (c *Client) verdict(last, answer error, uncertain bool) error {
-	if out := c.read(last); answer != nil && out.Outage() {
-		last = answer
-		if se, ok := errors.AsType[*StatusError](last); ok {
-			se.PriorUncertain = uncertain
-		} else if f, ok := errors.AsType[*provider.Fault](last); ok {
-			f.RetryAfter = max(f.RetryAfter, out.Wait(time.Now()))
-		}
-	}
-	if f, ok := errors.AsType[*provider.Fault](last); ok && uncertain {
-		f.Effect = provider.EffectUncertain
-	}
-	return last
 }
 
 func (c *Client) once(ctx context.Context, r Req, payload []byte, out any, maxResp int64) (*Meta, error) {
@@ -385,27 +339,6 @@ func transport(err error) *provider.Fault {
 		f.Effect = provider.EffectRejected
 	}
 	return f
-}
-
-// retryable reports whether err is transient, and the wait that the provider
-// asked for in a header or in the body.
-func (c *Client) retryable(err error) (time.Duration, bool) {
-	if f, ok := errors.AsType[*provider.Fault](err); ok {
-		return 0, f.Kind == provider.FaultRetryable
-	}
-	se, ok := errors.AsType[*StatusError](err)
-	if !ok {
-		return 0, false
-	}
-	now := time.Now()
-	wait := max(ParseRetryAfter(se.Header, now), c.fault(se).Wait(now))
-	switch se.Status {
-	case http.StatusTooManyRequests:
-		return wait, wait > 0 && wait <= maxInlineRetry
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return wait, wait <= maxInlineRetry
-	}
-	return 0, false
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
