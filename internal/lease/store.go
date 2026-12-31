@@ -243,6 +243,10 @@ func (s *Store) Get(id string) (Lease, error) {
 	if err := json.Unmarshal(raw, &l); err != nil || l.ID != id || l.Version != 1 {
 		return Lease{}, fmt.Errorf("lease %s is damaged: %v", id, err)
 	}
+	l = l.mended()
+	if err := l.Validate(); err != nil {
+		return Lease{}, fmt.Errorf("lease %s is damaged: %w", id, err)
+	}
 	return l, nil
 }
 
@@ -285,28 +289,32 @@ func (s *Store) CancelRequested(id string) bool {
 // Lease returns the current value.
 func (h *Held) Lease() Lease { return h.l }
 
-// Advance moves the lease to another phase. The change is durable before it
-// returns, so call it before the side effect that it announces.
-func (h *Held) Advance(to Phase, change func(*Lease)) error {
-	if err := Next(h.l.Phase, to); err != nil {
+// Apply moves the lease on by one event. The change is durable before it returns, so call
+// it before the side effect that the event announces.
+func (h *Held) Apply(ev Event) error {
+	next, err := Step(h.l, ev)
+	if err != nil {
 		return err
 	}
-	old := h.l
-	h.l.Phase = to
-	switch to {
-	case Creating, Ready, Running, Collecting, Deleting:
-		h.l.Cleanup = CleanupPending
-	case Deleted, Abandoned:
-		h.l.Cleanup = CleanupConfirmed
+	return h.commit(next, true)
+}
+
+// Advance is Apply for a phase with facts that no event names. change can't touch the phase
+// or the cleanup.
+func (h *Held) Advance(to Phase, change func(*Lease)) error {
+	next, err := h.l.enter(to)
+	if err != nil {
+		return err
 	}
 	if change != nil {
-		change(&h.l)
+		cleanup := next.Cleanup
+		change(&next)
+		next.Phase, next.Cleanup = to, cleanup
 	}
-	if err := h.write(true); err != nil {
-		h.l = old
+	if err := next.Validate(); err != nil {
 		return err
 	}
-	return nil
+	return h.commit(next, true)
 }
 
 // Looked notes that a reaper is about to ask for the sandbox. It is no progress, so
@@ -316,13 +324,28 @@ func (h *Held) Looked(at time.Time) error {
 	return h.save(true)
 }
 
-// Note records facts without a phase change. After a disk error the facts stay
-// in memory: a remote ID that can't be written must still reach the delete.
+// Note records facts that move nothing. change can't touch the phase, the cleanup or the
+// evidence.
 func (h *Held) Note(durable bool, change func(*Lease)) error {
-	phase := h.l.Phase
-	change(&h.l)
-	h.l.Phase = phase
-	return h.write(durable)
+	next := h.l
+	change(&next)
+	next.Phase, next.Cleanup, next.Evidence = h.l.Phase, h.l.Cleanup, h.l.Evidence
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	return h.commit(next, durable)
+}
+
+// commit makes next the value of the lease. After a disk error a new phase is taken back, but
+// facts stay in memory: a remote ID that can't be written must still reach the delete.
+func (h *Held) commit(next Lease, durable bool) error {
+	old := h.l
+	h.l = next
+	err := h.write(durable)
+	if err != nil && next.Phase != old.Phase {
+		h.l = old
+	}
+	return err
 }
 
 func (h *Held) write(durable bool) error {

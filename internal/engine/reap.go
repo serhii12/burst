@@ -480,21 +480,19 @@ func (s *sweep) judge(ctx context.Context, err error, done, reason, id, leaseID 
 	}
 }
 
-// closing sets an outcome for a lease that has none yet.
-func closing(l lease.Lease, reason string) func(*lease.Lease) {
-	return func(n *lease.Lease) {
-		if l.Outcome != lease.OutcomeNone {
-			return
-		}
-		switch reason {
-		case "expired":
-			n.Outcome, n.Detail = lease.OutcomeExpired, "reaped: "+reason
-		case "gone":
-			n.Outcome, n.Detail = lease.OutcomeLost, "the sandbox disappeared"
-		default:
-			n.Outcome, n.Detail = lease.OutcomeInfraFailed, "reaped: "+reason
-		}
+// closing is the outcome for a lease that has none yet.
+func closing(l lease.Lease, reason string) lease.Work {
+	switch {
+	case l.Outcome != lease.OutcomeNone:
+		return lease.Work{}
+	case reason == "expired":
+		return lease.Work{Outcome: lease.OutcomeExpired, Detail: "reaped: " + reason}
+	case reason == "gone":
+		return lease.Work{Outcome: lease.OutcomeLost, Detail: "the sandbox disappeared"}
+	case reason == "never_created":
+		return lease.Work{Outcome: lease.OutcomeInfraFailed, Detail: reason}
 	}
+	return lease.Work{Outcome: lease.OutcomeInfraFailed, Detail: "reaped: " + reason}
 }
 
 // local is pass B: it looks for the leases that the scan of pass A didn't show. A
@@ -558,7 +556,7 @@ func (s *sweep) close(ctx context.Context, held *lease.Held) bool {
 		if open, err := s.e.store.Owes(l.ID); open || err != nil {
 			return false // the disk has the last word: a receipt means that it had a sandbox
 		}
-		s.judge(ctx, held.Advance(lease.Abandoned, abandonedAs("never_created")), "close", "never_created", l.RemoteID, l.ID)
+		s.judge(ctx, held.Apply(lease.NothingCreated{Work: closing(l, "never_created")}), "close", "never_created", l.RemoteID, l.ID)
 	default:
 		r := &removal{lease: l.ID, reason: "finish_delete", done: "delete", stray: true}
 		r.hold(held)
@@ -590,20 +588,11 @@ func (s *sweep) adopt(held *lease.Held) bool {
 	if n != 1 || s.o.DryRun || held.Lease().Phase != lease.Creating {
 		return false
 	}
-	if err := held.Note(true, func(l *lease.Lease) { l.RemoteID = id }); err != nil {
+	if err := held.Apply(lease.RemoteNamed{ID: id}); err != nil {
 		s.error(err)
 		return false
 	}
 	return true
-}
-
-func abandonedAs(reason string) func(*lease.Lease) {
-	return func(n *lease.Lease) {
-		n.Evidence = lease.EvidenceNeverExists
-		if n.Outcome == lease.OutcomeNone {
-			n.Outcome, n.Detail = lease.OutcomeInfraFailed, reason
-		}
-	}
 }
 
 const (

@@ -719,3 +719,35 @@ func TestBrokenReviewIsMarked(t *testing.T) {
 		t.Errorf("%+v %v", again.Lease, err)
 	}
 }
+
+// TestARetriedReviewIsNeverOkBeforeItsEnd looks at the disk while the review of a finished
+// lease runs, and breaks. A kill at that moment must not leave an accepted patch behind.
+func TestARetriedReviewIsNeverOkBeforeItsEnd(t *testing.T) {
+	f := providertest.NewFake("a")
+	l := newDiskLab(t, profile("one", f))
+	l.realSource()
+	held, _, err := l.engine.gate.place(t.Context(), l.engine.profiles, lease.Lease{Pool: l.pool, Wave: l.src.Wave}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := held.Lease().ID
+	if err := held.Advance(lease.Abandoned, func(l *lease.Lease) {
+		l.Outcome, l.PatchSHA, l.Unreviewed = lease.OutcomePatchRejected, strings.Repeat("0", 64), true // there is no such file
+	}); err != nil {
+		t.Fatal(err)
+	}
+	held.Release(t.Context())
+	looks := 0
+	l.engine.events = func(e Event) {
+		if e.Kind == "warning" {
+			looks++
+			if ls := l.stored(id); ls.Outcome != lease.OutcomePatchRejected || !ls.Unreviewed {
+				t.Errorf("during the review: %+v", ls)
+			}
+		}
+	}
+	res, err := l.engine.Collect(t.Context(), nil, id, l.src, false)
+	if err != nil || looks != 1 || res.Lease.Outcome != lease.OutcomePatchRejected || !res.Lease.Unreviewed || res.Lease.Verdict != "" {
+		t.Errorf("%d looks, %+v %v", looks, res.Lease, err)
+	}
+}

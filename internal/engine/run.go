@@ -226,7 +226,7 @@ func (r *run) launch(ctx context.Context, t Task) (started bool, err error) {
 	if err := r.halted(ctx); err != nil {
 		return false, err
 	}
-	if err := r.held.Advance(lease.Running, func(l *lease.Lease) { l.MaxLog = t.Job.MaxLog }); err != nil {
+	if err := r.held.Apply(lease.JobBegins{MaxLog: t.Job.MaxLog}); err != nil {
 		return false, err
 	}
 	if err := r.halted(ctx); err != nil { // the marker may have come during the write
@@ -271,14 +271,7 @@ func (r *run) learn(ref provider.Ref) error {
 	if (ref.ID == "" || ref.ID == l.RemoteID) && (ref.CreateOp == "" || ref.CreateOp == l.CreateOp) {
 		return nil
 	}
-	return r.held.Note(true, func(l *lease.Lease) {
-		if ref.ID != "" {
-			l.RemoteID = ref.ID
-		}
-		if ref.CreateOp != "" {
-			l.CreateOp = ref.CreateOp
-		}
-	})
+	return r.held.Apply(lease.RemoteNamed{ID: ref.ID, CreateOp: ref.CreateOp})
 }
 
 // create sends one create request and waits until the sandbox is ready.
@@ -288,10 +281,7 @@ func (r *run) create(ctx context.Context, size provider.Size, ttl time.Duration,
 	if err != nil {
 		return err
 	}
-	err = r.held.Advance(lease.Creating, func(l *lease.Lease) {
-		l.Attempt, l.CreateKey = attempt, fmt.Sprintf("%s-%d", l.ID, attempt)
-	})
-	if err != nil {
+	if err := r.held.Apply(lease.CreateBegins{Attempt: attempt, Key: fmt.Sprintf("%s-%d", l.ID, attempt)}); err != nil {
 		return err
 	}
 	if err := r.halted(ctx); err != nil {
@@ -341,7 +331,7 @@ func (r *run) boot(ctx context.Context, owner provider.Owner) error {
 					return provider.AsFault(r.isolation(ctx, "the sandbox has the labels of another owner"))
 				}
 				r.e.gate.report(ctx, r.p, nil)
-				return r.held.Advance(lease.Ready, func(l *lease.Lease) { l.WorkDir, l.CreateOp = obs.Ref.WorkDir, "" })
+				return r.held.Apply(lease.BootEnds{WorkDir: obs.Ref.WorkDir})
 			case provider.PhasePending, provider.PhaseUnknown:
 			default:
 				return unready("boot_"+obs.Phase.String(), errors.New(Printable(obs.Reason)))
@@ -419,7 +409,7 @@ func (r *run) abandon() error {
 	if open, _ := r.e.store.Owes(r.held.Lease().ID); open { // so it had a sandbox after all
 		return errOwed
 	}
-	return r.held.Advance(lease.Abandoned, func(l *lease.Lease) { l.Evidence = lease.EvidenceNeverExists })
+	return r.held.Apply(lease.NothingCreated{Work: r.work()})
 }
 
 // prepare probes the sandbox and uploads the source and the job.
@@ -613,7 +603,7 @@ func (r *run) collect(ctx context.Context) {
 	}
 	if l.Phase == lease.Running {
 		// A crash from here on must not forget how the work ended.
-		if err := r.held.Advance(lease.Collecting, r.result); err != nil {
+		if err := r.held.Apply(lease.JobEnds{Work: r.work()}); err != nil {
 			r.end(lease.OutcomeInfraFailed, "%v", err)
 			return
 		}
@@ -629,8 +619,9 @@ func (r *run) collect(ctx context.Context) {
 	}
 }
 
-// result writes the end of the work into l.
-func (r *run) result(l *lease.Lease) { l.Outcome, l.Exit, l.Detail = r.outcome, r.exit, r.detail }
+func (r *run) work() lease.Work {
+	return lease.Work{Outcome: r.outcome, Exit: r.exit, Detail: r.detail}
+}
 
 // patchError is a patch problem that the job caused.
 type patchError struct{ text string }
@@ -672,7 +663,7 @@ func (r *run) export(ctx context.Context, l lease.Lease) error {
 		if err != nil {
 			return err
 		}
-		if err := r.held.Note(true, func(l *lease.Lease) { l.PatchSHA, l.PatchBytes = ex.SHA256, ex.PatchBytes }); err != nil {
+		if err := r.held.Apply(lease.PatchReceived{SHA256: ex.SHA256, Bytes: ex.PatchBytes}); err != nil {
 			return err
 		}
 	}
@@ -739,8 +730,10 @@ func (r *run) finish(ctx context.Context) {
 		}
 		cancel()
 		r.e.gate.free(ctx, r.held)
-	} else if err := r.held.Note(true, r.result); err != nil {
-		r.e.emit("warning", l, "%v", err)
+	} else if !l.Phase.Terminal() || l.Outcome == lease.OutcomeNone { // else it's final, unless a review changes it
+		if err := r.held.Apply(lease.OutcomeKnown{Work: r.work()}); err != nil {
+			r.e.emit("warning", l, "%v", err)
+		}
 	}
 	r.review(ctx)
 	r.e.emit("finished", r.held.Lease(), "%s", r.held.Lease().Detail)
@@ -756,13 +749,13 @@ func (r *run) clean(ctx context.Context) error {
 		}
 		seen, err := r.e.vet(ctx, r.p.Provider, r.held.Lease(), tries)
 		if err != nil && (r.claim != ours || errors.Is(err, errForeign)) {
-			return errors.Join(err, r.held.Note(true, r.result))
+			return errors.Join(err, r.held.Apply(lease.OutcomeKnown{Work: r.work()}))
 		}
 		if err == nil {
 			r.claim = seen
 		}
 	}
-	return r.e.remove(ctx, r.held, r.p.Provider, r.claim, r.result)
+	return r.e.remove(ctx, r.held, r.p.Provider, r.claim, r.work())
 }
 
 // review judges the patch offline. It never touches the user's repo.
@@ -789,9 +782,7 @@ func (r *run) review(ctx context.Context) {
 	if v.Level == patch.Reject || err != nil {
 		r.end(lease.OutcomePatchRejected, "the patch didn't pass the review")
 	}
-	if err := r.held.Note(true, func(l *lease.Lease) {
-		l.Verdict, l.Outcome, l.Detail, l.Unreviewed = v.Level, r.outcome, r.detail, unreviewed
-	}); err != nil {
+	if err := r.held.Apply(lease.ReviewEnds{Verdict: v.Level, Outcome: r.outcome, Detail: r.detail, Unreviewed: unreviewed}); err != nil {
 		r.e.emit("warning", l, "%v", err)
 	}
 	if r.e.patchDir != "" && l.PatchBytes > 0 && err == nil {
@@ -819,69 +810,72 @@ func copyPatch(ctx context.Context, file, dir, id string, rejected bool) error {
 
 // remove deletes the sandbox of a held lease and waits for the proof, all within
 // ctx. A local disk error never stops the delete, a missing claim does.
-func (e *Engine) remove(ctx context.Context, h *lease.Held, p provider.Provider, c claim, change func(*lease.Lease)) error {
+func (e *Engine) remove(ctx context.Context, h *lease.Held, p provider.Provider, c claim, work lease.Work) error {
 	if c == unproven {
 		return errForeign
 	}
-	diskErr := e.intend(h, change)
+	_ = e.intend(h, work) // each note below repeats this one, if the disk refused it
 	if c == absent {
-		return errors.Join(diskErr, bury(h, lease.EvidenceNotFound, nil))
+		return bury(h, lease.EvidenceNotFound, work)
 	}
 	ref := h.Lease().Ref()
 	obs, evidence := provider.Observation{Ref: ref, Phase: provider.PhaseRemoving}, lease.EvidenceProvider
 	var err error
 	if ref.DeleteOp == "" {
 		if obs, err = deleteOnce(ctx, p, ref, h.Lease().ID+"-d"); err != nil {
-			return errors.Join(err, refused(h, err), diskErr)
+			return errors.Join(err, refused(h, err, work))
 		}
 	}
 	if obs.Phase != provider.PhaseGone {
 		evidence = lease.EvidenceOperation
-		diskErr = errors.Join(diskErr, h.Note(true, func(l *lease.Lease) { l.DeleteOp, l.Cleanup = obs.Ref.DeleteOp, lease.CleanupRemoving }))
+		diskErr := runs(h, obs.Ref.DeleteOp, work)
 		if obs, err = confirm(ctx, p, obs.Ref, confirmLimit); err != nil {
 			if errors.Is(err, errRemoving) {
 				return errors.Join(err, diskErr)
 			}
-			return errors.Join(err, diskErr, h.Note(true, func(l *lease.Lease) {
-				l.Cleanup = lease.CleanupBlocked
-				if obs.Phase == provider.PhaseFailed {
-					l.DeleteOp = "" // it will never finish, so the next pass sends a new request
-				}
-			}))
+			return errors.Join(err, stalled(h, obs.Phase == provider.PhaseFailed, work))
 		}
 	}
-	return errors.Join(diskErr, bury(h, evidence, nil))
+	return bury(h, evidence, work)
 }
 
 // intend puts a deletion on the disk before the cloud hears of it.
-func (e *Engine) intend(h *lease.Held, change func(*lease.Lease)) error {
-	var err error
-	if h.Lease().Phase != lease.Deleting {
-		err = h.Advance(lease.Deleting, change)
-	} else if change != nil {
-		err = h.Note(true, change)
-	}
+func (e *Engine) intend(h *lease.Held, work lease.Work) error {
+	err := h.Apply(lease.DeletionBegins{Work: work})
 	e.emit("deleting", h.Lease(), "")
 	return err
 }
 
+// begun notes ev, and before it the begin of the deletion if the disk has refused that one.
+func begun(h *lease.Held, work lease.Work, ev func(lease.Lease) lease.Event) error {
+	if h.Lease().Phase != lease.Deleting {
+		if err := h.Apply(lease.DeletionBegins{Work: work}); err != nil {
+			return err
+		}
+	}
+	return h.Apply(ev(h.Lease()))
+}
+
+// runs stores the operation that the cloud works on.
+func runs(h *lease.Held, op string, work lease.Work) error {
+	return begun(h, work, func(lease.Lease) lease.Event { return lease.DeletionRuns{Op: op} })
+}
+
 // refused stores why a delete request failed.
-func refused(h *lease.Held, cause error) error {
-	return h.Note(true, func(l *lease.Lease) {
-		l.Cleanup, l.Detail = lease.CleanupBlocked, clip(l.Detail+" delete: "+Printable(cause.Error()))
+func refused(h *lease.Held, cause error, work lease.Work) error {
+	return begun(h, work, func(l lease.Lease) lease.Event {
+		return lease.DeletionBlocked{Detail: clip(l.Detail + " delete: " + Printable(cause.Error()))}
 	})
 }
 
+// stalled stores that a deletion doesn't go on. One that failed for good is forgotten.
+func stalled(h *lease.Held, failed bool, work lease.Work) error {
+	return begun(h, work, func(lease.Lease) lease.Event { return lease.DeletionBlocked{Forget: failed} })
+}
+
 // bury ends the lease of a sandbox that is surely gone.
-func bury(h *lease.Held, proof lease.Evidence, change func(*lease.Lease)) error {
-	if h.Lease().Phase != lease.Deleting {
-		return nil // the disk refused the first step, so reap must repeat it
-	}
-	return h.Advance(lease.Deleted, func(l *lease.Lease) {
-		if l.Evidence = proof; change != nil {
-			change(l)
-		}
-	})
+func bury(h *lease.Held, proof lease.Evidence, work lease.Work) error {
+	return begun(h, work, func(lease.Lease) lease.Event { return lease.DeletionProven{Evidence: proof, Work: work} })
 }
 
 // outage reports whether the cloud gave no answer about the sandbox. One word about it,

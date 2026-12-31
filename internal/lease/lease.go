@@ -7,24 +7,9 @@
 package lease
 
 import (
-	"fmt"
 	"time"
 
 	"github.com/serhii12/burst/internal/provider"
-)
-
-// Phase is the local state of a lease. The empty value is unknown.
-type Phase string
-
-const (
-	Reserved   Phase = "reserved"
-	Creating   Phase = "creating"
-	Ready      Phase = "ready"
-	Running    Phase = "running"
-	Collecting Phase = "collecting"
-	Deleting   Phase = "deleting"
-	Deleted    Phase = "deleted"
-	Abandoned  Phase = "abandoned"
 )
 
 // Reasons of this Module that callers test for.
@@ -39,68 +24,6 @@ type Error string
 
 // Error implements error.
 func (e Error) Error() string { return string(e) }
-
-// Next reports whether a lease may go from one phase to another.
-func Next(from, to Phase) error {
-	ok := false
-	switch from {
-	case Reserved:
-		ok = to == Creating || to == Abandoned
-	case Creating:
-		ok = to == Ready || to == Abandoned || to == Deleting
-	case Ready:
-		ok = to == Running || to == Deleting
-	case Running:
-		ok = to == Collecting || to == Deleting
-	case Collecting:
-		ok = to == Deleting
-	case Deleting:
-		ok = to == Deleted
-	}
-	if !ok {
-		return fmt.Errorf("%w: %q to %q", ErrTransition, from, to)
-	}
-	return nil
-}
-
-// Terminal reports whether nothing remote can remain.
-func (p Phase) Terminal() bool { return p == Deleted || p == Abandoned }
-
-// Outcome is how the work ended. It says nothing about cleanup.
-type Outcome string
-
-const (
-	OutcomeNone          Outcome = ""
-	OutcomeOK            Outcome = "ok"
-	OutcomeJobFailed     Outcome = "job_failed"
-	OutcomeInfraFailed   Outcome = "infra_failed"
-	OutcomeCanceled      Outcome = "canceled"
-	OutcomeExpired       Outcome = "expired"
-	OutcomeLost          Outcome = "lost"
-	OutcomeLogOverflow   Outcome = "log_overflow"
-	OutcomePatchRejected Outcome = "patch_rejected"
-)
-
-// Cleanup is how the deletion stands. It says nothing about the work.
-type Cleanup string
-
-const (
-	CleanupNone      Cleanup = "none"
-	CleanupPending   Cleanup = "pending"
-	CleanupRemoving  Cleanup = "removing"
-	CleanupConfirmed Cleanup = "confirmed"
-	CleanupBlocked   Cleanup = "blocked"
-)
-
-// Evidence says why cleanup counts as confirmed.
-type Evidence string
-
-const (
-	EvidenceProvider    Evidence = "provider_confirmed"
-	EvidenceOperation   Evidence = "op_completed"
-	EvidenceNotFound    Evidence = "not_found_verified"
-	EvidenceNeverExists Evidence = "abandoned_uncreated"
-)
 
 // Lease is one sandbox and one job. It holds no secret.
 type Lease struct {

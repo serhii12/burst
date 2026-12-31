@@ -3,6 +3,7 @@ package engine
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -1648,6 +1649,86 @@ func TestALeaseOutlastsItsReceipt(t *testing.T) {
 		}
 		if rep := l.sweep(f, true); rep.ExitCode() != ExitOK || len(f.IDs()) != 0 {
 			t.Errorf("the lease is settled: exit %d, left %v, %+v", rep.ExitCode(), f.IDs(), rep.Accounts)
+		}
+	})
+}
+
+// stored reads the lease as it is on the disk, without the repair of a load.
+func (l *lab) stored(id string) (ls lease.Lease) {
+	l.t.Helper()
+	raw, err := l.store.Disk().ReadFile(l.store.Path(id, "lease.json"))
+	if err := errors.Join(err, json.Unmarshal(raw, &ls)); err != nil {
+		l.t.Fatal(err)
+	}
+	return ls
+}
+
+// TestADeletedLeaseRemembersItsSandbox: the lease never learned the ID, and the deletion
+// that a receipt tells of ends in this sweep. No request of ours names the sandbox.
+func TestADeletedLeaseRemembersItsSandbox(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFoggy()
+		l := newLab(t, profile("one", f))
+		dead := l.halt(lease.Creating)
+		l.keep(f.Key, "vm0001", dead.ID, "op1")
+		f.DeletePolls = 1
+		if _, err := f.Fake.Delete(t.Context(), provider.Ref{ID: "vm0001"}, "k"); err != nil {
+			t.Fatal(err)
+		}
+		rep := l.sweep(f, false)
+		if ls := l.stored(dead.ID); rep.ExitCode() != ExitOK || ls.Phase != lease.Deleted || ls.RemoteID != "vm0001" || ls.Validate() != nil {
+			t.Errorf("exit %d, %+v, %+v", rep.ExitCode(), ls, rep.Accounts)
+		}
+	})
+}
+
+// TestADeletionOfOthersLeavesTheLeaseAsItIs: somebody else began to delete the sandbox of a
+// fresh lease, and it came back. Nobody here has asked for anything, so a collect may come.
+func TestADeletionOfOthersLeavesTheLeaseAsItIs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFoggy()
+		l := newLab(t, profile("one", f))
+		dead := l.halt(lease.Running)
+		f.hidden[dead.RemoteID] = true
+		f.Edit(dead.RemoteID, func(sb *provider.Sandbox) { sb.Phase = provider.PhaseRemoving })
+		f.OnCall = func(op string, _ provider.Ref) {
+			if op == "inspect" {
+				time.AfterFunc(time.Nanosecond, func() { f.Edit(dead.RemoteID, func(sb *provider.Sandbox) { sb.Phase = provider.PhaseReady }) })
+			}
+		}
+		if rep := l.sweep(f, false); rep.ExitCode() != ExitDebt || len(f.asks) != 0 {
+			t.Errorf("exit %d, requests %v, %+v", rep.ExitCode(), f.asks, rep.Accounts)
+		}
+		if ls := l.stored(dead.ID); ls.Phase != lease.Running || ls.Cleanup != lease.CleanupPending || ls.Validate() != nil {
+			t.Errorf("%+v", ls)
+		}
+		if rep := l.sweep(f, false); !slices.Equal(reasons(rep), []string{"keep:collect_grace"}) {
+			t.Errorf("%+v", rep.Accounts)
+		}
+	})
+}
+
+// TestTheDiskMayComeBackDuringADelete: it refuses only the note that a delete begins. What
+// comes after it still makes one story.
+func TestTheDiskMayComeBackDuringADelete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFoggy()
+		l := newLab(t, profile("one", f))
+		f.DeletePolls = 1 << 20
+		dir := ""
+		f.OnCall = func(op string, _ provider.Ref) {
+			if op == "inspect" && l.only().Phase == lease.Running { // the last look before the delete
+				dir = l.store.Path(l.only().ID)
+				l.store.Disk().Spoil(dir, errors.New("disk full"))
+			}
+			if op == "delete" {
+				l.store.Disk().Spoil(dir, nil)
+			}
+		}
+		res := l.wave(t.Context(), 1, nil)
+		ls := l.stored(res[0].Lease.ID)
+		if ExitCode(res, false) != ExitDebt || dir == "" || ls.Validate() != nil || ls.Phase != lease.Deleting || ls.DeleteOp == "" || ls.Cleanup != lease.CleanupRemoving || ls.Outcome != lease.OutcomeOK {
+			t.Errorf("exit %d, %+v", ExitCode(res, false), ls)
 		}
 	})
 }

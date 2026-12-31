@@ -285,7 +285,7 @@ func (s *sweep) intend(r *removal) error {
 		return s.write(r)
 	}
 	if r.held.Lease().RemoteID != r.ref.ID {
-		if err := r.held.Note(true, func(l *lease.Lease) { l.RemoteID = r.ref.ID }); err != nil {
+		if err := r.held.Apply(lease.RemoteNamed{ID: r.ref.ID}); err != nil {
 			return err
 		}
 	}
@@ -296,12 +296,14 @@ func (s *sweep) intend(r *removal) error {
 
 // write stores what is known about the request of r.
 func (s *sweep) write(r *removal) error {
-	if r.held != nil {
-		return r.held.Note(true, func(l *lease.Lease) {
-			if l.DeleteOp, l.Cleanup = r.ref.DeleteOp, lease.CleanupRemoving; !r.taken {
-				l.Cleanup = lease.CleanupBlocked
-			}
-		})
+	switch {
+	case r.held == nil:
+	case r.taken:
+		return runs(r.held, r.ref.DeleteOp, closing(r.held.Lease(), r.reason))
+	case r.held.Lease().Phase == lease.Deleting:
+		return r.held.Apply(lease.DeletionBlocked{Forget: true})
+	default:
+		return nil // nobody has asked through this lease, so it has nothing to forget
 	}
 	err := s.e.store.KeepReceipt(lease.Receipt{Account: s.key, RemoteID: r.ref.ID, DeleteOp: r.ref.DeleteOp, Lease: r.lease, Asked: time.Now().UTC().Round(0)})
 	r.slip = r.slip || err == nil
@@ -364,7 +366,7 @@ func (s *sweep) postpone(ctx context.Context, r *removal) {
 		s.leave(ctx, r, errRemoving)
 	case r.err != nil:
 		if r.held != nil {
-			r.disk = errors.Join(r.disk, refused(r.held, r.err))
+			r.disk = errors.Join(r.disk, refused(r.held, r.err, closing(r.held.Lease(), r.reason)))
 		}
 		s.leave(ctx, r, r.err)
 	default: // its turn never came
@@ -419,13 +421,18 @@ func (s *sweep) finish(ctx context.Context, r *removal, proof lease.Evidence) {
 	}
 	if r.held != nil {
 		story := closing(r.held.Lease(), r.reason)
-		if r.held.Lease().Phase != lease.Deleting { // nothing was asked for, or the disk refused that note
+		if r.held.Lease().RemoteID == "" { // only the scan knew it, and the lease must remember
+			err = r.held.Apply(lease.RemoteNamed{ID: r.ref.ID})
+		}
+		if err == nil && r.held.Lease().Phase != lease.Deleting { // nothing was asked for, or the disk refused that note
 			err = s.e.intend(r.held, story)
 		}
-		err = errors.Join(err, bury(r.held, proof, story))
+		if err == nil {
+			err = bury(r.held, proof, story)
+		}
 	}
 	if r.slip && err == nil {
-		err = errors.Join(err, s.e.store.DropReceipt(lease.Receipt{Account: s.key, RemoteID: r.ref.ID, Lease: r.lease}))
+		err = s.e.store.DropReceipt(lease.Receipt{Account: s.key, RemoteID: r.ref.ID, Lease: r.lease})
 	}
 	s.judge(ctx, err, r.done, r.reason, r.ref.ID, r.lease)
 	s.release(ctx, r.held)
