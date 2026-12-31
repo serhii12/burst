@@ -323,6 +323,16 @@ func TestWatchdogWithoutTimeout(t *testing.T) {
 				if res, _ := run("sleep 5; [ -f started ] && [ ! -e late ] && echo stopped", 12); string(res.Stdout) != "stopped\n" {
 					t.Errorf("the child outlived the time limit: %+v", res)
 				}
+				if hide == "" {
+					return // GNU timeout has its own rule for what outlives the script
+				}
+				// The script ends at the first signal, but its child takes no notice of it.
+				if res, took := run(`echo x > armed; bash -c "trap \"\" TERM; sleep 9; echo x > stubborn" >/dev/null 2>&1; true`, 1); res.Exit != 124 || len(res.Stderr) != 0 || took > 11*time.Second {
+					t.Errorf("%+v after %s", res, took)
+				}
+				if res, _ := run("sleep 10; [ -f armed ] && [ ! -e stubborn ] && echo stopped", 14); string(res.Stdout) != "stopped\n" {
+					t.Errorf("the stubborn child outlived the time limit: %+v", res)
+				}
 			})
 		}
 	}
