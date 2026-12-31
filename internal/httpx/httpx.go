@@ -282,6 +282,11 @@ func (c *Client) send(ctx context.Context, r Req, payload []byte) (*http.Respons
 	if c.auth != nil && !r.NoAuth {
 		c.auth(req.Header)
 	}
+	if keyed := req.Header["Idempotency-Key"] != nil || req.Header["X-Idempotency-Key"] != nil; keyed && size == 0 && !r.Replay {
+		// No body at all counts as one that can be rewound. Only here, because an opaque one goes
+		// out in chunks, and a store behind a signed URL refuses an empty file like that.
+		req.Body = io.NopCloser(struct{ io.Reader }{http.NoBody})
+	}
 	release, err := c.turn(ctx, r.Cleanup)
 	if err != nil {
 		return nil, &provider.Fault{Kind: provider.FaultCanceled, Effect: provider.EffectRejected, Err: err}

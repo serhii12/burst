@@ -214,8 +214,16 @@ func TestCreateIsOnePostOnTheWire(t *testing.T) {
 		"json": func(r *Req) { r.JSON = 1 },
 		"raw":  func(r *Req) { r.Raw = []byte("1") },
 		"body": func(r *Req) { r.Body, r.Size = strings.NewReader("1"), 1 },
+
+		"empty raw":  func(r *Req) { r.Raw = []byte{} },
+		"empty body": func(r *Req) { r.Body = strings.NewReader("") },
+		"no body":    func(*Req) {},
 	}
 	for kind, fill := range kinds {
+		want := "1"
+		if kind == "no body" || strings.HasPrefix(kind, "empty") {
+			want = ""
+		}
 		for _, replay := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/replay=%v", kind, replay), func(t *testing.T) {
 				var posts atomic.Int32
@@ -224,7 +232,7 @@ func TestCreateIsOnePostOnTheWire(t *testing.T) {
 						io.WriteString(w, "{}")
 						return
 					}
-					if got, err := io.ReadAll(r.Body); string(got) != "1" || err != nil {
+					if got, err := io.ReadAll(r.Body); string(got) != want || err != nil {
 						t.Errorf("body %q %v", got, err)
 					}
 					if posts.Add(1) > 1 {
@@ -248,7 +256,7 @@ func TestCreateIsOnePostOnTheWire(t *testing.T) {
 				}
 				post := Req{Method: "POST", Path: "/", Replay: replay, Header: http.Header{"Idempotency-Key": {"k"}}}
 				fill(&post)
-				_, err := c.JSON(t.Context(), post, nil, 100)
+				_, err := c.Call(t.Context(), post, nil)
 				if replay {
 					if err != nil || posts.Load() != 2 {
 						t.Errorf("the control run made %d posts (%v), so this test proves nothing", posts.Load(), err)
@@ -281,6 +289,7 @@ func TestOneBodyPerRequest(t *testing.T) {
 		"raw with a type":   {Req{Raw: []byte("ab"), Header: typed}, "application/grpc-web+proto|ab|2"},
 		"empty raw":         {Req{Raw: []byte{}, Header: typed}, "application/grpc-web+proto||0"},
 		"body":              {Req{Body: strings.NewReader("ab"), Size: 2}, "application/octet-stream|ab|2"},
+		"empty body":        {Req{Body: strings.NewReader("")}, "application/octet-stream||0"},
 		"body with a type":  {Req{Body: strings.NewReader("ab"), Size: 2, Header: typed}, "application/grpc-web+proto|ab|2"},
 		"json and raw":      {Req{JSON: 1, Raw: []byte("ab")}, ""},
 		"json and body":     {Req{JSON: 1, Body: strings.NewReader("ab"), Size: 2}, ""},
