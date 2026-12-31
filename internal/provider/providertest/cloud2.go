@@ -120,7 +120,7 @@ func NewBoat(t testing.TB) *Cloud {
 		}
 		json.NewDecoder(r.Body).Decode(&q)
 		res, err := vm.guest.Exec(r.Context(), provider.Command{Script: q.Command, Timeout: time.Duration(q.TimeoutSeconds) * time.Second})
-		c.reply(w, r, 200, node{"ok": true, "type": "command.finished", "success": res.Exit == 0, "stdout": string(res.Stdout), "stderr": string(res.Stderr), "exitCode": res.Exit, "timedOut": err != nil, "stdoutTruncated": false, "stderrTruncated": false, "oomKilled": false})
+		c.reply(w, r, 200, node{"ok": true, "type": "command.finished", "success": res.Exit == 0, "stdout": string(res.Stdout), "stderr": string(res.Stderr), "exitCode": res.Exit, "timedOut": err != nil && !overCap(err), "stdoutTruncated": overCap(err), "stderrTruncated": false, "oomKilled": false})
 	})
 	jailed := func(p string) bool {
 		return strings.HasPrefix(p, "/home/user/") || strings.HasPrefix(p, "/tmp/")
@@ -299,11 +299,11 @@ func NewAgent37(t testing.TB) *Cloud {
 			return
 		}
 		res, err := vm.guest.Exec(r.Context(), provider.Command{Script: q.Command, Timeout: 120 * time.Second})
-		if err != nil {
+		if err != nil && !overCap(err) {
 			WriteJSON(w, 504, node{"error": node{"code": "try_again", "message": "x"}})
 			return
 		}
-		out := node{"exit_code": res.Exit, "stdout": string(res.Stdout), "stderr": string(res.Stderr), "truncated": false}
+		out := node{"exit_code": res.Exit, "stdout": string(res.Stdout), "stderr": string(res.Stderr), "truncated": overCap(err)}
 		c.mu.Lock()
 		c.jobs[key] = node{"command": q.Command, "reply": out}
 		c.mu.Unlock()

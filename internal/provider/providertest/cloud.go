@@ -304,6 +304,9 @@ func (c *Cloud) inPool(pool, cursor string, size int) (page []*simVM, next strin
 	return all[min(start, end):end], next
 }
 
+// overCap tells a command that said too much from one that ran out of time.
+func overCap(err error) bool { return err != nil && provider.AsFault(err).Code == "truncated" }
+
 func null(s string) any {
 	if s == "" {
 		return nil
@@ -437,7 +440,9 @@ func NewHeaven(t testing.TB) *Cloud {
 		if !known {
 			res, err := vm.guest.Exec(r.Context(), provider.Command{Script: q.Command, Timeout: time.Duration(q.Timeout) * time.Second})
 			out := finish(res)
-			if err != nil {
+			if overCap(err) {
+				out["stdout_bytes"], out["truncated"] = provider.MaxExecOutput+1, true
+			} else if err != nil {
 				out = node{"state": "cancelled", "exit_code": 0, "reason": node{"code": "execution_timeout", "message": "x"}}
 			}
 			c.mu.Lock()
@@ -660,7 +665,7 @@ func NewInstabox(t testing.TB) *Cloud {
 			return
 		}
 		res, err := vm.guest.Exec(r.Context(), provider.Command{Script: q.Argv[4], Timeout: time.Duration(q.TimeoutSeconds) * time.Second})
-		c.reply(w, r, 200, node{"stdout": string(res.Stdout), "stderr": string(res.Stderr), "exitCode": res.Exit, "timedOut": err != nil, "truncated": false})
+		c.reply(w, r, 200, node{"stdout": string(res.Stdout), "stderr": string(res.Stderr), "exitCode": res.Exit, "timedOut": err != nil && !overCap(err), "truncated": overCap(err), "invalidUtf8": !utf8.Valid(res.Stdout) || !utf8.Valid(res.Stderr)})
 	})
 	mux.HandleFunc("PUT /v1/machines/{id}/files", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
