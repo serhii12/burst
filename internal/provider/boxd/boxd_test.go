@@ -164,7 +164,7 @@ func badReplies(c *cluster) map[string]*answer {
 		"done, then gone": {body: done + gone}, "done without a message": {body: framed(0x80, goodEnd)}, "two statuses": {body: framed(0x80, "grpc-status:5\r\ngrpc-status:0\r\n")},
 		"status 05": {body: framed(0x80, "grpc-status:05\r\n")}, "status 17": {body: framed(0x80, "grpc-status:17\r\n")}, "compressed": {body: framed(1, "") + framed(0x80, goodEnd)},
 		"compressed trailer": {body: framed(0x81, "grpc-status:5\r\n")}, "4 GiB": {body: "\x00\xff\xff\xff\xff"}, "a broken message": {body: framed(0, "\x0a\x05x") + framed(0x80, goodEnd)},
-		"a cut after gone": {body: gone, cut: true}, "a cut after done": {body: done, cut: true}, "HTTP 201": {status: 201, body: done}, "HTTP 204 and gone": {status: 204, header: http.Header{"Grpc-Status": {"5"}}},
+		"a cut after gone": {body: gone, cut: true}, "a torn end after gone": {body: gone, torn: true}, "a cut after done": {body: done, cut: true}, "HTTP 201": {status: 201, body: done}, "HTTP 204 and gone": {status: 204, header: http.Header{"Grpc-Status": {"5"}}},
 	}
 	for i := range len(gone) {
 		out[fmt.Sprintf("gone, cut at %d", i)] = &answer{body: gone[:i]}
@@ -604,7 +604,7 @@ func TestNameIsTheIdempotencyKey(t *testing.T) {
 		}
 		return nil
 	}), specOf(o))
-	if f := provider.AsFault(err); f == nil || f.Kind != provider.FaultCanceled || f.Effect != provider.EffectUncertain {
+	if f := provider.AsFault(err); f == nil || f.Kind != provider.FaultCanceled || f.Effect != provider.EffectUncertain || f.Status != http.StatusConflict || f.Outage() {
 		t.Errorf("a cancel in between: %+v", f)
 	}
 }
@@ -623,7 +623,7 @@ func TestInspect(t *testing.T) {
 	}
 	for status, want := range map[string]provider.Phase{
 		"pending": provider.PhasePending, "starting": provider.PhasePending, "migrating": provider.PhasePending, "suspended": provider.PhaseInactive, "hibernated": provider.PhaseInactive, "stopped": provider.PhaseInactive,
-		"failed": provider.PhaseFailed, "destroyed": provider.PhaseGone, "": provider.PhaseUnknown, "RUNNING": provider.PhaseUnknown, "new": provider.PhaseUnknown,
+		"failed": provider.PhaseFailed, "destroyed": provider.PhaseUnknown, "": provider.PhaseUnknown, "RUNNING": provider.PhaseUnknown, "new": provider.PhaseUnknown,
 	} {
 		c.change = func(m node) { m["status"], m["failure_reason"] = status, "the create failed: no \x1b[2J node" }
 		obs, err := a.Inspect(t.Context(), ref)
@@ -635,6 +635,21 @@ func TestInspect(t *testing.T) {
 		c.change = change
 		if obs, _ := a.Inspect(t.Context(), ref); obs.Owner != (provider.Owner{}) || obs.Ref.ID != ref.ID {
 			t.Errorf("%s: %+v", name, obs)
+		}
+	}
+	// The document of the vendor says that no reply has this status, so it proves no deletion.
+	for org, trusted := range map[string]bool{testOrg: true, "other": false, "": false} {
+		for _, status := range []string{"destroyed", "running"} {
+			c.change = func(m node) { m["org_id"], m["status"] = org, status }
+			for _, r := range []provider.Ref{ref, {ID: ref.ID, DeleteOp: destroyed}} {
+				obs, err := a.Inspect(t.Context(), r)
+				if f := provider.AsFault(err); (f == nil) != trusted || obs.Phase == provider.PhaseGone || !trusted && (f.Code != "wrong_org" || f.Status != 200 || f.Effect != provider.EffectUncertain || obs.Phase != provider.PhaseUnknown || obs.Owner != (provider.Owner{})) {
+					t.Errorf("%s in the org %q: %+v %+v", status, org, obs, f)
+				}
+			}
+			if rows, err := rowsOf(t, a); err != nil || len(rows) != 1 || rows[0].Phase == provider.PhaseGone {
+				t.Errorf("%s in the org %q: listed as %+v %v", status, org, rows, err)
+			}
 		}
 	}
 	if got := c.calls("Exec", "ListVars"); len(got) != 0 {
@@ -744,6 +759,9 @@ func TestInspectNamesTheReply(t *testing.T) {
 			c.change = change
 			obs, err := a.Inspect(t.Context(), provider.Ref{ID: ref.ID, DeleteOp: destroyed})
 			providertest.RefusesReply(t, "a deletion", named, obs, err)
+			if f := provider.AsFault(err); f == nil || f.Status != 200 || f.Outage() {
+				t.Errorf("%q: looks like no reply at all: %+v", named, f)
+			}
 			if obs.Owner != (provider.Owner{}) {
 				t.Errorf("%q: hands on the owner of another machine", named)
 			}
@@ -857,7 +875,7 @@ func TestListSweepsEveryRegion(t *testing.T) {
 					t.Errorf("%s: asked %+v", name, r.in)
 				}
 			}
-			if f := provider.AsFault(err); (f == nil) != (tt.code == "") || f != nil && (f.Code != tt.code || f.Provider != "boxd" || f.Op != "list" || f.Kind == provider.FaultGone) {
+			if f := provider.AsFault(err); (f == nil) != (tt.code == "") || f != nil && (f.Code != tt.code || f.Status == 0 || f.Provider != "boxd" || f.Op != "list" || f.Kind == provider.FaultGone) {
 				t.Errorf("%s: %+v", name, f)
 			}
 			if len(rows) != tt.rows || strings.Join(hosts, " ") != tt.hosts {
@@ -1065,6 +1083,59 @@ func TestAKeyOfAnotherOrgSeesNothingDeleted(t *testing.T) {
 		}
 		if look.Phase == provider.PhaseGone || done.Phase != provider.PhaseUnknown || len(c.calls("GetVm", "DestroyVm", "ListVms")) != 0 {
 			t.Errorf("%s: %+v %+v after %d calls", name, look, done, len(c.calls()))
+		}
+	}
+}
+
+// TestOnlyAMemberSeesADeletion: a cluster that names no org in its directory leaves open whose
+// key it is, so the list of orgs has to show it.
+func TestOnlyAMemberSeesADeletion(t *testing.T) {
+	for name, silent := range map[string]func(c *cluster) *answer{
+		"no org in the directory": func(c *cluster) *answer { return c.good("ListRegionsResponse", node{}) },
+		"older than regions":      func(c *cluster) *answer { return c.refuse(12, "", "") },
+	} {
+		for orgs, tt := range map[string]struct {
+			reply  func(c *cluster) *answer
+			member bool
+		}{
+			"ours":    {func(*cluster) *answer { return nil }, true},
+			"another": {func(c *cluster) *answer { return c.good("ListOrgsResponse", node{"orgs": []node{{"id": "other"}}}) }, false},
+			"ours by name": {func(c *cluster) *answer {
+				return c.good("ListOrgsResponse", node{"orgs": []node{{"id": "x", "name": testOrg, "slug": testOrg}}})
+			}, false},
+			"only the usual one": {func(c *cluster) *answer { return c.good("ListOrgsResponse", node{"default_org_id": testOrg}) }, false},
+			"none":               {func(c *cluster) *answer { return c.good("ListOrgsResponse", node{}) }, false},
+			"refused":            {func(c *cluster) *answer { return c.refuse(7, hidden, "") }, false},
+			"too old":            {func(c *cluster) *answer { return c.refuse(12, hidden, "") }, false},
+			"away":               {func(c *cluster) *answer { return c.refuse(14, hidden, "") }, false},
+		} {
+			c := newCluster(t)
+			c.over["ListRegions"] = func(request) *answer { return silent(c) }
+			c.over["ListOrgs"] = func(request) *answer { return tt.reply(c) }
+			synctest.Test(t, func(t *testing.T) {
+				a := c.adapter(nil)
+				for range 2 { // a refusal must not leave a directory behind
+					look, err := a.Inspect(t.Context(), provider.Ref{ID: "vm_1", DeleteOp: destroyed})
+					done, err2 := a.Delete(t.Context(), provider.Ref{ID: "vm_1"}, "k")
+					if tt.member {
+						providertest.ProvesDeletion(t, name+", "+orgs, true, provider.PhaseGone, look, err)
+						providertest.ProvesDeletion(t, name+", "+orgs, true, provider.PhaseGone, done, err2)
+						continue
+					}
+					_, err3 := rowsOf(t, a)
+					for what, err := range map[string]error{"inspect": err, "delete": err2, "list": err3} {
+						if f := provider.AsFault(err); f == nil || f.Kind == provider.FaultGone || f.Op != what || f.Status == 0 || strings.Contains(f.Error(), hidden) {
+							t.Errorf("%s, %s, %s: %+v", name, orgs, what, f)
+						}
+					}
+					if look.Phase != provider.PhaseUnknown || done.Phase != provider.PhaseUnknown || len(c.calls("GetVm", "DestroyVm", "ListVms")) != 0 {
+						t.Errorf("%s, %s: %+v %+v after %d calls", name, orgs, look, done, len(c.calls()))
+					}
+				}
+				if asked := len(c.calls("ListOrgs")); tt.member && asked != 1 {
+					t.Errorf("%s: asked %d times for the orgs", name, asked)
+				}
+			})
 		}
 	}
 }

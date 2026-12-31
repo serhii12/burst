@@ -2,7 +2,6 @@ package boxd
 
 import (
 	"encoding/binary"
-	"errors"
 	"io"
 	"maps"
 	"mime"
@@ -189,7 +188,7 @@ func (r *reply) finish() error {
 	switch {
 	case n > 0:
 		return r.damage("goes on after its trailer")
-	case !errors.Is(err, io.EOF):
+	case err != io.EOF: // errors.Is would also take a cut that is joined with an EOF
 		return r.damage("breaks off after its trailer")
 	case len(r.http.Trailer) > 0:
 		return r.damage("has a second trailer")
@@ -204,13 +203,13 @@ func (r *reply) finish() error {
 // status.
 func (r *reply) only() ([]byte, error) {
 	message, err := r.next()
-	if errors.Is(err, io.EOF) {
+	if err == io.EOF {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if _, err := r.next(); !errors.Is(err, io.EOF) {
+	if _, err := r.next(); err != io.EOF {
 		return nil, err
 	}
 	return message, nil

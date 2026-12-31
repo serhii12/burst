@@ -36,6 +36,7 @@ type answer struct {
 	body   string
 	lost   bool // the connection breaks before a reply
 	cut    bool // it breaks after body
+	torn   bool // it breaks after body with an error that also says EOF
 	wait   time.Duration
 }
 
@@ -214,6 +215,9 @@ func (c *cluster) RoundTrip(r *http.Request) (*http.Response, error) {
 	out := io.Reader(strings.NewReader(a.body))
 	if a.cut {
 		out = io.MultiReader(out, iotest.ErrReader(io.ErrUnexpectedEOF))
+	}
+	if a.torn {
+		out = io.MultiReader(out, iotest.ErrReader(errors.Join(io.EOF, io.ErrUnexpectedEOF)))
 	}
 	h := http.Header{"Content-Type": {"application/grpc-web+proto"}}
 	for k, v := range a.header {

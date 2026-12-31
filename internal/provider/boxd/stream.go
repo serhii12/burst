@@ -95,7 +95,7 @@ func (a *Adapter) run(ctx context.Context, c call) (provider.ExecResult, *provid
 	exited, dropped := false, 0
 	for {
 		message, err := r.next()
-		if errors.Is(err, io.EOF) {
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
@@ -262,7 +262,7 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 	ended := false
 	for {
 		message, err := r.next()
-		if errors.Is(err, io.EOF) {
+		if err == io.EOF {
 			break
 		}
 		if err != nil {

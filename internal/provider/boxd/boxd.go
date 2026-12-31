@@ -37,7 +37,7 @@ const (
 	mediaType  = "application/grpc-web+proto"
 	denyAll    = "none" // the whole egress list of a machine without a network
 	defaultMax = 512 << 20
-	destroyed  = "destroyed" // the DeleteOp of a deletion, and the last status of a machine
+	destroyed  = "destroyed" // the DeleteOp of a deletion
 )
 
 // Config is one boxd profile.
@@ -131,21 +131,14 @@ func boxSize(s provider.Size) (string, machineSize, bool) {
 // Preflight checks the org, its variables, the region and the machine size.
 func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	info, e, id := provider.AccountInfo{Account: a.c.Account}, errand{op: "preflight"}, a.c.Account.AccountID
-	orgs, err := unary(ctx, a, call{errand: e, method: listOrgs, lane: a.base, replay: true}, decodeOrgs)
-	if err != nil {
+	if err := a.member(ctx, e); err != nil {
 		return info, err
-	}
-	if !slices.ContainsFunc(orgs.orgs, func(o orgRow) bool { return o.id == id }) {
-		if slices.ContainsFunc(orgs.orgs, func(o orgRow) bool { return o.slug == id || o.name == id }) {
-			return info, provider.Reject(provider.FaultConfig, name, e.op, "account_id %q is the name of an org, but burst needs its ID", id)
-		}
-		return info, provider.Reject(provider.FaultConfig, name, e.op, "the key can't see org %q, compare account_id with the IDs of your orgs", id)
 	}
 	info.VerifiedID = id
 	if err := a.checkVars(ctx, e); err != nil {
 		return info, err
 	}
-	d, err := a.load(ctx, e)
+	d, err := a.load(ctx, e, true)
 	if err != nil {
 		return info, err
 	}
@@ -174,6 +167,24 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	}
 	info.Warnings = append(info.Warnings, "boxd is experimental: verify on a live cluster and keep a dedicated org with zero variables")
 	return info, nil
+}
+
+// member wants the org of the account among those that the key can see.
+func (a *Adapter) member(ctx context.Context, e errand) error {
+	id := a.c.Account.AccountID
+	r, err := unary(ctx, a, call{errand: e, method: listOrgs, lane: a.base, replay: true}, decodeOrgs)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(r.orgs, func(o orgRow) bool { return o.id == id }) {
+		return nil
+	}
+	f := provider.Reject(provider.FaultConfig, name, e.op, "the key can't see org %q, compare account_id with the IDs of your orgs", id)
+	if slices.ContainsFunc(r.orgs, func(o orgRow) bool { return o.slug == id || o.name == id }) {
+		f.Err = fmt.Errorf("account_id %q is the name of an org, but burst needs its ID", id)
+	}
+	f.Status = http.StatusOK
+	return f
 }
 
 // checkVars refuses an org or a person with variables, because boxd puts them into every
@@ -249,7 +260,7 @@ func (a *Adapter) adopt(ctx context.Context, e errand, l lane, o provider.Owner,
 	m, err := unary(ctx, a, call{errand: e, method: getVM, lane: l, message: encodeName(o.Name()), replay: true}, decodeOneMachine)
 	if err != nil {
 		if provider.AsFault(err).Kind == provider.FaultCanceled {
-			taken.Kind, taken.Status, taken.Code = provider.FaultCanceled, 0, ""
+			taken.Kind, taken.Code = provider.FaultCanceled, "" // the conflict stays an answer, so this is no outage
 		}
 		taken.Err = fmt.Errorf("the name of the sandbox is taken, and nobody knows by whom: %w", err)
 		return provider.Observation{}, taken
@@ -282,6 +293,7 @@ func (a *Adapter) owner(m machine) provider.Owner {
 	return provider.OwnerFromLabels(a.c.Account, m.labels)
 }
 
+// phase never says gone: boxd has no status for that, only "not found".
 func (m machine) phase() provider.Phase {
 	switch m.status {
 	case "pending", "starting", "migrating":
@@ -292,8 +304,6 @@ func (m machine) phase() provider.Phase {
 		return provider.PhaseInactive
 	case "failed":
 		return provider.PhaseFailed
-	case destroyed:
-		return provider.PhaseGone
 	}
 	return provider.PhaseUnknown
 }
@@ -329,10 +339,13 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 	}
 	obs.Ref.ID, err = l.name(e.op, ref.ID, m)
 	if err == nil && ref.DeleteOp != "" {
-		err = provider.Named(name, "delete", ref.ID, obs.Ref.ID)
+		err = named("delete", ref.ID, obs.Ref.ID)
 	}
 	if err != nil {
 		return obs, err
+	}
+	if m.org != a.c.Account.AccountID {
+		return obs, &provider.Fault{Provider: name, Op: e.op, Status: http.StatusOK, Code: "wrong_org", Err: errors.New("the reply is about a sandbox outside of the org")}
 	}
 	obs.Ref.WorkDir, obs.Phase, obs.Reason, obs.Created, obs.Owner = workDir, m.phase(), m.reason(), m.birth(), a.owner(m)
 	if m.deleteAt > 0 {
@@ -400,7 +413,7 @@ func (a *Adapter) List(ctx context.Context, pool string) iter.Seq2[provider.Sand
 			yield(provider.Sandbox{}, provider.Reject(provider.FaultTerminal, name, e.op, "%q is no pool", provider.SafeCode(pool)))
 			return
 		}
-		d, err := a.load(ctx, e)
+		d, err := a.load(ctx, e, false)
 		if err != nil {
 			yield(provider.Sandbox{}, err)
 			return

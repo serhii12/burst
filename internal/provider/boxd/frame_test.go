@@ -130,6 +130,15 @@ func TestReplyFraming(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	// An error that also says EOF is no clean end, whether it comes behind the last byte or with it.
+	for _, text := range []string{framed(0x80, "grpc-status:5\r\n"), hi + end} {
+		cut := errors.Join(io.EOF, io.ErrUnexpectedEOF)
+		for name, body := range map[string]io.Reader{"behind": io.MultiReader(strings.NewReader(text), iotest.ErrReader(cut)), "with": &lastWords{text: text, err: cut}} {
+			if m, code, err := one(httpReply(body, nil), 100); err == nil {
+				t.Errorf("a mixed error %s the last byte: %q, status %d", name, m, code)
+			}
+		}
+	}
 	created := httpReply(strings.NewReader(hi+end), nil)
 	created.StatusCode = 201
 	unzipped := httpReply(strings.NewReader(hi+end), nil)

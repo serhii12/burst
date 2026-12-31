@@ -44,8 +44,8 @@ type directory struct {
 }
 
 // load asks for the directory. The reply also names the org of the key, so that a key of
-// another org can't make a machine look deleted.
-func (a *Adapter) load(ctx context.Context, e errand) (*directory, error) {
+// another org can't make a machine look deleted. Without it, ListOrgs has to show membership.
+func (a *Adapter) load(ctx context.Context, e errand, member bool) (*directory, error) {
 	r, err := unary(ctx, a, call{errand: e, method: listRegions, lane: a.base, message: encodeName(a.c.Account.AccountID), replay: true}, decodeRegions)
 	if f := provider.AsFault(err); f != nil && f.Kind == provider.FaultConfig && f.Status == http.StatusNotImplemented {
 		err = nil // older than regions, so it has none
@@ -55,6 +55,11 @@ func (a *Adapter) load(ctx context.Context, e errand) (*directory, error) {
 	}
 	if r.org != "" && r.org != a.c.Account.AccountID {
 		return nil, wrongOrg(e.op)
+	}
+	if r.org == "" && !member {
+		if err := a.member(ctx, e); err != nil {
+			return nil, err
+		}
 	}
 	d := &directory{single: r.here == "" && len(r.regions) == 0, base: a.base, home: r.here, rows: map[string]regionRow{}, lanes: map[string]lane{}}
 	homes := 0
@@ -154,7 +159,7 @@ func (a *Adapter) directory(ctx context.Context, e errand) (d *directory, fresh 
 	if d := a.dir.Load(); d != nil {
 		return d, false, nil
 	}
-	d, err = a.load(ctx, e)
+	d, err = a.load(ctx, e, false)
 	return d, true, err
 }
 
@@ -173,7 +178,7 @@ func (a *Adapter) find(ctx context.Context, e errand, ref string) (lane, string,
 		return lane{}, "", provider.Reject(provider.FaultTerminal, name, e.op, "sandbox %q is from a cluster with other regions", provider.SafeCode(ref))
 	}
 	if _, known := d.rows[region]; !d.single && !known && !fresh {
-		if d, err = a.load(ctx, e); err != nil {
+		if d, err = a.load(ctx, e, false); err != nil {
 			return lane{}, "", err
 		}
 	}
@@ -236,11 +241,20 @@ func regionID(s string) bool {
 // that says it lives in another region.
 func (l lane) name(op, asked string, m machine) (string, error) {
 	if !machineID(m.id) {
-		return "", provider.Named(name, op, asked, "")
+		return "", named(op, asked, "")
 	}
 	if m.region != "" && m.region != l.id {
 		elsewhere := joinRef(m.region, m.id)
-		return elsewhere, provider.Named(name, op, asked, elsewhere)
+		return elsewhere, named(op, asked, elsewhere)
 	}
 	return joinRef(l.id, m.id), nil
+}
+
+// named is provider.Named for a reply that did come, so that its fault is no outage.
+func named(op, asked, id string) error {
+	err := provider.Named(name, op, asked, id)
+	if f := provider.AsFault(err); f != nil {
+		f.Status = http.StatusOK
+	}
+	return err
 }

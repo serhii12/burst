@@ -108,3 +108,4 @@ go install -tags experimental_adapters ./cmd/burst
 - An ID holds its region, such as `fra/vm_1`. Reports drop the slash and show `fravm_1`. The leases keep the exact ID.
 - Set `base_url` in the account for a cluster of your own, such as `"base_url": "https://boxd.example.com"`. The port is 9443 unless you name one. The key only goes to that host and to hosts below it, always over HTTPS and never through a proxy. The certificate must be one that this machine trusts. `burst doctor` compares the clock with your cluster then, never with boxd.sh.
 - An older cluster that doesn't take API keys directly answers with `key_not_direct`.
+- A cluster can leave out whose key it is when `burst` asks for its regions. Then `account_id` must be in the list of orgs that the key sees, also for a cleanup. Else "not found" proves nothing, and the sandbox counts as alive.
