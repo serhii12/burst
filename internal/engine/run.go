@@ -33,17 +33,12 @@ type run struct {
 	upload chan struct{} // bounds uploads across the wave
 	noSave bool          // skip collection after a cancel
 
-	seq     int64
-	guest   *guest.Guest
-	outcome lease.Outcome
-	exit    *int
-	detail  string
-	lines   []byte // log bytes after the last newline
-
-	quiet   time.Time // the cloud wants no call before this
-	tries   int       // of one command
-	closing bool      // past the job: a cancel must not stop the cleanup
-	claim   claim
+	state runState
+	seq   int64
+	guest *guest.Guest
+	lines []byte    // log bytes after the last newline
+	quiet time.Time // the cloud wants no call before this
+	claim claim
 }
 
 // claim is what the cloud itself has said about the sandbox of a lease. Without its
@@ -57,13 +52,13 @@ const (
 )
 
 func newRun(e *Engine, held *lease.Held, p Profile, src Source) *run {
-	return &run{e: e, held: held, p: p, src: src, tries: execTries}
+	return &run{e: e, held: held, p: p, src: src}
 }
 
+func (r *run) enter(to runStage) { r.state = r.state.enter(to) }
+
 func (r *run) end(o lease.Outcome, format string, args ...any) {
-	if r.outcome == lease.OutcomeNone || r.outcome == lease.OutcomeOK {
-		r.outcome, r.detail = o, clip(Printable(fmt.Sprintf(format, args...)))
-	}
+	r.state = r.state.ended(lease.Work{Outcome: o, Detail: clip(Printable(fmt.Sprintf(format, args...)))})
 }
 
 func clip(s string) string {
@@ -84,7 +79,7 @@ func (r *run) halted(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return provider.AsFault(ctx.Err())
 	}
-	if !r.closing && r.canceled() {
+	if r.state.stage.cancelable() && r.canceled() {
 		return errCanceled
 	}
 	return nil
@@ -177,7 +172,7 @@ func (r *run) hold(ctx context.Context) error {
 // ID, which is safe because each guest script may run twice.
 func (r *run) exec(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
 	var res provider.ExecResult
-	err := r.call(ctx, r.tries, func() error {
+	err := r.call(ctx, r.state.stage.tries(), func() error {
 		l := r.held.Lease()
 		r.seq++
 		cmd := provider.Command{CallID: fmt.Sprintf("%s-%d", l.ID, r.seq), Script: script, Timeout: min(limit, time.Until(l.Expires)-execMargin, provider.MaxExecTimeout)}
@@ -201,52 +196,43 @@ func transient(err error) bool {
 // job runs one task from the create request to the reviewed patch.
 func (r *run) job(ctx context.Context, t Task, size provider.Size, ttl time.Duration, attempt int) Result {
 	defer r.e.letGo(ctx, r.held)
-	started := false
 	err := r.create(ctx, size, ttl, attempt)
 	if err == nil {
+		r.enter(stagePreparing)
 		err = r.prepare(ctx, t)
 	}
 	if err == nil {
-		started, err = r.launch(ctx, t)
+		err = r.launch(ctx, t)
 	}
 	if err != nil {
 		r.fail(ctx, err)
 	}
-	if started && r.outcome != lease.OutcomeLost {
+	if r.state.collects() {
 		r.collect(ctx)
 	}
 	canceled := ctx.Err() != nil || r.canceled()
 	r.finish(ctx)
-	return Result{Lease: r.held.Lease(), Err: err, started: started, retry: !started && err != nil && !canceled && retryStart(err) && !r.held.Lease().Debt()}
+	return Result{Lease: r.held.Lease(), Err: err, started: r.state.started, again: r.state.retry(err, canceled, r.held.Lease().Debt())}
 }
 
 // launch starts the job and follows it. From the phase "running" on the job may
 // have run, so nobody retries by default.
-func (r *run) launch(ctx context.Context, t Task) (started bool, err error) {
+func (r *run) launch(ctx context.Context, t Task) error {
 	if err := r.halted(ctx); err != nil {
-		return false, err
+		return err
 	}
 	if err := r.held.Apply(lease.JobBegins{MaxLog: t.Job.MaxLog}); err != nil {
-		return false, err
+		return err
 	}
 	if err := r.halted(ctx); err != nil { // the marker may have come during the write
-		return false, err
+		return err
 	}
+	r.enter(stageStarting)
 	if err := r.guest.Start(ctx); err != nil {
-		return true, err
+		return err
 	}
 	r.e.emit("started", r.held.Lease(), "")
-	return true, r.follow(ctx, time.Now().Add(t.Job.Timeout+90*time.Second))
-}
-
-// retryStart reports whether another try can go better, on this account later
-// or on another profile now.
-func retryStart(err error) bool {
-	switch provider.AsFault(err).Kind {
-	case provider.FaultTerminal, provider.FaultGone, provider.FaultInactive:
-		return false
-	}
-	return true
+	return r.follow(ctx, time.Now().Add(t.Job.Timeout+90*time.Second))
 }
 
 // fail turns an error into an outcome.
@@ -409,7 +395,7 @@ func (r *run) abandon() error {
 	if open, _ := r.e.store.Owes(r.held.Lease().ID); open { // so it had a sandbox after all
 		return errOwed
 	}
-	return r.held.Apply(lease.NothingCreated{Work: r.work()})
+	return r.held.Apply(lease.NothingCreated{Work: r.state.work})
 }
 
 // prepare probes the sandbox and uploads the source and the job.
@@ -478,26 +464,19 @@ func (r *run) follow(ctx context.Context, hang time.Time) error {
 	}
 	defer log.Close()
 	noted, pause := time.Now(), time.Second
-	r.tries = 1 // this loop repeats by itself, and looks for a cancel in between
+	r.enter(stageFollowing)
 	defer func() {
-		r.tries = execTries
 		r.logLines(nil)
 		_ = r.held.Note(false, func(l *lease.Lease) { l.LogOffset = offset }) // the file is the truth
 	}()
 	for {
-		switch {
-		case r.halted(ctx) != nil:
-			r.stop(ctx, lease.OutcomeCanceled, "canceled")
+		w := watch{halted: r.halted(ctx) != nil, left: time.Until(l.Expires), overdue: time.Now().After(hang), quiet: time.Until(r.quiet)}
+		switch next, work := w.next(); next {
+		case followStop:
+			r.stop(ctx, work)
 			return nil
-		case time.Until(l.Expires) < workMargin:
-			r.stop(ctx, lease.OutcomeExpired, "the job used up its ttl")
-			return nil
-		case time.Now().After(hang):
-			r.stop(ctx, lease.OutcomeInfraFailed, "the job wrapper ignored its own timeout")
-			return nil
-		}
-		if d := time.Until(r.quiet); d > 0 {
-			_ = sleep(ctx, min(d, time.Second)) // the top of the loop sees the end of ctx
+		case followWait:
+			_ = sleep(ctx, min(w.quiet, time.Second)) // the top of the loop sees the end of ctx
 			continue
 		}
 		res, err := r.guest.Poll(ctx, offset)
@@ -519,19 +498,17 @@ func (r *run) follow(ctx context.Context, hang time.Time) error {
 		}
 		offset += int64(len(res.Output))
 		r.logLines(res.Output)
-		switch {
-		case res.Lost:
+		switch next, work := heard(res, offset); next {
+		case followLost:
 			return &provider.Fault{Kind: provider.FaultTerminal, Op: "exec", Code: "wrapper_lost", Err: errors.New("the job wrapper died, maybe the sandbox ran out of memory")}
-		case offset < res.Size: // more is waiting
-		case res.Done:
-			r.exited(res)
+		case followMore:
+			continue
+		case followEnded:
+			r.state = r.state.ended(work)
 			return nil
-		case res.Dropped > 0:
-			r.stop(ctx, lease.OutcomeLogOverflow, overflow)
+		case followStop:
+			r.stop(ctx, work)
 			return nil
-		}
-		if offset < res.Size {
-			continue // more is waiting
 		}
 		if len(res.Output) > 0 {
 			pause = time.Second
@@ -543,21 +520,6 @@ func (r *run) follow(ctx context.Context, hang time.Time) error {
 			_ = r.held.Note(false, func(l *lease.Lease) { l.LogOffset = offset })
 		}
 		_ = sleep(ctx, pause) // the top of the loop sees the end of ctx
-	}
-}
-
-const overflow = "the log went over its limit, the rest was cut"
-
-// exited reads the end of a job out of res.
-func (r *run) exited(res guest.PollResult) {
-	r.exit = &res.Exit
-	switch {
-	case res.Dropped > 0:
-		r.end(lease.OutcomeLogOverflow, "%s (%d bytes)", overflow, res.Dropped)
-	case res.Exit != 0:
-		r.end(lease.OutcomeJobFailed, "exit %d", res.Exit)
-	default:
-		r.end(lease.OutcomeOK, "")
 	}
 }
 
@@ -574,9 +536,9 @@ func (r *run) logLines(b []byte) {
 	}
 }
 
-func (r *run) stop(ctx context.Context, o lease.Outcome, text string) {
-	r.end(o, "%s", text)
-	r.closing = true
+func (r *run) stop(ctx context.Context, why lease.Work) {
+	r.state = r.state.ended(why)
+	r.enter(stageStopping)
 	ctx, cancel := detached(ctx, r.abort, 30*time.Second)
 	defer cancel()
 	if err := r.guest.Stop(ctx); err != nil {
@@ -586,9 +548,9 @@ func (r *run) stop(ctx context.Context, o lease.Outcome, text string) {
 
 // collect brings the patch and the reports home while the sandbox still lives.
 func (r *run) collect(ctx context.Context) {
-	r.closing = true
+	r.enter(stageCollecting)
 	l := r.held.Lease()
-	if l.NoPatch && len(l.Reports) == 0 || r.noSave && r.outcome == lease.OutcomeCanceled || time.Until(l.Expires) < collectMargin {
+	if l.NoPatch && len(l.Reports) == 0 || r.noSave && r.state.work.Outcome == lease.OutcomeCanceled || time.Until(l.Expires) < collectMargin {
 		return
 	}
 	limit := time.Until(l.Expires) - execMargin
@@ -603,7 +565,7 @@ func (r *run) collect(ctx context.Context) {
 	}
 	if l.Phase == lease.Running {
 		// A crash from here on must not forget how the work ended.
-		if err := r.held.Apply(lease.JobEnds{Work: r.work()}); err != nil {
+		if err := r.held.Apply(lease.JobEnds{Work: r.state.work}); err != nil {
 			r.end(lease.OutcomeInfraFailed, "%v", err)
 			return
 		}
@@ -617,10 +579,6 @@ func (r *run) collect(ctx context.Context) {
 		r.end(lease.OutcomeInfraFailed, "collect: %v", err)
 		r.e.emit("warning", l, "collect: %v", err) // the outcome may already say more
 	}
-}
-
-func (r *run) work() lease.Work {
-	return lease.Work{Outcome: r.outcome, Exit: r.exit, Detail: r.detail}
 }
 
 // patchError is a patch problem that the job caused.
@@ -719,7 +677,7 @@ func (r *run) report(ctx context.Context, l lease.Lease, size int64) error {
 // finish deletes the sandbox first and reviews the patch after, so nobody pays
 // for a machine that waits for a review.
 func (r *run) finish(ctx context.Context) {
-	r.closing = true
+	r.enter(stageDeleting)
 	if l := r.held.Lease(); l.RemoteID != "" && !l.Phase.Terminal() {
 		clean, cancel := detached(ctx, r.abort, cleanupLimit+confirmLimit)
 		switch err := r.clean(clean); {
@@ -731,11 +689,13 @@ func (r *run) finish(ctx context.Context) {
 		cancel()
 		r.e.gate.free(ctx, r.held)
 	} else if !l.Phase.Terminal() || l.Outcome == lease.OutcomeNone { // else it's final, unless a review changes it
-		if err := r.held.Apply(lease.OutcomeKnown{Work: r.work()}); err != nil {
+		if err := r.held.Apply(lease.OutcomeKnown{Work: r.state.work}); err != nil {
 			r.e.emit("warning", l, "%v", err)
 		}
 	}
+	r.enter(stageReviewing)
 	r.review(ctx)
+	r.enter(stageDone)
 	r.e.emit("finished", r.held.Lease(), "%s", r.held.Lease().Detail)
 }
 
@@ -749,13 +709,13 @@ func (r *run) clean(ctx context.Context) error {
 		}
 		seen, err := r.e.vet(ctx, r.p.Provider, r.held.Lease(), tries)
 		if err != nil && (r.claim != ours || errors.Is(err, errForeign)) {
-			return errors.Join(err, r.held.Apply(lease.OutcomeKnown{Work: r.work()}))
+			return errors.Join(err, r.held.Apply(lease.OutcomeKnown{Work: r.state.work}))
 		}
 		if err == nil {
 			r.claim = seen
 		}
 	}
-	return r.e.remove(ctx, r.held, r.p.Provider, r.claim, r.work())
+	return r.e.remove(ctx, r.held, r.p.Provider, r.claim, r.state.work)
 }
 
 // review judges the patch offline. It never touches the user's repo.
@@ -778,11 +738,9 @@ func (r *run) review(ctx context.Context) {
 		r.e.emit("warning", l, "review: %v", err)
 		v.Level = "" // no verdict: collect can review again
 	}
-	unreviewed := err != nil && r.outcome == lease.OutcomeOK
-	if v.Level == patch.Reject || err != nil {
-		r.end(lease.OutcomePatchRejected, "the patch didn't pass the review")
-	}
-	if err := r.held.Apply(lease.ReviewEnds{Verdict: v.Level, Outcome: r.outcome, Detail: r.detail, Unreviewed: unreviewed}); err != nil {
+	var end lease.ReviewEnds
+	r.state, end = r.state.reviewed(v.Level)
+	if err := r.held.Apply(end); err != nil {
 		r.e.emit("warning", l, "%v", err)
 	}
 	if r.e.patchDir != "" && l.PatchBytes > 0 && err == nil {

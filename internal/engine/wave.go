@@ -58,7 +58,7 @@ func (e *Engine) Wave(ctx context.Context, w WaveSpec) ([]Result, error) {
 		wg.Go(func() {
 			for t := range queue {
 				res := e.attempt(ctx, w, profiles, t, upload)
-				again := res.retry || w.RetryAfterStart && res.started && retryLate(res)
+				again := res.again == retryFree || res.again == retryWanted && w.RetryAfterStart
 				if again && t.attempt < max(w.MaxAttempts, 1) && ctx.Err() == nil && !e.store.WaveCanceled(w.Source.Wave) {
 					e.emit("retry", res.Lease, "attempt %d of %d", t.attempt+1, w.MaxAttempts)
 					queue <- ticket{t.index, t.attempt + 1}
@@ -76,12 +76,6 @@ func (e *Engine) Wave(ctx context.Context, w WaveSpec) ([]Result, error) {
 	}
 	wg.Wait()
 	return results, nil
-}
-
-// retryLate covers the opt-in retry after the start. Only a lost sandbox
-// counts, and only when it is surely gone. An exit code is a result.
-func retryLate(r Result) bool {
-	return !r.Lease.Debt() && (r.Lease.Outcome == lease.OutcomeLost || r.Lease.Outcome == lease.OutcomeInfraFailed)
 }
 
 func (e *Engine) attempt(ctx context.Context, w WaveSpec, profiles []Profile, t ticket, upload chan struct{}) Result {
@@ -130,7 +124,7 @@ func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, 
 	defer e.letGo(ctx, held)
 	l := held.Lease()
 	r := newRun(e, held, Profile{}, src)
-	r.abort, r.outcome, r.exit, r.detail, r.seq = abort, l.Outcome, l.Exit, l.Detail, time.Now().UnixMilli()
+	r.abort, r.state, r.seq = abort, resumed(l), time.Now().UnixMilli()
 	if !l.Phase.Terminal() && l.Phase != lease.Reserved {
 		found := false
 		for _, p := range e.profiles {
@@ -154,39 +148,34 @@ func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, 
 			}
 		}
 	}
-	if l.Phase.Terminal() && l.Unreviewed {
-		r.outcome, r.detail = lease.OutcomeOK, "" // only the review is missing
+	if why := stoppedAt(l.Phase); why != "" {
+		r.end(lease.OutcomeInfraFailed, "%s", why)
 	}
 	var err error
-	switch l.Phase {
-	case lease.Reserved:
-		r.end(lease.OutcomeInfraFailed, "the controller stopped before the create request")
+	switch {
+	case l.Phase == lease.Reserved:
 		err = r.abandon()
-	case lease.Creating:
-		if l.RemoteID == "" {
-			err = r.settle(ctx, &provider.Fault{Kind: provider.FaultRetryable, Op: "create", Code: "controller_died"})
-			if r.held.Lease().Debt() && r.held.Lease().RemoteID == "" {
-				return Result{Lease: r.held.Lease(), Err: err}, nil
-			}
+	case l.Phase == lease.Creating && l.RemoteID == "":
+		err = r.settle(ctx, &provider.Fault{Kind: provider.FaultRetryable, Op: "create", Code: "controller_died"})
+		if r.held.Lease().Debt() && r.held.Lease().RemoteID == "" {
+			return Result{Lease: r.held.Lease(), Err: err}, nil
 		}
-		r.end(lease.OutcomeInfraFailed, "the controller stopped during the create request")
-	case lease.Ready:
-		r.end(lease.OutcomeInfraFailed, "the controller stopped before the job started")
-	case lease.Running, lease.Collecting:
+	case r.state.started:
 		r.resume(ctx, l)
 	}
 	r.finish(ctx)
 	return Result{Lease: r.held.Lease(), Err: err}, nil
 }
 
+// resume goes on with a job that may have run, or brings home what is left of it.
 func (r *run) resume(ctx context.Context, l lease.Lease) {
 	r.guest = guest.New(r.exec, l.WorkDir, l.GuestUser)
 	switch {
-	case l.Phase == lease.Running && r.halted(ctx) != nil:
-		r.stop(ctx, lease.OutcomeCanceled, "canceled") // it may run or not, but nothing starts now
-	case l.Phase == lease.Running:
-		r.outcome = lease.OutcomeNone
-		// The start may never have happened. Starting twice is safe.
+	case r.state.stage == stageStarting && r.halted(ctx) != nil:
+		_, why := watch{halted: true}.next()
+		r.stop(ctx, why) // it may run or not, but nothing starts now
+	case r.state.stage == stageStarting:
+		r.state = r.state.repeated()
 		err := r.guest.Start(ctx)
 		if err == nil {
 			err = r.follow(ctx, l.Expires)
@@ -194,15 +183,15 @@ func (r *run) resume(ctx context.Context, l lease.Lease) {
 		if err != nil {
 			r.fail(ctx, err)
 		}
-	case r.outcome != lease.OutcomeNone: // the lease remembers how the work ended
+	case r.state.work.Outcome != lease.OutcomeNone: // the lease remembers how the work ended
 	default:
 		if res, err := r.guest.Poll(ctx, l.LogOffset); err != nil || !res.Done {
 			r.end(lease.OutcomeInfraFailed, "the exit code of the job is unknown")
 		} else {
-			r.exited(res)
+			r.state = r.state.ended(workOf(res))
 		}
 	}
-	if r.outcome != lease.OutcomeLost {
+	if r.state.collects() {
 		r.collect(ctx)
 	}
 }

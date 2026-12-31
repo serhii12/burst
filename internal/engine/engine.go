@@ -216,7 +216,7 @@ type Result struct {
 	Err   error // why the task has no work result
 
 	started bool // the job may have run
-	retry   bool // a definite failure before the start
+	again   retryClass
 }
 
 // Debt reports whether a sandbox may still exist, because of this task or because
