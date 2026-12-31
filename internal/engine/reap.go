@@ -46,7 +46,7 @@ type ReapAccount struct {
 	Pending int        `json:"pending"` // asked for or due, but not confirmed
 	Failed  int        `json:"failed"`
 	Alerts  int        `json:"alerts"`
-	Debt    int        `json:"debt,omitempty"` // open leases and receipts whose sandbox isn't theirs any more
+	Debt    int        `json:"debt,omitempty"` // open leases and deletions that only an alert tells of
 	ListOK  bool       `json:"list_ok"`
 	Errors  []string   `json:"errors,omitempty"`
 	Items   []ReapItem `json:"items,omitempty"`
@@ -86,7 +86,7 @@ type sweep struct {
 	damaged  bool            // there are receipts that nobody can read
 	open     []lease.Receipt // deletions of earlier sweeps that nobody has asked about yet
 	queue    []*removal
-	leased   []string      // sandboxes that only the leases tell of, in a sweep that settles none
+	leased   []string      // hidden sandboxes of leases that this sweep leaves alone
 	patience time.Duration // for an account lock that another process holds
 }
 
@@ -245,6 +245,8 @@ func (s *sweep) remote(ctx context.Context) {
 			s.seen.see(sb)
 		case sb.Phase != provider.PhaseGone:
 			s.distrust(sb.ID, sb.RawLabels[provider.LabelLease], "unverified", rowUnproven)
+		case sb.RawLabels[provider.LabelLease] != "": // provider.Find counts it as a sandbox of the lease too
+			s.seen.witness(sb.RawLabels[provider.LabelLease], sb.ID)
 		}
 	}
 	for _, id := range s.seen.order {
@@ -261,6 +263,10 @@ func (s *sweep) remote(ctx context.Context) {
 			for _, sb := range rows {
 				if len(rows) > 1 || sb.Phase != provider.PhaseGone {
 					s.distrust(sb.ID, id, "duplicate_lease", copyKnown)
+				}
+				if sb.Phase == provider.PhaseRemoving && sb.ID != "" { // the alert ends with the row, the sandbox may not
+					s.remember(sb)
+					s.out.Debt++
 				}
 			}
 		}
@@ -488,31 +494,46 @@ func (s *sweep) local(ctx context.Context) {
 		s.error(err)
 	}
 	for _, l := range leases {
-		row := s.seen.leases[l.ID]
-		if l.Account != s.key || l.Phase.Terminal() || row == scanUnique || row == scanTainted || s.seen.isBanned(l.RemoteID) {
-			continue // a banned sandbox is still there, whatever its labels say
+		if l.Account == s.key && !l.Phase.Terminal() && !s.settles(ctx, l) {
+			s.mention(l)
 		}
-		held, ok, err := s.e.store.TryAcquire(l.ID)
-		if err != nil {
-			s.error(err)
-			continue
-		}
-		if !ok || s.close(ctx, held) {
-			continue
-		}
-		s.release(ctx, held)
 	}
 }
 
-// recall collects the hidden sandboxes that the leases on this machine tell of. A stateless
-// sweep only asks whose they are. It settles none of them.
+// settles takes a lease that no row has shown. It reports whether the queue has it now.
+func (s *sweep) settles(ctx context.Context, l lease.Lease) bool {
+	if row := s.seen.leases[l.ID]; row == scanUnique || row == scanTainted || s.seen.isBanned(l.RemoteID) {
+		return false // a banned sandbox is still there, whatever its labels say
+	}
+	held, ok, err := s.e.store.TryAcquire(l.ID)
+	switch {
+	case err != nil:
+		s.error(err)
+		return false
+	case !ok:
+		return false
+	case s.close(ctx, held):
+		return true
+	}
+	s.release(ctx, held)
+	return false
+}
+
+// recall mentions what the leases on this machine tell of. A stateless sweep settles none.
 func (s *sweep) recall() {
 	leases, _ := s.e.store.List() // one that can't be read tells nothing
 	for _, l := range leases {
-		_, listed := s.seen.owner[l.RemoteID]
-		if l.Account == s.key && !l.Phase.Terminal() && l.RemoteID != "" && !listed && !s.seen.isBanned(l.RemoteID) {
-			s.leased = append(s.leased, l.RemoteID)
+		if l.Account == s.key && !l.Phase.Terminal() {
+			s.mention(l)
 		}
+	}
+}
+
+// mention notes the hidden sandbox of a lease that this sweep leaves alone. It may carry the
+// labels of a due one, so the sweep has to ask whose it is before the first request.
+func (s *sweep) mention(l lease.Lease) {
+	if _, listed := s.seen.owner[l.RemoteID]; l.RemoteID != "" && !listed && !s.seen.isBanned(l.RemoteID) {
+		s.leased = append(s.leased, l.RemoteID)
 	}
 }
 

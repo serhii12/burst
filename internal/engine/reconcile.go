@@ -110,7 +110,7 @@ type census struct {
 	order    []string                      // of the leases in signed
 	owner    map[string]string             // remote ID of each unique row to the lease in its labels
 	banned   map[string]struct{}           // remote IDs that nobody may touch
-	carriers map[string][]string           // remote IDs that ever proved a lease, by lease: rows, receipts and answers
+	carriers map[string][]string           // remote IDs that ever counted for a lease, by lease: rows, receipts and answers
 }
 
 func newCensus() census {
@@ -144,7 +144,8 @@ func (c *census) isBanned(id string) bool {
 	return banned
 }
 
-// witness notes a sandbox that has carried the proof of a lease, in whatever phase.
+// witness notes a sandbox that has carried the proof of a lease, in whatever phase, or that
+// only named it and is gone.
 func (c *census) witness(leaseID, id string) {
 	if !slices.Contains(c.carriers[leaseID], id) {
 		c.carriers[leaseID] = append(c.carriers[leaseID], id)

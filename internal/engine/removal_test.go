@@ -1732,3 +1732,191 @@ func TestTheDiskMayComeBackDuringADelete(t *testing.T) {
 		}
 	})
 }
+
+// TestARemovalNextToATwinKeepsItsReceipt: the proven sandbox is on its way out, and a row without
+// a proof names its lease too. Later the cloud hides both, and the sandbox still lives.
+func TestARemovalNextToATwinKeepsItsReceipt(t *testing.T) {
+	for _, stateless := range []bool{false, true} {
+		for _, stays := range []bool{false, true} { // the twin stays in the list
+			t.Run(fmt.Sprintf("stateless=%v/stays=%v", stateless, stays), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := newFoggy()
+					l := newLab(t, profile("one", f))
+					dead := l.halt(lease.Running)
+					if err := l.store.Disk().RemoveAll(l.store.Path(dead.ID)); err != nil { // another host has the lease
+						t.Fatal(err)
+					}
+					f.Edit(dead.RemoteID, func(sb *provider.Sandbox) { sb.Phase = provider.PhaseRemoving })
+					f.Add(provider.Sandbox{ID: "twin", Phase: provider.PhaseReady, RawLabels: map[string]string{provider.LabelPool: l.pool, provider.LabelLease: dead.ID}})
+					check := func(when string) {
+						t.Helper()
+						rep := l.sweep(f, stateless)
+						if open, err := l.store.Receipts(); err != nil || rep.ExitCode() != ExitDebt || len(f.asks) != 0 || len(open) != 1 || open[0].RemoteID != dead.RemoteID || open[0].Lease != dead.ID {
+							t.Errorf("%s: exit %d, requests %v, open %+v, %+v %v", when, rep.ExitCode(), f.asks, open, rep.Accounts, err)
+						}
+					}
+					check("listed")
+					check("listed again")
+					f.hidden[dead.RemoteID] = true
+					if !stays {
+						f.Vanish("twin")
+					}
+					check("hidden")
+					f.Vanish(dead.RemoteID)
+					f.Vanish("twin")
+					rep := l.sweep(f, stateless)
+					if open, err := l.store.Receipts(); err != nil || rep.ExitCode() != ExitOK || len(open) != 0 {
+						t.Errorf("gone: exit %d, open %+v, %+v %v", rep.ExitCode(), open, rep.Accounts, err)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestAGoneTwinWithoutAProofCountsToo: a row names the lease of a due sandbox, has no proof, and
+// its own sandbox is gone. provider.Find refuses such a pair, so the reaper must too.
+func TestAGoneTwinWithoutAProofCountsToo(t *testing.T) {
+	for _, id := range []string{"aaa", "zzz"} { // listed before and after the proven one
+		for _, hidden := range []bool{false, true} { // the proven one
+			for _, stateless := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/hidden=%v/stateless=%v", id, hidden, stateless), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						f := newFoggy()
+						l := newLab(t, profile("one", f))
+						dead := l.halt(lease.Running)
+						if f.hidden[dead.RemoteID] = hidden; hidden && stateless {
+							l.keep(f.Key, dead.RemoteID, dead.ID, "")
+						}
+						f.Add(provider.Sandbox{ID: id, Phase: provider.PhaseGone, RawLabels: map[string]string{provider.LabelPool: l.pool, provider.LabelLease: dead.ID}})
+						time.Sleep(48 * time.Minute)
+						for range 2 {
+							if rep := l.sweep(f, stateless); len(f.asks) != 0 || rep.ExitCode() != ExitDebt || !slices.Equal(reasons(rep), []string{"alert:duplicate_lease"}) || l.only().Phase != lease.Running {
+								t.Errorf("exit %d, requests %v, lease %s, %+v", rep.ExitCode(), f.asks, l.only().Phase, rep.Accounts)
+							}
+						}
+						f.Vanish(id)
+						if rep := l.sweep(f, stateless); rep.ExitCode() != ExitOK || len(f.IDs()) != 0 {
+							t.Errorf("alone again: exit %d, left %v, %+v", rep.ExitCode(), f.IDs(), rep.Accounts)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// TestAGoneRowOfItsOwnClosesALease: the cloud drops the proof from the row of a sandbox that has
+// ended. That is no twin, so the lease must still get its end.
+func TestAGoneRowOfItsOwnClosesALease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFoggy()
+		l := newLab(t, profile("one", f))
+		dead := l.halt(lease.Running)
+		f.Edit(dead.RemoteID, func(sb *provider.Sandbox) {
+			sb.Phase, sb.Owner = provider.PhaseGone, provider.Owner{}
+			sb.RawLabels = map[string]string{provider.LabelPool: l.pool, provider.LabelLease: dead.ID}
+		})
+		if rep := l.sweep(f, false); rep.ExitCode() != ExitOK || !slices.Equal(reasons(rep), []string{"close:gone"}) || l.only().Phase != lease.Deleted {
+			t.Errorf("exit %d, lease %s, %+v", rep.ExitCode(), l.only().Phase, rep.Accounts)
+		}
+	})
+}
+
+// TestALeaseLeftAloneStillTellsOfACopy: the sweep can't settle the lease of the hidden copy, as a
+// process holds it or the scan shows a twin of it. A look at the copy must come first anyway.
+func TestALeaseLeftAloneStillTellsOfACopy(t *testing.T) {
+	for _, busy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("busy=%v", busy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l, f, first, second := twoOfOneLease(t, "lease")
+				if busy {
+					if _, ok, err := l.store.TryAcquire(second.ID); !ok || err != nil {
+						t.Fatal(ok, err)
+					}
+				} else {
+					owner, err := providertest.TestKeyring(t).Sign(provider.Owner{Provider: f.Key.Provider, AccountID: f.Key.AccountID, Pool: l.pool, Lease: second.ID, Expires: second.Expires})
+					if err != nil {
+						t.Fatal(err)
+					}
+					f.Add(provider.Sandbox{ID: "twin", Phase: provider.PhaseReady, RawLabels: owner.Labels(), Owner: owner})
+				}
+				for i := range 2 {
+					clear(f.glances)
+					rep := l.sweep(f, false)
+					if len(f.asks) != 0 || f.glances[second.RemoteID] != 1 || rep.ExitCode() != ExitDebt || !slices.Contains(reasons(rep), "alert:duplicate_lease") || !slices.Contains(f.IDs(), first.RemoteID) {
+						t.Errorf("sweep %d: exit %d, requests %v, glances %v, left %v, %+v", i+1, rep.ExitCode(), f.asks, f.glances, f.IDs(), rep.Accounts)
+					}
+				}
+			})
+		})
+	}
+}
+
+// twice leaves two receipt files of an older version for one deletion.
+func (l *lab) twice(k provider.AccountKey, id, leaseID string) {
+	l.t.Helper()
+	dir, disk := filepath.Join(l.store.Dir(), "deletions"), l.store.Disk()
+	names := func() (out []string) {
+		files, err := disk.Entries(dir)
+		if err != nil {
+			l.t.Fatal(err)
+		}
+		for _, f := range files {
+			out = append(out, f.Name)
+		}
+		return out
+	}
+	other := provider.NewLeaseID() // it takes the first file, so the lease gets the second one
+	l.keep(k, id, other, "")
+	first := names()
+	time.Sleep(time.Second)
+	l.keep(k, id, leaseID, "")
+	raw, err := disk.ReadFile(filepath.Join(dir, first[0]))
+	if err == nil {
+		err = disk.WriteAtomic(filepath.Join(dir, first[0]), []byte(strings.Replace(string(raw), other, leaseID, 1)), 0o600, false)
+	}
+	if err != nil || len(first) != 1 || len(names()) != 2 {
+		l.t.Fatal(first, names(), err)
+	}
+}
+
+// TestTwoReceiptsOfOneDeletionAreOneDebt: they name the same sandbox and the same lease. One
+// request is enough, and a lease that never learned its sandbox can take it from them.
+func TestTwoReceiptsOfOneDeletionAreOneDebt(t *testing.T) {
+	const id = "vm0001"
+	for _, gone := range []bool{false, true} {
+		for _, at := range []lease.Phase{lease.Creating, lease.Abandoned} { // Abandoned: another host has the lease
+			t.Run(fmt.Sprintf("gone=%v/%s", gone, at), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := newFoggy()
+					l := newLab(t, profile("one", f))
+					dead := l.halt(lease.Creating)
+					l.twice(f.Key, id, dead.ID)
+					if at == lease.Abandoned {
+						if err := l.store.Disk().RemoveAll(l.store.Path(dead.ID)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					f.hidden[id] = true
+					want := 1
+					if gone {
+						f.Vanish(id)
+						want = 0
+					}
+					time.Sleep(48 * time.Minute)
+					rep := l.sweep(f, false)
+					files, err := l.store.Disk().Entries(filepath.Join(l.store.Dir(), "deletions"))
+					if err != nil || rep.ExitCode() != ExitOK || f.asks[id] != want || len(rep.Accounts[0].Items) != 1 || len(files) != 0 || len(f.IDs()) != 0 {
+						t.Errorf("exit %d, requests %v, left %v, %d files, %+v %v", rep.ExitCode(), f.asks, f.IDs(), len(files), rep.Accounts, err)
+					}
+					if at == lease.Creating {
+						if ls := l.only(); ls.Phase != lease.Deleted || ls.RemoteID != id {
+							t.Errorf("%+v", ls)
+						}
+					}
+				})
+			})
+		}
+	}
+}

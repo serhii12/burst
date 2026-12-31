@@ -1,6 +1,7 @@
 package lease
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -126,6 +127,25 @@ func (s *Store) Receipts() ([]Receipt, error) {
 		}
 		out = append(out, r)
 	}
-	slices.SortStableFunc(out, func(a, b Receipt) int { return a.Asked.Compare(b.Asked) })
-	return out, errors.Join(errs...)
+	slices.SortStableFunc(out, func(a, b Receipt) int {
+		return cmp.Or(a.Asked.Compare(b.Asked), a.Looked.Compare(b.Looked))
+	})
+	return merged(out), errors.Join(errs...)
+}
+
+// merged leaves the last word about each sandbox and lease, because older versions could leave
+// two. A receipt without a lease belongs to any other one of its sandbox.
+func merged(rs []Receipt) []Receipt {
+	var out []Receipt
+	for _, r := range rs {
+		i := slices.IndexFunc(out, func(o Receipt) bool {
+			return o.Account == r.Account && o.RemoteID == r.RemoteID && (o.Lease == r.Lease || o.Lease == "" || r.Lease == "")
+		})
+		if i >= 0 {
+			r.Lease = cmp.Or(r.Lease, out[i].Lease)
+			out = slices.Delete(out, i, i+1)
+		}
+		out = append(out, r)
+	}
+	return out
 }

@@ -866,3 +866,41 @@ func TestTwoLeasesClaimOneSandbox(t *testing.T) {
 	}
 	want("nobody is left")
 }
+
+// TestTwoFilesOfOneDeletionAreOneReceipt: an older version could leave both. The last word
+// counts, the end removes both, and the receipt of another lease stays.
+func TestTwoFilesOfOneDeletionAreOneReceipt(t *testing.T) {
+	for name, tt := range map[string]struct{ first, second string }{
+		"the same lease": {"l1", "l1"}, "the first without a lease": {"", "l1"},
+	} {
+		s := open(t)
+		old := Receipt{Account: newLease("").Account, RemoteID: "vm", DeleteOp: "op1", Lease: tt.first, Asked: time.Now().UTC().Round(0)}
+		last, other := old, old
+		last.Lease, last.DeleteOp, last.Asked = tt.second, "", old.Asked.Add(time.Second)
+		other.Lease, other.Asked = "l2", old.Asked.Add(time.Minute)
+		write := func(file string, r Receipt) {
+			t.Helper()
+			raw, err := json.Marshal(r)
+			if err := errors.Join(err, s.disk.WriteAtomic(file, raw, 0o600, false)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(s.receiptFile(old), old)
+		write(s.rivalFile(last), last)
+		if got, err := s.Receipts(); err != nil || !slices.Equal(got, []Receipt{last}) {
+			t.Errorf("%s: %+v %v", name, got, err)
+		}
+		if err := s.KeepReceipt(other); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Receipts(); err != nil || !slices.Equal(got, []Receipt{last, other}) {
+			t.Errorf("%s, next to another lease: %+v %v", name, got, err)
+		}
+		if err := s.DropReceipt(last); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Receipts(); err != nil || !slices.Equal(got, []Receipt{other}) {
+			t.Errorf("%s, after the end: %+v %v", name, got, err)
+		}
+	}
+}
