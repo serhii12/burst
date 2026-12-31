@@ -344,10 +344,14 @@ func fix(cloud string, err error) string {
 		text, page = "Look at the bill: ", map[string]string{
 			"heaven": "https://heaven.dev/docs/spending", "boat": "https://boat.dev/dashboard", "instabox": "https://dashboard.instabox.sh/card", "agent37": "https://www.agent37.com/dashboard/cloud/billing"}
 	}
-	if page[cloud] == "" || strings.Contains(err.Error(), page[cloud]) {
+	where := page[cloud]
+	if where == "" {
+		text, where = experimentalFix(cloud, provider.AsFault(err).Kind)
+	}
+	if where == "" || strings.Contains(err.Error(), where) {
 		return ""
 	}
-	return text + page[cloud]
+	return text + where
 }
 
 // sweeps proves that each key of a reaper can list. A scan that deletes nothing
@@ -424,14 +428,20 @@ func (v *visit) leases(s *lease.Store) {
 // clocks compares this clock with the one of each cloud. A wrong clock would sign
 // a wrong expiry, and a reaper on another host would act on it.
 func (v *visit) clocks(ctx context.Context, rd ready) {
-	seen := map[string]bool{"fake": true}
+	own := map[provider.AccountKey]string{}
+	for _, a := range rd.c.Accounts {
+		own[provider.AccountKey{Provider: a.Provider, AccountID: a.AccountID}] = a.BaseURL
+	}
+	type clock struct{ cloud, baseURL string }
+	seen := map[clock]bool{{cloud: "fake"}: true}
 	for _, p := range rd.names {
-		name := p.Provider.Traits().Provider
-		if seen[name] {
+		k := p.Provider.Traits().Account
+		name, base := k.Provider, own[k]
+		if seen[clock{name, base}] {
 			continue
 		}
-		seen[name] = true
-		date, err := v.a.date(ctx, name)
+		seen[clock{name, base}] = true
+		date, err := v.a.date(ctx, name, base)
 		skew := time.Since(date).Round(time.Second)
 		switch {
 		case err != nil:
@@ -444,11 +454,18 @@ func (v *visit) clocks(ctx context.Context, rd ready) {
 	}
 }
 
-// cloudDate reads the Date header of the public site of a cloud. It sends no key.
-func cloudDate(ctx context.Context, cloud string) (time.Time, error) {
+// cloudDate reads the Date header of the public site of a cloud, or of the cluster at baseURL.
+// It sends no key.
+func cloudDate(ctx context.Context, cloud, baseURL string) (time.Time, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	host := map[string]string{"heaven": "https://heaven.dev", "boat": "https://boat.dev", "instabox": "https://api.instabox.sh", "agent37": "https://api.agent37.com"}[cloud]
+	if host == "" {
+		host = experimentalClockHost(cloud, baseURL)
+	}
+	if host == "" {
+		return time.Time{}, fmt.Errorf("no clock host for %s", cloud)
+	}
 	var h http.Header
 	resp, err := httpx.New(httpx.Options{UserAgent: "burst/" + Version}).Stream(ctx, httpx.Req{Method: http.MethodHead, Path: host + "/", NoAuth: true})
 	if se, ok := errors.AsType[*httpx.StatusError](err); ok {

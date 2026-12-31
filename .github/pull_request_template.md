@@ -13,7 +13,7 @@
 ## Checks
 
 - [ ] `gofmt -l .` is empty
-- [ ] `go vet ./...`, cross-OS Linux `go vet`, and `go vet -tags live ./...` pass
+- [ ] `go vet ./...`, cross-OS Linux `go vet`, `go vet -tags live ./...` and `go vet -tags experimental_adapters ./...` pass
 - [ ] `go test -race -count=1 ./...` passes (including `internal/archtest`)
 - [ ] `go list -m all` still has exactly one module (zero third-party deps)
 - [ ] There is a test that fails without this change

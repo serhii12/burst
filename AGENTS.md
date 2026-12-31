@@ -39,7 +39,8 @@ Think of the workflow defaults below as strong defaults — the maintainer's exp
 
 The most common defect here is fixing only the one provider, mode, or OS you tested.
 
-- **Provider changes:** when touching the `Provider` Seam, pagination, JSON decoding, fault mapping, or owner labels, check **all four Adapters** (`boat`, `heaven`, `instabox`, `agent37`), `fake`, `providertest.Conformance`, and `docs/providers.md`.
+- **Provider changes:** when touching the `Provider` Seam, pagination, JSON decoding, fault mapping, or owner labels, check **all four Adapters** (`boat`, `heaven`, `instabox`, `agent37`), the experimental one (`boxd`), `fake`, `providertest.Conformance`, and `docs/providers.md`.
+- **Experimental Adapters:** an Adapter that nobody has run live stays out of an ordinary build. Its package carries **no** build tag, so every `go test ./...` covers it. Only `internal/app/experimental_{on,off}.go` carry `experimental_adapters`, and `experimental_on.go` is the only file that imports such a package.
 - **Reaper & deletion changes:** verify both **Mode A** (local leases + `burst reap`) and **Mode B** (`burst reap --stateless` with write-ahead receipts), plus `burst collect` and `burst doctor`.
 - **CLI & contract changes:** check human output, `--json` NDJSON events, exit codes (`0/1/2/3/4/130`), and `README.md`.
 - **Cross-OS changes:** check both macOS (`darwin`) and Linux (`linux/amd64`, `linux/arm64`) — especially `flock`, atomic renames, permissions, and POSIX guest scripts.
@@ -93,14 +94,23 @@ go vet ./...
 GOOS=linux GOARCH=amd64 go vet ./...
 GOOS=linux GOARCH=arm64 go vet ./...
 go vet -tags live ./...
+go vet -tags experimental_adapters ./...
+GOOS=linux GOARCH=amd64 go vet -tags experimental_adapters ./...
+GOOS=linux GOARCH=arm64 go vet -tags experimental_adapters ./...
+go vet -tags live,experimental_adapters ./...
 go test -race -count=1 ./...
-CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/burst
-CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/burst
-CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -o /dev/null ./cmd/burst
-CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -o /dev/null ./cmd/burst
+go test -race -count=1 -tags experimental_adapters ./internal/app ./cmd/...
+! go list -deps ./cmd/burst | grep -Eq 'internal/provider/(boxd|e2b)$'
+go list -deps -tags experimental_adapters ./cmd/burst | grep -q 'internal/provider/boxd$'
+for tags in "" experimental_adapters; do
+  for t in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+    CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -tags="$tags" -o /dev/null ./cmd/burst
+  done
+done
 ```
 
 - When changing `internal/patch`, also run `go test -fuzz=FuzzInspect -fuzztime=30s ./internal/patch`.
+- When changing `wire.go` or `frame.go` of `internal/provider/boxd`, also run `FuzzParse` and `FuzzReply` there for 30s each. `testdata/api.proto` is the pinned vendor document. Its codec in `proto_test.go` may never share code with `wire.go`.
 
 ## Pull requests & commits
 

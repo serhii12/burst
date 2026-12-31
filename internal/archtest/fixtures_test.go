@@ -298,6 +298,7 @@ func TestEveryTargetGetsTypes(t *testing.T) {
 	want := map[string]string{
 		"x_darwin.go": "without a type", "x_linux.go": "without a type", "x_live.go": "without a type", "x_linux_live.go": "without a type",
 		"x_nocgo.go": "without a type", "x_nocgo_linux.go": "without a type",
+		"x_experimental.go": "without a type", "x_linux_experimental.go": "without a type", "x_live_experimental.go": "without a type", "x_linux_live_experimental.go": "without a type",
 		"x_plan9.go": "no target builds this file", "x_cgo.go": "no target builds this file",
 	}
 	for name := range want {
@@ -307,6 +308,15 @@ func TestEveryTargetGetsTypes(t *testing.T) {
 		}
 		if name == "x_linux_live.go" {
 			tag = "//go:build live && linux\n\n"
+		}
+		if strings.HasSuffix(name, "_experimental.go") {
+			tag = "//go:build experimental_adapters\n\n"
+		}
+		if strings.HasSuffix(name, "_live_experimental.go") {
+			tag = "//go:build live && experimental_adapters\n\n"
+		}
+		if strings.HasPrefix(name, "x_linux_") && strings.HasSuffix(name, "_experimental.go") {
+			tag = strings.Replace(tag, "\n", " && linux\n", 1)
 		}
 		if strings.HasPrefix(name, "x_nocgo") {
 			tag = "//go:build !cgo\n\n"
