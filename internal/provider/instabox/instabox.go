@@ -1,8 +1,3 @@
-// Package instabox is the Adapter for InstaBox v1.
-//
-// InstaBox is the only cloud here that deletes a machine at a wall-clock time
-// in any state. Everything else about it is asynchronous: each change returns
-// an operation, and a failed operation stays bound to its idempotency key.
 package instabox
 
 import (
@@ -31,34 +26,31 @@ const (
 	replyMax = 8 << 20
 )
 
-// Config is one InstaBox profile.
 type Config struct {
 	Account   provider.AccountKey
 	Key       func() string
 	Pacer     *httpx.Pacer
 	UserAgent string
-	Endpoint  string            // tests only
-	Transport http.RoundTripper // tests only
+	Endpoint  string
+	Transport http.RoundTripper
 
 	TemplateID     string
 	SnapshotID     string
-	AllowDomains   []string // with AllowCIDRs: restricts the network
+	AllowDomains   []string
 	AllowCIDRs     []string
-	Restricted     bool // no network at all unless something is allowed
+	Restricted     bool
 	MaxSourceBytes int64
-	Size           provider.Size // checked against the plan by Preflight
+	Size           provider.Size
 }
 
-// Adapter implements provider.Provider.
 type Adapter struct {
 	c        Config
 	http     *httpx.Client
-	alwaysOn atomic.Bool // the plan lets a machine run without automatic pause
+	alwaysOn atomic.Bool
 }
 
 var _ provider.Provider = (*Adapter)(nil)
 
-// New checks the config. It makes no request.
 func New(c Config) (*Adapter, error) {
 	if c.Account.Provider != name || c.Account.AccountID == "" || c.Key == nil {
 		return nil, errors.New("instabox: account or key is missing")
@@ -85,7 +77,6 @@ func New(c Config) (*Adapter, error) {
 	})}, nil
 }
 
-// Traits implements provider.Provider.
 func (a *Adapter) Traits() provider.Traits {
 	return provider.Traits{
 		Provider: name, Account: a.c.Account, MaxTTL: 23*time.Hour + 50*time.Minute,
@@ -105,7 +96,6 @@ func machineSpec(s provider.Size) (vcpus, mem int, ok bool) {
 	return 0, 0, false
 }
 
-// apiError is the error object of every reply.
 type apiError struct {
 	Code              string    `json:"code"`
 	Reason            string    `json:"reason"`
@@ -171,7 +161,6 @@ type org struct {
 	} `json:"allowedSpecs"`
 }
 
-// Preflight checks the workspace, its card, its plan and the machine size.
 func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	info := provider.AccountInfo{Account: a.c.Account}
 	var list struct {
@@ -212,7 +201,6 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	return info, nil
 }
 
-// entitled finds what would make each create fail.
 func (a *Adapter) entitled(o org) error {
 	switch {
 	case !o.DisabledAt.IsZero():
@@ -221,7 +209,7 @@ func (a *Adapter) entitled(o org) error {
 		return provider.Reject(provider.FaultFunds, name, "preflight", "the workspace needs a card, add one at https://dashboard.instabox.sh/card")
 	}
 	cpu, mem, ok := machineSpec(a.c.Size)
-	if !ok || a.c.SnapshotID != "" || len(o.AllowedSpecs) == 0 { // a snapshot brings its own size
+	if !ok || a.c.SnapshotID != "" || len(o.AllowedSpecs) == 0 {
 		return nil
 	}
 	for _, s := range o.AllowedSpecs {
@@ -238,7 +226,6 @@ type networkPolicy struct {
 	AllowCIDRs   []string `json:"allowCidrs,omitempty"`
 }
 
-// desiredNetwork is the policy of this profile, or nil when it restricts nothing.
 func (a *Adapter) desiredNetwork() *networkPolicy {
 	if !a.c.Restricted && len(a.c.AllowDomains)+len(a.c.AllowCIDRs) == 0 {
 		return nil
@@ -246,7 +233,6 @@ func (a *Adapter) desiredNetwork() *networkPolicy {
 	return &networkPolicy{Outbound: "restricted", AllowDomains: a.c.AllowDomains, AllowCIDRs: a.c.AllowCIDRs}
 }
 
-// distinct reports whether each entry of an allow list counts and is there only once.
 func distinct(entries []string) bool {
 	seen := map[string]bool{"": true}
 	for _, e := range entries {
@@ -258,13 +244,12 @@ func distinct(entries []string) bool {
 	return true
 }
 
-// sameEntries compares two allow lists in any order. The cloud publishes no rule about
-// equal spellings, so none is guessed.
+// The cloud publishes no rule about equal spellings, so none is guessed.
 func sameEntries(a, b []string) bool {
 	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
-// text reads a JSON string. encoding/json would take a null for an empty one.
+// encoding/json would take a null for an empty text.
 func text(raw json.RawMessage) (string, bool) {
 	var s *string
 	if json.Unmarshal(raw, &s) != nil || s == nil {
@@ -273,8 +258,6 @@ func text(raw json.RawMessage) (string, bool) {
 	return *s, true
 }
 
-// entries reads an allow list that the cloud may leave out. A null, as the list or in it,
-// says nothing clear.
 func entries(policy map[string]json.RawMessage, field string) ([]string, bool) {
 	raw, sent := policy[field]
 	if !sent {
@@ -295,8 +278,7 @@ func entries(policy map[string]json.RawMessage, field string) ([]string, bool) {
 	return out, distinct(out)
 }
 
-// checkIsolation returns why a ready machine may not run a job, or "". It reads the exact names,
-// because encoding/json ignores their case and a proof must not.
+// The names are read exactly, because encoding/json ignores their case and a proof must not.
 func (a *Adapter) checkIsolation(raw json.RawMessage) string {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil {
@@ -335,15 +317,14 @@ func (a *Adapter) checkIsolation(raw json.RawMessage) string {
 	return ""
 }
 
-// createRequest is the closed list of fields that burst may send. The isolation
-// fields have no omitempty, so they are always on the wire.
+// The isolation fields have no omitempty, so they are always on the wire.
 type createRequest struct {
 	Name                    string            `json:"name"`
 	OrgID                   string            `json:"orgId"`
 	TemplateID              string            `json:"templateId,omitempty"`
 	SnapshotID              string            `json:"snapshotId,omitempty"`
-	VCPUs                   int               `json:"vcpus,omitempty"`  // both unset with a snapshot,
-	MemMiB                  int               `json:"memMiB,omitempty"` // which has a fixed size
+	VCPUs                   int               `json:"vcpus,omitempty"`
+	MemMiB                  int               `json:"memMiB,omitempty"`
 	Metadata                map[string]string `json:"metadata"`
 	DeleteAfterSeconds      int64             `json:"deleteAfterSeconds"`
 	FailFast                bool              `json:"failFast"`
@@ -362,15 +343,12 @@ type operation struct {
 	Error     *apiError `json:"error"`
 }
 
-// about puts the machine that o names into ref. It refuses any other one than ref had.
 func (o operation) about(op string, ref provider.Ref) (provider.Ref, error) {
 	asked := ref.ID
 	ref.ID = o.MachineID
 	return ref, provider.Named(name, op, asked, o.MachineID)
 }
 
-// deletes puts the machine that o names into ref. It refuses o unless it is the deletion
-// asked of that very machine.
 func (o operation) deletes(asked string, ref provider.Ref) (provider.Ref, error) {
 	ref, err := o.about("delete", ref)
 	if err == nil {
@@ -379,7 +357,6 @@ func (o operation) deletes(asked string, ref provider.Ref) (provider.Ref, error)
 	return ref, err
 }
 
-// Create implements provider.Provider.
 func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observation, error) {
 	cpu, mem, ok := machineSpec(s.Size)
 	if !ok {
@@ -416,8 +393,8 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	return obs, nil
 }
 
-// failed maps an operation that ended badly. Its key replays the failure for
-// ever, so the caller must come back with a new one.
+// The key of a failed operation replays the failure for ever, so the caller must come back with a
+// new one.
 func (a *Adapter) failed(op string, o operation) *provider.Fault {
 	f := &provider.Fault{Kind: provider.FaultRetryable, Effect: provider.EffectRejected, Provider: name, Op: op, Code: "operation_failed"}
 	if o.Error != nil && o.Error.Code != "" {
@@ -430,8 +407,6 @@ func (a *Adapter) failed(op string, o operation) *provider.Fault {
 	return f
 }
 
-// operation reads one operation. Its error is about the reading, never about the
-// operation, so it doesn't carry the name of the change.
 func (a *Adapter) operation(ctx context.Context, id string, cleanup bool) (operation, error) {
 	var o operation
 	_, err := a.http.JSON(ctx, httpx.Req{Method: "GET", Path: "/v1/operations/" + url.PathEscape(id), Query: url.Values{"wait": {"5s"}}, Replay: true, Cleanup: cleanup, Strict: true}, &o, replyMax)
@@ -473,7 +448,6 @@ func (m machine) phase() provider.Phase {
 	return provider.PhaseUnknown
 }
 
-// Inspect implements provider.Provider.
 func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
 	obs := provider.Observation{Ref: ref}
 	if ref.DeleteOp != "" {
@@ -540,7 +514,7 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 	}
 	if obs.Phase == provider.PhaseReady {
 		if code := a.checkIsolation(raw); code != "" {
-			obs.Phase = provider.PhaseUnknown // the owner stays, so that the caller can delete it
+			obs.Phase = provider.PhaseUnknown
 			return obs, &provider.Fault{Kind: provider.FaultIsolation, Effect: provider.EffectAccepted, Provider: name, Op: "inspect", Code: code, Err: errors.New("the cloud doesn't confirm that the machine has no vault and only the network of this profile")}
 		}
 		// An older server ignores deleteAfterSeconds. Without that date the hard
@@ -552,7 +526,6 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 	return obs, nil
 }
 
-// List implements provider.Provider.
 func (a *Adapter) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
 	return func(yield func(provider.Sandbox, error) bool) {
 		q := url.Values{"metadata": {provider.LabelPool + ":" + pool}, "limit": {"100"}}
@@ -593,7 +566,7 @@ type execRequest struct {
 	NoHistory      bool     `json:"noHistory"`
 }
 
-// Exec implements provider.Provider. The cloud takes no idempotency key here.
+// The cloud takes no idempotency key here.
 func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 	var none provider.ExecResult
 	if err := provider.CheckCommand(cmd, provider.MaxCommandBytes); err != nil {
@@ -633,8 +606,6 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 	return provider.ExecResult{Completed: true, Exit: *out.ExitCode, Stdout: []byte(out.Stdout), Stderr: provider.Tail([]byte(out.Stderr))}, nil
 }
 
-// Put streams the file in one request and compares the digest that the cloud
-// computed.
 func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.ReaderAt, size int64) error {
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return provider.Reject(provider.FaultTerminal, name, "put", "%w", err)
@@ -661,7 +632,6 @@ func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.R
 	return nil
 }
 
-// Get streams the raw file. The size is known before the first byte.
 func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.Writer, limit int64) (int64, error) {
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return 0, provider.Reject(provider.FaultTerminal, name, "get", "%w", err)
@@ -678,7 +648,6 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 	return httpx.CopyBody(w, resp, limit, name)
 }
 
-// Delete implements provider.Provider.
 func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, key string) (provider.Observation, error) {
 	obs := provider.Observation{Ref: ref, Phase: provider.PhaseGone}
 	var op operation
@@ -693,7 +662,7 @@ func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, key string) (pro
 		}
 		return provider.Observation{Ref: ref}, f
 	}
-	if obs.Ref, err = op.deletes(op.ID, ref); err != nil { // its ID is news, but it needs one
+	if obs.Ref, err = op.deletes(op.ID, ref); err != nil {
 		return provider.Observation{Ref: obs.Ref}, err
 	}
 	switch op.State {

@@ -8,22 +8,19 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-const haltLook = time.Second // how often a waiting call asks its check
+const haltLook = time.Second
 
-// Pacer limits the calls in flight and the calls per minute of one account.
 // Cleanup has reserved slots and skips the rate wait, so no wave delays a delete.
 type Pacer struct {
-	all     chan struct{} // every call in flight
-	general chan struct{} // the calls that are no cleanup
+	all     chan struct{}
+	general chan struct{}
 	every   time.Duration
 	burst   int
 
 	mu   sync.Mutex
-	next time.Time // when the bucket is full again
+	next time.Time
 }
 
-// NewPacer allows maxInFlight calls at once, and keeps reserveCleanup of them
-// for cleanup. With one slot both share it. reqPerMin of 0 means no rate limit.
 func NewPacer(maxInFlight, reserveCleanup, reqPerMin int) *Pacer {
 	maxInFlight = max(maxInFlight, 1)
 	p := &Pacer{
@@ -37,8 +34,6 @@ func NewPacer(maxInFlight, reserveCleanup, reqPerMin int) *Pacer {
 	return p
 }
 
-// Acquire waits for a slot, but not longer than ctx and its check allow. A nil
-// Pacer never waits. The caller must call release once.
 func (p *Pacer) Acquire(ctx context.Context, cleanup bool) (release func(), err error) {
 	if p == nil {
 		return func() {}, nil
@@ -83,8 +78,8 @@ func enter(ctx context.Context, slots chan struct{}) error {
 	}
 }
 
-// pace takes one token. next runs ahead of the clock by one interval per token
-// that is in use. The caller waits for the part above the burst size.
+// next runs ahead of the clock by one interval per token in use. The caller waits for the part
+// above the burst size.
 func (p *Pacer) pace(ctx context.Context) error {
 	if p.every == 0 {
 		return nil

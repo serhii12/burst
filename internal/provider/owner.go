@@ -16,8 +16,6 @@ import (
 	"time"
 )
 
-// Label keys of every sandbox. They are written in the create request, so no
-// sandbox exists without them.
 const (
 	LabelVersion = "burst.v"
 	LabelPool    = "burst.pool"
@@ -29,36 +27,30 @@ const (
 	labelSchema = "1"
 )
 
-// Owner says which pool and lease a sandbox belongs to, and proves it.
 type Owner struct {
 	Provider  string
 	AccountID string
-	Pool      string    // "p" and 16 lowercase hex digits
-	Lease     string    // "l" and 20 lowercase hex digits
-	Expires   time.Time // UTC, whole seconds
+	Pool      string
+	Lease     string
+	Expires   time.Time
 	KeyID     string
-	Sig       string // unpadded base64url HMAC-SHA256
+	Sig       string
 }
 
-// Name is the sandbox name. It holds no host, user, repo or path.
 func (o Owner) Name() string { return "b-" + o.Lease }
 
-// NewPoolID returns a fresh pool ID.
 func NewPoolID() string { return "p" + randomHex(8) }
 
-// NewLeaseID returns a fresh lease ID.
 func NewLeaseID() string { return "l" + randomHex(10) }
 
 func randomHex(n int) string {
 	b := make([]byte, n)
-	rand.Read(b) // never fails since Go 1.24
+	rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
-// ValidPool reports whether s has the form of a pool ID.
 func ValidPool(s string) bool { return validID(s, 'p', 16) }
 
-// ValidLease reports whether s has the form of a lease ID.
 func ValidLease(s string) bool { return validID(s, 'l', 20) }
 
 func validID(s string, prefix byte, digits int) bool {
@@ -85,7 +77,6 @@ func validKeyID(s string) bool {
 	return true
 }
 
-// Labels returns the six ownership labels of o.
 func (o Owner) Labels() map[string]string {
 	return map[string]string{
 		LabelVersion: labelSchema,
@@ -97,8 +88,7 @@ func (o Owner) Labels() map[string]string {
 	}
 }
 
-// OwnerFromLabels reads the labels that a provider returned. It gives the zero
-// Owner when any label is missing or malformed. It does not check the proof.
+// This does not check the proof.
 func OwnerFromLabels(k AccountKey, labels map[string]string) Owner {
 	raw := labels[LabelExpires]
 	exp, err := strconv.ParseInt(raw, 10, 64)
@@ -118,14 +108,11 @@ func OwnerFromLabels(k AccountKey, labels map[string]string) Owner {
 	return o
 }
 
-// Keyring signs with the active key and verifies with every known key, so a
-// rotation doesn't orphan running sandboxes.
 type Keyring struct {
 	active string
 	keys   map[string][]byte
 }
 
-// NewKeyring builds a Keyring. Each key needs at least 32 bytes.
 func NewKeyring(active string, keys map[string][]byte) (*Keyring, error) {
 	if _, ok := keys[active]; !ok {
 		return nil, fmt.Errorf("reap key %q is active but not listed", active)
@@ -141,7 +128,6 @@ func NewKeyring(active string, keys map[string][]byte) (*Keyring, error) {
 	return &Keyring{active: active, keys: maps.Clone(keys)}, nil
 }
 
-// Sign returns o with a key ID and a proof. The expiry is cut to whole seconds.
 func (k *Keyring) Sign(o Owner) (Owner, error) {
 	o.Expires = o.Expires.UTC().Truncate(time.Second)
 	if o.Provider == "" || o.AccountID == "" || !ValidPool(o.Pool) || !ValidLease(o.Lease) || o.Expires.Unix() <= 0 {
@@ -152,7 +138,6 @@ func (k *Keyring) Sign(o Owner) (Owner, error) {
 	return o, nil
 }
 
-// Verify checks the proof of o.
 func (k *Keyring) Verify(o Owner) error {
 	key, ok := k.keys[o.KeyID]
 	if !ok {
@@ -172,8 +157,8 @@ func proof(key []byte, o Owner) string {
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 
-// Find scans the pool once for one lease. A second match is an error, also one that is
-// gone, because a copied sandbox must never be adopted or deleted by guess.
+// A second match is an error, also one that is gone, because a copied sandbox must never be adopted
+// or deleted by guess.
 func Find(ctx context.Context, p Provider, pool, lease string) (Sandbox, bool, error) {
 	var hit Sandbox
 	n, gone := 0, 0
@@ -195,8 +180,6 @@ func Find(ctx context.Context, p Provider, pool, lease string) (Sandbox, bool, e
 	return hit, n == 1, nil
 }
 
-// JailPath accepts p only when it is a clean absolute path strictly inside
-// workDir. Adapters call it before any request.
 func JailPath(workDir, p string) error {
 	if workDir == "" || workDir == "/" || !path.IsAbs(workDir) || path.Clean(workDir) != workDir {
 		return fmt.Errorf("work dir %q is not a clean absolute path", workDir)
@@ -207,8 +190,6 @@ func JailPath(workDir, p string) error {
 	return nil
 }
 
-// CheckCommand validates cmd before an Adapter sends it. limit is the largest
-// script that the cloud accepts.
 func CheckCommand(cmd Command, limit int) error {
 	if len(cmd.CallID) < 1 || len(cmd.CallID) > 64 {
 		return errors.New("call ID: want 1 to 64 characters")
@@ -230,7 +211,6 @@ func CheckCommand(cmd Command, limit int) error {
 	return nil
 }
 
-// Tail keeps the last MaxStderr bytes of b.
 func Tail(b []byte) []byte {
 	if len(b) > MaxStderr {
 		return b[len(b)-MaxStderr:]
@@ -238,7 +218,6 @@ func Tail(b []byte) []byte {
 	return b
 }
 
-// CeilSeconds rounds d up to whole seconds within [lo, hi].
 func CeilSeconds(d time.Duration, lo, hi int64) int64 {
 	return min(max(int64((d+time.Second-1)/time.Second), lo), hi)
 }

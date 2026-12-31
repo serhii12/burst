@@ -11,7 +11,6 @@ import (
 
 const experimentalBuilt = false
 
-// unproven reports whether there is an Adapter for cloud that nobody has run live yet.
 func unproven(cloud string) bool { return cloud == "boxd" }
 
 func experimental(p part, _ json.RawMessage) (provider.Provider, guestOptions, error) {

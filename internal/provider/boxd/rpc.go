@@ -21,7 +21,6 @@ const (
 	keyMin    = 16
 )
 
-// method is a call of boxd. These twelve are all that burst makes.
 type method string
 
 const (
@@ -39,15 +38,12 @@ const (
 	writeFile   method = "FsWrite"
 )
 
-// oneMachine reports whether the call names a machine, so that "not found" is about it.
 func (m method) oneMachine() bool {
 	return slices.Contains([]method{getVM, destroyVM, execute, readFile, writeFile}, m)
 }
 
 func (m method) file() bool { return m == readFile || m == writeFile }
 
-// errand is why requests are made, which is the same for all requests of one method of the
-// Seam.
 type errand struct {
 	op       string
 	cleanup  bool
@@ -60,13 +56,13 @@ type call struct {
 	lane    lane
 	message []byte
 	replay  bool
-	most    int64     // bytes of one message in the reply, 0 for the usual limit
-	upload  io.Reader // frames that take the place of message
-	size    int64     // of upload
+	most    int64
+	upload  io.Reader
+	size    int64
 }
 
-// credential wants the key itself. The other tokens of boxd work only on its website, and one
-// that was pasted with a line break would end the header.
+// Other tokens of boxd work only on its website, and one pasted with a line break would end the
+// header.
 func (a *Adapter) credential(op string) (string, error) {
 	key := a.c.Key()
 	if !strings.HasPrefix(key, keyPrefix) || len(key) < keyMin || !plain(key) {
@@ -92,7 +88,6 @@ func (a *Adapter) request(c call) (httpx.Req, error) {
 	return r, nil
 }
 
-// unary makes a call with one message each way.
 func unary[T any](ctx context.Context, a *Adapter, c call, decode func([]byte) (T, error)) (T, error) {
 	var out, none T
 	req, err := a.request(c)
@@ -113,7 +108,6 @@ func unary[T any](ctx context.Context, a *Adapter, c call, decode func([]byte) (
 	return out, nil
 }
 
-// open sends a call once and leaves its reply open. The caller closes it.
 func (a *Adapter) open(ctx context.Context, c call, single bool) (*reply, error) {
 	req, err := a.request(c)
 	if err != nil {
@@ -131,7 +125,6 @@ func (a *Adapter) open(ctx context.Context, c call, single bool) (*reply, error)
 	return r, nil
 }
 
-// conclude reads the only message of r, or says why there is none.
 func conclude[T any](ctx context.Context, c call, r *reply, decode func([]byte) (T, error)) (T, error) {
 	var none T
 	message, err := r.only()
@@ -148,8 +141,7 @@ func conclude[T any](ctx context.Context, c call, r *reply, decode func([]byte) 
 	return out, nil
 }
 
-// broken is the fault of a reply that came but can't be trusted. The cloud did answer, so this
-// is no outage. It proves neither a refusal nor a deletion.
+// The cloud did answer, so this is no outage. It proves neither a refusal nor a deletion.
 func (e errand) broken(ctx context.Context, why error) *provider.Fault {
 	f := &provider.Fault{Kind: provider.FaultRetryable, Provider: name, Op: e.op, Status: http.StatusOK, Code: "bad_reply", Err: why}
 	if ctx.Err() != nil {
@@ -158,12 +150,11 @@ func (e errand) broken(ctx context.Context, why error) *provider.Fault {
 	return f
 }
 
-// refused is the fault of a complete reply with a status that is not 0.
 func (c call) refused(ctx context.Context, r *reply) *provider.Fault {
 	f := c.method.fault(r.end, time.Now())
 	f.Provider, f.Op = name, c.op
 	if r.frames > 0 && f.Effect == provider.EffectRejected {
-		f.Effect = provider.EffectUncertain // it had begun
+		f.Effect = provider.EffectUncertain
 	}
 	if ctx.Err() != nil && (r.end.code == statusCancelled || r.end.code == statusLate) {
 		f.Kind, f.Err = provider.FaultCanceled, ctx.Err()
@@ -171,7 +162,6 @@ func (c call) refused(ctx context.Context, r *reply) *provider.Fault {
 	return f
 }
 
-// fault finishes an error of httpx.
 func (c call) fault(err error) *provider.Fault {
 	var f provider.Fault
 	if se, ok := errors.AsType[*httpx.StatusError](err); ok {
@@ -183,8 +173,8 @@ func (c call) fault(err error) *provider.Fault {
 	return &f
 }
 
-// refusal reads an HTTP status outside of 2xx. boxd answers with 200 and a status of its own,
-// so this comes from something in front of it, which knows nothing about a machine.
+// boxd answers with 200 and a status of its own, so this comes from something in front of it, which
+// knows nothing about a machine.
 func refusal(op string, se *httpx.StatusError) *provider.Fault {
 	f := provider.Fault{Kind: provider.FaultRetryable, Effect: provider.EffectUncertain, Status: se.Status, RetryAfter: httpx.ParseRetryAfter(se.Header, time.Now())}
 	switch {
@@ -205,14 +195,12 @@ func refusal(op string, se *httpx.StatusError) *provider.Fault {
 	return &f
 }
 
-// The statuses of gRPC that need a second look.
 const (
 	statusCancelled   = 1
 	statusLate        = 4
 	statusUnavailable = 14
 )
 
-// statusName is the name that gRPC gives to a status from 1 to 16.
 func statusName(code int) string {
 	return [maxStatus + 1]string{
 		"ok", "cancelled", "unknown", "invalid_argument", "deadline_exceeded", "not_found", "already_exists", "permission_denied", "resource_exhausted",
@@ -220,8 +208,6 @@ func statusName(code int) string {
 	}[code]
 }
 
-// aboutFile reports whether a reason speaks about a path in the machine and not about the
-// machine.
 func aboutFile(reason string) bool {
 	return slices.Contains([]string{
 		"not_found", "permission_denied", "file_exists", "is_a_directory", "not_a_directory", "directory_not_empty", "not_a_regular_file",
@@ -229,8 +215,8 @@ func aboutFile(reason string) bool {
 	}, reason)
 }
 
-// fault is the meaning of each status. Status is the closest one of HTTP, because the engine
-// tells an outage by it. The text of the cloud can quote a request, so it never gets in.
+// Status is the closest one of HTTP, because the engine tells an outage by it. The text of the
+// cloud can quote a request, so it never gets in.
 func (m method) fault(t trailer, now time.Time) *provider.Fault {
 	f := &provider.Fault{
 		Kind: provider.FaultTerminal, Effect: provider.EffectRejected, Status: http.StatusBadRequest,

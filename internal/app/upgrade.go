@@ -18,7 +18,6 @@ const (
 	upgradeTime = 5 * time.Minute
 )
 
-// current returns the version of this binary and whether a release has stamped it.
 func (a *app) current() (version string, official bool) {
 	if a.releaseTag != "" {
 		return strings.TrimPrefix(a.releaseTag, "v"), true
@@ -26,7 +25,6 @@ func (a *app) current() (version string, official bool) {
 	return buildVersion(), releaseTag != ""
 }
 
-// version answers at once and offline. Only --check asks GitHub.
 func (a *app) version(ctx context.Context, args []string) (int, error) {
 	f := a.bare("version")
 	check := f.Bool("check", false, "ask GitHub whether there is a newer release")
@@ -67,7 +65,6 @@ func (a *app) checkVersion(ctx context.Context, now string, official bool) (int,
 	if err != nil {
 		return releaseProblem(ctx, manager, err)
 	}
-	// A development build has no place in the order of the releases.
 	mine, ordered := release.Parse(now)
 	newer := ordered && latest.Newer(mine)
 	advice := howToUpgrade(manager)
@@ -95,7 +92,6 @@ func (a *app) checkVersion(ctx context.Context, now string, official bool) (int,
 	return engine.ExitOK, nil
 }
 
-// upgrade replaces this binary with the latest release.
 func (a *app) upgrade(ctx context.Context, args []string) (int, error) {
 	f := a.bare("upgrade")
 	pos, tail, err := a.parse(ctx, f, args)
@@ -135,8 +131,6 @@ func (a *app) upgrade(ctx context.Context, args []string) (int, error) {
 	return engine.ExitOK, nil
 }
 
-// program returns the path of this binary, if the host policy allows both that path and the
-// file behind it.
 func (a *app) program(ctx context.Context) (string, error) {
 	exe, err := a.exe()
 	if err != nil {
@@ -152,8 +146,6 @@ func howToUpgrade(manager string) string {
 	return ""
 }
 
-// releaseProblem picks the exit code and the name of a failed check or upgrade. In all of
-// them the installed binary is still the old one.
 func releaseProblem(ctx context.Context, manager string, err error) (int, error) {
 	if ctx.Err() != nil {
 		return engine.ExitInterrupted, &codedError{codeInterrupted, "", errors.New("interrupted, nothing was replaced")}
@@ -183,7 +175,6 @@ func releaseProblem(ctx context.Context, manager string, err error) (int, error)
 	return engine.ExitInfra, &codedError{codeNetwork, "", err}
 }
 
-// bare starts a flag set for a command that needs no config.
 func (a *app) bare(name string) *flag.FlagSet {
 	f := flag.NewFlagSet("burst "+name, flag.ContinueOnError)
 	f.BoolVar(&a.json, "json", false, "print JSON")

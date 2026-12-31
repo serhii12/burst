@@ -28,14 +28,13 @@ const (
 	maxCacheBytes  = 32 << 20
 )
 
-// rule is one high-signal token form: a prefix and a run of characters.
 type rule struct {
 	id     string
 	prefix string
-	min    int    // characters after the prefix
-	extra  string // allowed besides letters and digits
-	mixed  bool   // want a digit and a letter, for short prefixes
-	upper  bool   // want only capitals and digits
+	min    int
+	extra  string
+	mixed  bool
+	upper  bool
 }
 
 func ruleset() []rule {
@@ -72,17 +71,14 @@ func ruleset() []rule {
 	}
 }
 
-// Finding is one secret in the tree. It never holds the value.
 type Finding struct {
 	Path string
 	Line int
 	Rule string
 }
 
-// SecretError stops an export.
 type SecretError struct{ Findings []Finding }
 
-// Error lists where the secrets are, never what they are.
 func (e *SecretError) Error() string {
 	var b strings.Builder
 	b.WriteString("export stopped, the tree holds secrets:")
@@ -106,7 +102,7 @@ type scanner struct {
 	own     [][]byte
 	allow   []allowRule
 	overlap int
-	buf     []byte // made by the first scan and used again by the next
+	buf     []byte
 	hits    []hit
 	found   []Finding
 }
@@ -134,8 +130,6 @@ func newScanner(own []fsx.Secret, allow []string) *scanner {
 	return s
 }
 
-// scan reads r to its end and records findings. It also counts the hits that an
-// allow rule covers, because only a blob without any may enter the cache.
 func (s *scanner) scan(path string, r io.Reader) (int, error) {
 	if s.buf == nil {
 		s.buf = make([]byte, windowSize+s.overlap)
@@ -164,7 +158,7 @@ func (s *scanner) scan(path string, r io.Reader) (int, error) {
 		s.window(win, judge, prev, text)
 		hits += len(s.hits)
 		counted := 0
-		for _, h := range s.hits { // in order, so each line is counted once
+		for _, h := range s.hits {
 			line += bytes.Count(win[counted:h.at], []byte{'\n'})
 			counted = h.at
 			s.report(Finding{Path: path, Line: line, Rule: h.id})
@@ -178,7 +172,6 @@ func (s *scanner) scan(path string, r io.Reader) (int, error) {
 	}
 }
 
-// window fills s.hits with what starts in the first judge bytes, in order.
 func (s *scanner) window(win []byte, judge int, prev byte, text bool) {
 	s.hits = s.hits[:0]
 	defer func() { slices.SortStableFunc(s.hits, func(a, b hit) int { return a.at - b.at }) }()
@@ -260,19 +253,17 @@ func (s *scanner) result() error {
 	return &SecretError{Findings: s.found}
 }
 
-// HoldsToken reports whether text holds a token or one of the own keys. The app
-// uses it for each value that travels outside the archive.
 func HoldsToken(text string, own []fsx.Secret) (string, bool) {
 	s := newScanner(own, nil)
-	s.window([]byte(text), len(text), '\n', true) // no read buffer needed
+	s.window([]byte(text), len(text), '\n', true)
 	if len(s.hits) == 0 {
 		return "", false
 	}
 	return s.hits[0].id, true
 }
 
-// scanCache remembers blobs without a hit. The key covers the ruleset and the
-// own keys, so a new or rotated key makes every old entry useless.
+// The key covers the ruleset and the own keys, so a new or rotated key makes every old entry
+// useless.
 type scanCache struct {
 	path  string
 	salt  []byte
@@ -295,7 +286,7 @@ func loadCache(ctx context.Context, dir string, s *scanner) *scanCache {
 	c.path = filepath.Join(dir, "clean.bin")
 	info, err := os.Lstat(c.path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxCacheBytes || info.Mode().Perm()&0o022 != 0 {
-		return c // no cache, or one that can't be trusted: scan everything
+		return c
 	}
 	raw, err := os.ReadFile(c.path)
 	if err != nil {
@@ -322,7 +313,6 @@ func (c *scanCache) add(oid string) {
 	c.added = true
 }
 
-// save is best effort. A lost cache only costs time.
 func (c *scanCache) save(ctx context.Context) {
 	if c.path == "" || !c.added || ctx.Err() != nil {
 		return

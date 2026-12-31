@@ -1,9 +1,3 @@
-// Package e2b is the Adapter for E2B hosted sandboxes.
-//
-// E2B separates its control plane (api.e2b.app, the key of the account) from its
-// per-sandbox envd data plane (sandbox.e2b.app, X-Access-Token). Each credential
-// is bound to one host, deletion requires a control-plane 404 read-back, and guest
-// calls re-verify live isolation before dispatching.
 package e2b
 
 import (
@@ -39,37 +33,35 @@ const (
 	pageSize   = 100
 	maxPages   = 1000
 	maxCursor  = 4096
-	pausedKeep = 3600 // seconds, the least that the cloud accepts
+	pausedKeep = 3600
 
 	maxTTL      = 23*time.Hour + 50*time.Minute
 	longestLife = 24*time.Hour + time.Minute
-	lateStart   = 20 * time.Minute // from the admission of a job to the start of its sandbox
+	lateStart   = 20 * time.Minute
 
 	minEnvdMaj = 0
 	minEnvdMin = 12
 	minEnvdPat = 0
 )
 
-// Config configures one E2B profile or account-only reaper.
 type Config struct {
 	Account    provider.AccountKey
 	Key        func() string
 	Pacer      *httpx.Pacer
 	UserAgent  string
-	ControlURL string            // tests only, must be https://
-	SandboxURL string            // tests only, must be https://
-	Transport  http.RoundTripper // tests only
+	ControlURL string
+	SandboxURL string
+	Transport  http.RoundTripper
 
-	Template       string        // ID or alias, required unless ReaperOnly is set
-	ReaperOnly     bool          // account-only cleanup: no Create, Exec, Put or Get
-	Egress         []string      // the only places to reach: domains, *.domains, IPv4 addresses and ranges
-	DenyEgress     bool          // no network at all
-	DNS            []string      // IPv4 resolvers, required when Egress has a domain
-	MaxSourceBytes int64         // default 512 MiB
-	Size           provider.Size // compared with the template and with each sandbox
+	Template       string
+	ReaperOnly     bool
+	Egress         []string
+	DenyEgress     bool
+	DNS            []string
+	MaxSourceBytes int64
+	Size           provider.Size
 }
 
-// Adapter implements provider.Provider.
 type Adapter struct {
 	c    Config
 	ctl  *httpx.Client
@@ -78,7 +70,6 @@ type Adapter struct {
 
 var _ provider.Provider = (*Adapter)(nil)
 
-// New validates c and constructs an Adapter without making any network call.
 func New(c Config) (*Adapter, error) {
 	if c.ControlURL == "" {
 		c.ControlURL = controlURL
@@ -122,7 +113,6 @@ func origin(raw string) bool {
 	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == ""
 }
 
-// only reports whether each byte of s is a letter, a digit or in extra.
 func only(s, extra string) bool {
 	for _, c := range []byte(s) {
 		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && strings.IndexByte(extra, c) < 0 {
@@ -136,13 +126,11 @@ func validTemplate(s string) bool {
 	return len(s) >= 1 && len(s) <= 128 && only(s, "._-") && only(s[:1], "") && !strings.Contains(s, "..")
 }
 
-// validSandboxID guards each URL and header that an ID goes into, also one that the cloud sent.
 func validSandboxID(id string) bool {
 	return len(id) >= 1 && len(id) <= 57 && only(id, "-") && strings.ToLower(id) == id && id[0] != '-' && id[len(id)-1] != '-'
 }
 
-// checkEgress wants own resolvers next to a domain. Without them the cloud would open all
-// traffic to a public one, which is a way out that nobody has asked for.
+// Without own resolvers next to a domain, the cloud would open all traffic to a public one.
 func checkEgress(egress, dns []string) error {
 	if len(egress) > 100 {
 		return errors.New("e2b: at most 100 egress entries")
@@ -185,7 +173,6 @@ func checkEgress(egress, dns []string) error {
 	return nil
 }
 
-// validDomain accepts "example.com" and "*.example.com".
 func validDomain(s string) bool {
 	s = strings.TrimPrefix(s, "*.")
 	labels := strings.Split(s, ".")
@@ -197,8 +184,6 @@ func validDomain(s string) bool {
 	})
 }
 
-// envdAtLeast compares "major.minor.patch". A prerelease comes before its release, and a
-// text that is no version is never new enough.
 func envdAtLeast(ver string, maj, min, pat int) bool {
 	ver, build, built := strings.Cut(ver, "+")
 	ver, pre, early := strings.Cut(ver, "-")
@@ -218,7 +203,6 @@ func envdAtLeast(ver string, maj, min, pat int) bool {
 	return order > 0 || order == 0 && !early
 }
 
-// machineSpec gives vCPUs and MiB.
 func machineSpec(s provider.Size) (cpu, mem int, ok bool) {
 	switch s {
 	case provider.SizeSmall:
@@ -231,21 +215,18 @@ func machineSpec(s provider.Size) (cpu, mem int, ok bool) {
 	return 0, 0, false
 }
 
-// Traits implements provider.Provider.
 func (a *Adapter) Traits() provider.Traits {
 	return provider.Traits{Provider: name, Account: a.c.Account, MaxTTL: maxTTL, Backstop: provider.BackstopHardDelete, MaxSourceBytes: a.c.MaxSourceBytes}
 }
 
-// errorReply is the error form of both planes. Its message is only checked for being there,
-// because it can quote anything.
+// The message is only checked for being there, because it can quote anything.
 type errorReply struct {
 	Code      *int    `json:"code"`
 	Message   *string `json:"message"`
 	ErrorCode *string `json:"error_code"`
 }
 
-// readError reports false for a reply that doesn't repeat its own status in the exact form of
-// E2B. encoding/json alone would mend broken UTF-8 and take "Code" for "code".
+// encoding/json alone would mend broken UTF-8 and take "Code" for "code".
 func readError(se *httpx.StatusError) (errorReply, bool) {
 	var e errorReply
 	var fields map[string]json.RawMessage
@@ -263,7 +244,6 @@ func readError(se *httpx.StatusError) (errorReply, bool) {
 	return e, err == nil && e.Code != nil && *e.Code == se.Status && e.Message != nil
 }
 
-// foreign is the fault of a reply that proves nothing, whatever its status says.
 func foreign(status int) provider.Fault {
 	f := provider.Fault{Kind: provider.FaultRetryable, Effect: provider.EffectUncertain, Code: "foreign_reply", Err: errors.New("the error reply is not in the form of E2B")}
 	if status == http.StatusTooManyRequests {
@@ -272,7 +252,6 @@ func foreign(status int) provider.Fault {
 	return f
 }
 
-// planeFault gives classify only the replies that are in the form of E2B, and marks the rest.
 func planeFault(op string, err error, classify func(*httpx.StatusError, errorReply, *provider.Fault)) *provider.Fault {
 	known := false
 	f := httpx.ToFault(name, op, err, func(se *httpx.StatusError, f *provider.Fault) {
@@ -284,12 +263,11 @@ func planeFault(op string, err error, classify func(*httpx.StatusError, errorRep
 		}
 	})
 	if _, replied := errors.AsType[*httpx.StatusError](err); replied && !known {
-		f.Code = "foreign_reply" // also for a body that isn't JSON at all
+		f.Code = "foreign_reply"
 	}
 	return f
 }
 
-// ctlFault reads an error of the control plane.
 func ctlFault(op string, err error) *provider.Fault {
 	return planeFault(op, err, func(se *httpx.StatusError, e errorReply, f *provider.Fault) {
 		if e.ErrorCode != nil {
@@ -314,8 +292,7 @@ func ctlFault(op string, err error) *provider.Fault {
 	})
 }
 
-// missing reports whether a 404 is about the sandbox. Each other code that E2B documents
-// says something else, so one next to a 404 contradicts it.
+// Each other code that E2B documents says something else, so one next to a 404 contradicts it.
 func missing(op string, e errorReply) bool {
 	if op == "create" || op == "preflight" || op == "list" {
 		return true // no sandbox was asked about, so it can't prove a deletion
@@ -323,8 +300,7 @@ func missing(op string, e errorReply) bool {
 	return *e.Message != "" && (e.ErrorCode == nil || slices.Contains([]string{"", "not_found", "sandbox_not_found"}, *e.ErrorCode))
 }
 
-// refusal reads why a node made no sandbox. Only the clear word of the cloud that a fresh
-// try is safe says that nothing was made.
+// Only the clear word of the cloud that a fresh try is safe says that nothing was made.
 func refusal(se *httpx.StatusError, f *provider.Fault) {
 	again := se.Header.Values("Should-Retry")
 	switch f.Code {
@@ -354,12 +330,10 @@ type templateBuild struct {
 	EnvdVersion string `json:"envdVersion"`
 }
 
-// takes reports whether a sandbox of this build can have the size. Memory grows in steps.
 func (b templateBuild) takes(cpu, mem int) bool {
 	return (cpu == b.CPU || cpu > b.CPU && cpu <= b.MaxCPU) && (mem == b.Memory || mem > b.Memory && mem <= b.MaxMemory && (mem-b.Memory)%128 == 0)
 }
 
-// Preflight proves that the key can list, and that the template can carry a job.
 func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	info := provider.AccountInfo{Account: a.c.Account}
 	var rows []json.RawMessage
@@ -401,7 +375,7 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 // missing field as "open".
 type createRequest struct {
 	TemplateID string            `json:"templateID"`
-	Timeout    int64             `json:"timeout"` // seconds
+	Timeout    int64             `json:"timeout"`
 	CPU        int               `json:"cpuCount"`
 	Memory     int               `json:"memoryMB"`
 	AutoPause  bool              `json:"autoPause"`
@@ -439,8 +413,8 @@ func (a *Adapter) createRequest(s provider.Spec, cpu, mem int) createRequest {
 	return req
 }
 
-// Create implements provider.Provider. The reply also holds the credentials of the sandbox.
-// Nothing decodes them here, because each guest call reads them anew.
+// The reply also holds the credentials of the sandbox. Nothing decodes them here, because each
+// guest call reads them anew.
 func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observation, error) {
 	refuse := func(kind provider.FaultKind, format string, args ...any) (provider.Observation, error) {
 		return provider.Observation{}, provider.Reject(kind, name, "create", format, args...)
@@ -481,7 +455,6 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	return obs, nil
 }
 
-// hosted compares the domain that a reply names. No request ever goes there.
 func hosted(domain *string) bool { return domain == nil || *domain == "" || *domain == hostedHost }
 
 type sandboxDetail struct {
@@ -525,8 +498,7 @@ func sameEntries(a, b []string) bool {
 	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
-// aliased reports whether labels hold an ownership key in another spelling. A tool that
-// ignores case would read another owner out of it.
+// A tool that ignores case would read another owner out of an ownership key in another spelling.
 func aliased(labels map[string]string) bool {
 	for reserved := range (provider.Owner{}).Labels() {
 		for k := range labels {
@@ -538,8 +510,6 @@ func aliased(labels map[string]string) bool {
 	return false
 }
 
-// flaw names the first reason why a running sandbox may not work, or "". A field that is
-// missing counts as open.
 func (a *Adapter) flaw(d sandboxDetail, o provider.Owner) (provider.FaultKind, string) {
 	n, life := d.Network, d.EndAt.Sub(d.StartedAt)
 	cpu, mem, sized := machineSpec(a.c.Size)
@@ -567,7 +537,6 @@ func (a *Adapter) flaw(d sandboxDetail, o provider.Owner) (provider.FaultKind, s
 	return 0, ""
 }
 
-// keepsEgress compares the network of a sandbox with the one that the config asks for.
 func (a *Adapter) keepsEgress(d sandboxDetail) bool {
 	n := d.Network
 	switch {
@@ -581,8 +550,7 @@ func (a *Adapter) keepsEgress(d sandboxDetail) bool {
 	return is(d.Internet, true) && len(n.DenyOut) == 0
 }
 
-// detail reads one sandbox and judges it. The token is empty unless the sandbox may work, and
-// a flaw is no error while a deletion runs, or the engine would miss that the sandbox lives on.
+// A flaw is no error while a deletion runs, or the engine would miss that the sandbox lives on.
 func (a *Adapter) detail(ctx context.Context, ref provider.Ref, notAfter time.Time, replay bool) (provider.Observation, accessToken, error) {
 	op, none := "inspect", accessToken{}
 	if ref.DeleteOp != "" {
@@ -632,7 +600,6 @@ func (a *Adapter) detail(ctx context.Context, ref provider.Ref, notAfter time.Ti
 	return obs, d.Token, nil
 }
 
-// Inspect implements provider.Provider.
 func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
 	obs, _, err := a.detail(ctx, ref, time.Time{}, true)
 	return obs, err
@@ -645,11 +612,9 @@ type listedSandbox struct {
 	Metadata  textLabels `json:"metadata"`
 }
 
-// textLabels refuses each value that is no text. encoding/json would read a null as "", and
-// such a row would count as one that is complete.
+// encoding/json would read a null as "", and such a row would count as one that is complete.
 type textLabels map[string]string
 
-// UnmarshalJSON implements json.Unmarshaler.
 func (l *textLabels) UnmarshalJSON(b []byte) error {
 	var values map[string]json.RawMessage
 	if err := json.Unmarshal(b, &values); err != nil {
@@ -673,8 +638,6 @@ func (r listedSandbox) phase() provider.Phase {
 	return provider.PhaseUnknown
 }
 
-// inventory is one list on its way to the last page. It hands out no row of a page before
-// the whole page and its headers are clear.
 type inventory struct {
 	pages   httpx.Pages
 	ids     map[string]bool
@@ -682,7 +645,6 @@ type inventory struct {
 	running int
 }
 
-// after judges one page and returns its rows with the next cursor, or "" after the last one.
 func (v *inventory) after(h http.Header, raw []json.RawMessage) (rows []listedSandbox, next string, err error) {
 	if raw == nil {
 		return nil, "", v.pages.Broken("incomplete_page", "a page is null")
@@ -720,8 +682,8 @@ func (v *inventory) after(h http.Header, raw []json.RawMessage) (rows []listedSa
 	}
 }
 
-// complete compares the rows with the count of the cloud. A lost cursor header shows up
-// here, but only for running sandboxes: E2B has no count of the paused ones.
+// A lost cursor header shows up here, but only for running sandboxes: E2B has no count of the
+// paused ones.
 func (v *inventory) complete(totals []string) error {
 	if len(totals) != 1 {
 		return v.pages.Broken("incomplete_page", "the last page has not one count of running sandboxes")
@@ -736,7 +698,6 @@ func (v *inventory) complete(totals []string) error {
 	return nil
 }
 
-// List implements provider.Provider.
 func (a *Adapter) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
 	return func(yield func(provider.Sandbox, error) bool) {
 		if !provider.ValidPool(pool) {
@@ -780,8 +741,7 @@ func (a *Adapter) List(ctx context.Context, pool string) iter.Seq2[provider.Sand
 	}
 }
 
-// Delete implements provider.Provider. The reply is empty, so it names no sandbox. Only the
-// 404 of a later Inspect proves the end.
+// The reply is empty, so it names no sandbox. Only the 404 of a later Inspect proves the end.
 func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, _ string) (provider.Observation, error) {
 	obs := provider.Observation{Ref: ref}
 	if !validSandboxID(ref.ID) {

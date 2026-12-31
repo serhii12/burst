@@ -11,21 +11,17 @@ import (
 	"strings"
 )
 
-// ExtractLimits bounds ExtractTar. Every limit must be positive.
 type ExtractLimits struct {
 	MaxFiles      int
 	MaxFileBytes  int64
 	MaxTotalBytes int64
 }
 
-// ExtractStats reports what ExtractTar wrote.
 type ExtractStats struct {
 	Files int
 	Bytes int64
 }
 
-// ExtractTar writes the regular files of an untrusted tar below root. Links,
-// devices and FIFOs are refused. os.Root stops every escape from the directory.
 func ExtractTar(root *os.Root, r io.Reader, lim ExtractLimits) (ExtractStats, error) {
 	var st ExtractStats
 	if lim.MaxFiles <= 0 || lim.MaxFileBytes <= 0 || lim.MaxTotalBytes <= 0 {
@@ -47,7 +43,7 @@ func ExtractTar(root *os.Root, r io.Reader, lim ExtractLimits) (ExtractStats, er
 		}
 		switch h.Typeflag {
 		case tar.TypeDir:
-			continue // parents are created when a file needs them
+			continue
 		case tar.TypeReg:
 		default:
 			return st, fmt.Errorf("extract: %q is not a regular file", h.Name)

@@ -1,8 +1,3 @@
-// Package heaven is the Adapter for Heaven v2.
-//
-// Heaven runs each command as a durable job and answers a wait for at most 20
-// seconds. It stops a sandbox at a wall-clock time but never deletes it, and it
-// bills an unresponsive one until somebody does.
 package heaven
 
 import (
@@ -34,41 +29,38 @@ const (
 	name       = "heaven"
 	endpoint   = "https://heaven.dev"
 	workDir    = "/work/burst"
-	maxScript  = 64 << 10 // of one command, by the OpenAPI document
-	directMax  = 1 << 20  // of one raw upload or download
+	maxScript  = 64 << 10
+	directMax  = 1 << 20
 	chunkSize  = 512 << 10
 	replyMax   = 8 << 20
 	deleteMark = "deleted" // Heaven has no delete operation, so this marks the receipt
 	allStates  = "queued,starting,running,pausing,stopping,deleting,paused,stopped,failed"
 )
 
-// Config is one Heaven profile.
 type Config struct {
-	Account   provider.AccountKey // AccountID is the project UUID
+	Account   provider.AccountKey
 	Key       func() string
 	Pacer     *httpx.Pacer
 	UserAgent string
-	Endpoint  string            // tests only
-	Transport http.RoundTripper // tests only
+	Endpoint  string
+	Transport http.RoundTripper
 
-	Snapshot       string // excludes the next three
+	Snapshot       string
 	Template       string
 	TemplateDigest string
-	Outbound       string // "", "off" or "domains:..."
+	Outbound       string
 	MaxBudgetUSD   float64
 	MaxSourceBytes int64
 }
 
-// Adapter implements provider.Provider.
 type Adapter struct {
 	c        Config
 	http     *httpx.Client
-	snapSize atomic.Uint32 // provider.Size of the snapshot, from Preflight
+	snapSize atomic.Uint32
 }
 
 var _ provider.Provider = (*Adapter)(nil)
 
-// New checks the config. It makes no request.
 func New(c Config) (*Adapter, error) {
 	switch {
 	case c.Account.Provider != name || c.Key == nil:
@@ -104,7 +96,6 @@ func match(pattern, s string) bool {
 	return ok && err == nil
 }
 
-// Traits implements provider.Provider.
 func (a *Adapter) Traits() provider.Traits {
 	return provider.Traits{
 		Provider: name, Account: a.c.Account, MaxTTL: 24 * time.Hour,
@@ -137,7 +128,7 @@ func fault(op string, err error) *provider.Fault {
 		case "domain_filter_unavailable", "snapshot_unavailable", "snapshot_lost":
 			f.Kind = provider.FaultConfig
 		case "wrong_state", "disk_lost":
-			f.Kind = provider.FaultInactive // the sandbox still has a record
+			f.Kind = provider.FaultInactive
 		case "request_incomplete":
 			f.Kind, f.Effect = provider.FaultRetryable, provider.EffectRejected
 		case "path_not_found":
@@ -149,8 +140,7 @@ func fault(op string, err error) *provider.Fault {
 	})
 }
 
-// query adds the project guard, so that a wrong key fails instead of working on
-// another project.
+// The project guard makes a wrong key fail instead of working on another project.
 func (a *Adapter) query(pairs ...string) url.Values {
 	q := url.Values{"project": {a.c.Account.AccountID}}
 	for i := 0; i < len(pairs); i += 2 {
@@ -161,7 +151,6 @@ func (a *Adapter) query(pairs ...string) url.Values {
 
 func box(id string) string { return "/v2/sandboxes/" + url.PathEscape(id) }
 
-// Preflight checks the project, the permissions and the snapshot.
 func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	info := provider.AccountInfo{Account: a.c.Account, PaidPlan: true}
 	var p struct {
@@ -212,8 +201,6 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	return info, provider.Reject(provider.FaultConfig, name, "preflight", "snapshot %q is not ready in this project", a.c.Snapshot)
 }
 
-// wallet adds the money that is left, when the key may see it. An empty wallet
-// stops the account before a wave starts.
 func (a *Adapter) wallet(ctx context.Context, info *provider.AccountInfo) error {
 	if !slices.Contains(info.Features, "wallet") {
 		return nil
@@ -233,8 +220,6 @@ func (a *Adapter) wallet(ctx context.Context, info *provider.AccountInfo) error 
 	return nil
 }
 
-// budget is the lifetime spending cap: the hourly rate for the whole TTL with
-// half on top. An unknown size counts as large.
 func (a *Adapter) budget(size provider.Size, ttl time.Duration) int64 {
 	if a.c.MaxBudgetUSD > 0 {
 		return max(int64(a.c.MaxBudgetUSD*1e6), 1)
@@ -310,7 +295,6 @@ func (a *Adapter) observe(s sandbox, ref provider.Ref) provider.Observation {
 	}
 }
 
-// Create implements provider.Provider.
 func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observation, error) {
 	if s.Size == provider.SizeUnset {
 		return provider.Observation{}, provider.Reject(provider.FaultConfig, name, "create", "size is not set")
@@ -320,7 +304,7 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 		IdleTimeout: 600, QueueTimeout: 120, Wait: 0,
 	}
 	if a.c.Snapshot != "" {
-		req.Snapshot = a.c.Snapshot // it brings size, template and outbound rule
+		req.Snapshot = a.c.Snapshot
 		req.Budget = a.budget(provider.Size(a.snapSize.Load()), s.TTL)
 	} else {
 		req.Size, req.Template, req.TemplateDigest, req.Outbound = s.Size.String(), a.c.Template, a.c.TemplateDigest, a.c.Outbound
@@ -341,7 +325,6 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	return obs, nil
 }
 
-// Inspect implements provider.Provider.
 func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
 	var s sandbox
 	wait := 10
@@ -370,8 +353,7 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 	return obs, nil
 }
 
-// List implements provider.Provider. It names every state, because the default
-// leaves failed sandboxes out.
+// Every state is named, because the default leaves failed sandboxes out.
 func (a *Adapter) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
 	return func(yield func(provider.Sandbox, error) bool) {
 		q := a.query("label", provider.LabelPool+":"+pool, "state", allStates, "limit", "200")
@@ -424,8 +406,8 @@ type job struct {
 	Truncated   bool   `json:"truncated"`
 }
 
-// Exec implements provider.Provider. The call ID names the job. A resend joins
-// it, and a new call needs a new ID, because Heaven remembers it for 90 days.
+// A resend with the same job name joins the job. A new call needs a new ID, because Heaven
+// remembers it for 90 days.
 func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 	var none provider.ExecResult
 	if err := provider.CheckCommand(cmd, maxScript); err != nil {
@@ -494,24 +476,22 @@ type transferResult struct {
 	Growing   bool   `json:"growing"`
 }
 
-// transfer is one chunked upload or download.
 type transfer struct {
 	a        *Adapter
 	op       string
 	box      string
 	base     transferStep
-	run      string // from the first reply, sent with every later step
+	run      string
 	notAfter time.Time
 }
 
 func (a *Adapter) transfer(op string, ref provider.Ref, direction, path string) *transfer {
 	id := make([]byte, 16)
-	rand.Read(id) // never fails since Go 1.24
+	rand.Read(id)
 	return &transfer{a: a, op: op, box: ref.ID, notAfter: ref.NotAfter, base: transferStep{ID: fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:]), Direction: direction, Path: path}}
 }
 
-// step sends one step. While the cloud says "growing" and sends no data, the
-// same step goes out again.
+// While the cloud says "growing" and sends no data, the same step goes out again.
 func (t *transfer) step(ctx context.Context, step string, change func(*transferRequest)) (transferResult, error) {
 	req := transferRequest{Transfer: t.base}
 	req.Transfer.Step = step
@@ -519,7 +499,7 @@ func (t *transfer) step(ctx context.Context, step string, change func(*transferR
 		change(&req)
 	}
 	for try := 1; ; try++ {
-		req.Run = t.run // the first "growing" reply already names it
+		req.Run = t.run
 		var out transferResult
 		if _, err := t.a.http.JSON(ctx, httpx.Req{Method: "POST", Path: box(t.box) + "/transfer", Query: t.a.query(), JSON: req, Replay: true, NotAfter: t.notAfter}, &out, 2<<20); err != nil {
 			return out, fault(t.op, err)
@@ -544,7 +524,6 @@ func (t *transfer) step(ctx context.Context, step string, change func(*transferR
 	}
 }
 
-// abort drops the temporary data after an error. It is best effort.
 func (t *transfer) abort(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -555,7 +534,6 @@ func (t *transfer) problem(code string) *provider.Fault {
 	return &provider.Fault{Kind: provider.FaultRetryable, Provider: name, Op: t.op, Code: code}
 }
 
-// Put implements provider.Provider.
 func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.ReaderAt, size int64) error {
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return provider.Reject(provider.FaultTerminal, name, "put", "%w", err)
@@ -616,7 +594,6 @@ func (a *Adapter) upload(ctx context.Context, ref provider.Ref, path string, r i
 	return nil
 }
 
-// Get implements provider.Provider.
 func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.Writer, limit int64) (int64, error) {
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return 0, provider.Reject(provider.FaultTerminal, name, "get", "%w", err)
@@ -638,7 +615,7 @@ func (a *Adapter) download(ctx context.Context, ref provider.Ref, path string, w
 	if err != nil {
 		return 0, err
 	}
-	defer t.abort(ctx) // nothing to keep on the far side, with or without an error
+	defer t.abort(ctx)
 	switch {
 	case start.Size < 0:
 		return 0, t.problem("bad_size")
@@ -671,8 +648,7 @@ func (a *Adapter) download(ctx context.Context, ref provider.Ref, path string, w
 	return n, nil
 }
 
-// Delete implements provider.Provider. A sandbox that still waits in the queue
-// is taken out of it first, so it is never billed.
+// A sandbox that still waits in the queue is taken out of it first, so it is never billed.
 func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, key string) (provider.Observation, error) {
 	if ref.CreateOp != "" {
 		// Best effort: the delete below works in every state.

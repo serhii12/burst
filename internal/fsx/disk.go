@@ -15,35 +15,28 @@ import (
 	"time"
 )
 
-// Disk holds the state of burst. The zero value is the disk of this machine.
-// NewMemDisk makes one in memory, for tests that run in virtual time.
 type Disk struct{ mem *memory }
 
-// Entry is one name in a directory.
 type Entry struct {
 	Name    string
 	Dir     bool
 	Changed time.Time
 }
 
-// File is an open file of a Disk.
 type File struct {
 	real *os.File
 	mem  *memory
 	path string
 }
 
-// memory is a tree of files and locks without a kernel behind it.
 type memory struct {
 	mu    sync.Mutex
 	files map[string][]byte
 	dirs  map[string]time.Time
 	locks map[string]chan struct{}
-	fail  map[string]error // directory to the error of each write
+	fail  map[string]error
 }
 
-// NewMemDisk returns an empty Disk in memory. Waiting for its locks is a plain
-// channel wait, which a synctest bubble understands.
 func NewMemDisk() Disk {
 	return Disk{&memory{files: map[string][]byte{}, dirs: map[string]time.Time{"/": time.Now()}, locks: map[string]chan struct{}{}, fail: map[string]error{}}}
 }
@@ -52,7 +45,6 @@ func missing(path string) error {
 	return &fs.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
 }
 
-// writable reports why nothing can be created in dir. The caller holds mu.
 func (m *memory) writable(dir string) error {
 	if _, ok := m.dirs[dir]; !ok {
 		return missing(dir)
@@ -60,15 +52,12 @@ func (m *memory) writable(dir string) error {
 	return m.fail[dir]
 }
 
-// Spoil makes every write into dir fail with err, until err is nil. It works
-// only on a Disk in memory.
 func (d Disk) Spoil(dir string, err error) {
 	d.mem.mu.Lock()
 	defer d.mem.mu.Unlock()
 	d.mem.fail[dir] = err
 }
 
-// MakePrivateDir creates path and its parents and checks that it is private.
 func (d Disk) MakePrivateDir(path string) error {
 	if d.mem == nil {
 		return MakePrivateDir(path)
@@ -83,8 +72,7 @@ func (d Disk) MakePrivateDir(path string) error {
 	return nil
 }
 
-// AddDir creates one new directory. Its name survives a power cut, because the
-// parent is flushed too.
+// The parent is flushed too, or the name would not survive a power cut.
 func (d Disk) AddDir(path string) error {
 	if d.mem == nil {
 		if err := os.Mkdir(path, 0o700); err != nil {
@@ -104,7 +92,6 @@ func (d Disk) AddDir(path string) error {
 	return nil
 }
 
-// WriteAtomic replaces path with data.
 func (d Disk) WriteAtomic(path string, data []byte, perm fs.FileMode, durable bool) error {
 	if d.mem == nil {
 		return WriteAtomic(path, data, perm, durable)
@@ -118,7 +105,6 @@ func (d Disk) WriteAtomic(path string, data []byte, perm fs.FileMode, durable bo
 	return nil
 }
 
-// ReadFile returns the content of path.
 func (d Disk) ReadFile(path string) ([]byte, error) {
 	if d.mem == nil {
 		return os.ReadFile(path)
@@ -132,7 +118,6 @@ func (d Disk) ReadFile(path string) ([]byte, error) {
 	return slices.Clone(data), nil
 }
 
-// Exists reports whether any entry is at path. It follows no symlink.
 func (d Disk) Exists(path string) bool {
 	if d.mem == nil {
 		_, err := os.Lstat(path)
@@ -145,7 +130,6 @@ func (d Disk) Exists(path string) bool {
 	return file || dir
 }
 
-// Entries lists dir by name.
 func (d Disk) Entries(dir string) ([]Entry, error) {
 	var out []Entry
 	if d.mem == nil {
@@ -178,7 +162,6 @@ func (d Disk) Entries(dir string) ([]Entry, error) {
 	return out, nil
 }
 
-// RemoveAll removes path and everything below it.
 func (d Disk) RemoveAll(path string) error {
 	if d.mem == nil {
 		return os.RemoveAll(path)
@@ -217,8 +200,6 @@ func (m *memory) lane(path string) (chan struct{}, error) {
 	return m.locks[path], nil
 }
 
-// Lock takes the exclusive lock at path and waits for it until ctx ends. An
-// ended ctx still gets one try.
 func (d Disk) Lock(ctx context.Context, path string) (*FileLock, error) {
 	if d.mem == nil {
 		return Lock(ctx, path)
@@ -238,7 +219,6 @@ func (d Disk) Lock(ctx context.Context, path string) (*FileLock, error) {
 	}
 }
 
-// TryLock takes the exclusive lock at path, or reports false if it is held.
 func (d Disk) TryLock(path string) (*FileLock, bool, error) {
 	if d.mem == nil {
 		return TryLock(path)
@@ -255,7 +235,6 @@ func (d Disk) TryLock(path string) (*FileLock, bool, error) {
 	}
 }
 
-// Open opens path for reading.
 func (d Disk) Open(path string) (*File, error) {
 	if d.mem == nil {
 		f, err := os.Open(path)
@@ -267,8 +246,6 @@ func (d Disk) Open(path string) (*File, error) {
 	return &File{mem: d.mem, path: path}, nil
 }
 
-// Append opens path for writing at its end and creates it if needed. The
-// second result is its size.
 func (d Disk) Append(path string) (*File, int64, error) {
 	if d.mem == nil {
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
@@ -290,7 +267,6 @@ func (d Disk) Append(path string) (*File, int64, error) {
 	return &File{mem: d.mem, path: path}, int64(len(d.mem.files[path])), nil
 }
 
-// ReadAt implements io.ReaderAt.
 func (f *File) ReadAt(p []byte, off int64) (int, error) {
 	if f.mem == nil {
 		return f.real.ReadAt(p, off)
@@ -308,7 +284,6 @@ func (f *File) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// Write implements io.Writer.
 func (f *File) Write(p []byte) (int, error) {
 	if f.mem == nil {
 		return f.real.Write(p)
@@ -322,7 +297,6 @@ func (f *File) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Close implements io.Closer.
 func (f *File) Close() error {
 	if f.mem == nil {
 		return f.real.Close()

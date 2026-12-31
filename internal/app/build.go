@@ -21,7 +21,6 @@ import (
 	"github.com/serhii12/burst/internal/provider/instabox"
 )
 
-// part is what every Adapter needs from its account and profile.
 type part struct {
 	account    provider.AccountKey
 	key        fsx.Secret
@@ -29,16 +28,14 @@ type part struct {
 	agent      string
 	size       provider.Size
 	maxSource  int64
-	baseURL    string // of a cluster that somebody runs themselves
+	baseURL    string
 	options    json.RawMessage
-	reaperOnly bool // the account has no profile, so nothing is ever created there
+	reaperOnly bool
 
-	// Tests point an Adapter at a simulated cloud. Production leaves these empty.
 	endpoint, endpoint2 string
 	transport           http.RoundTripper
 }
 
-// guestOptions are options of the guest, not of the cloud.
 type guestOptions struct {
 	GuestUser  string `json:"guest_user"`
 	WaitDocker bool   `json:"wait_docker"`
@@ -84,7 +81,6 @@ type agent37Options struct {
 	UploadParallel int      `json:"upload_parallel"`
 }
 
-// buildProvider knows the clouds by name. An experimental one is only in a build that asks for it.
 func buildProvider(p part) (provider.Provider, guestOptions, error) {
 	key := p.key.Reveal
 	raw := p.options
@@ -138,13 +134,11 @@ func buildProvider(p part) (provider.Provider, guestOptions, error) {
 	return experimental(p, raw)
 }
 
-// secrets are the loaded keys: one per account, and the reap keyring.
 type secrets struct {
 	accounts map[string]fsx.Secret
 	reap     map[string]fsx.Secret
 }
 
-// all returns every value that must never leave the machine.
 func (s secrets) all() []fsx.Secret {
 	var out []fsx.Secret
 	for _, m := range []map[string]fsx.Secret{s.accounts, s.reap} {
@@ -169,8 +163,7 @@ func (c config) secret(rel string) (fsx.Secret, error) {
 	return s, err
 }
 
-// loadSecrets reads all keys. An account whose key fails is left out and
-// reported, so that reap can still clean the others.
+// An account whose key fails is left out and reported, so that reap can still clean the others.
 func (c config) loadSecrets() (secrets, *provider.Keyring, error, error) {
 	s := secrets{accounts: map[string]fsx.Secret{}, reap: map[string]fsx.Secret{}}
 	keys := map[string][]byte{}
@@ -197,8 +190,6 @@ func (c config) loadSecrets() (secrets, *provider.Keyring, error, error) {
 	return s, ring, errors.Join(partial...), nil
 }
 
-// readable returns the keys that can be read. That is enough to hide them, so a command that
-// only prints still works on a machine with a broken one.
 func (c config) readable() []fsx.Secret {
 	files := slices.Collect(maps.Values(c.ReapKeys.Files))
 	for _, a := range c.Accounts {
@@ -215,8 +206,6 @@ func (c config) readable() []fsx.Secret {
 
 type builder func(part) (provider.Provider, guestOptions, error)
 
-// profiles builds the Adapters in the configured order. Broken ones are
-// reported next to the good ones.
 func (c config) profiles(s secrets, size provider.Size, agent string, build builder) ([]engine.Profile, error) {
 	pacers := map[string]*httpx.Pacer{}
 	for name, a := range c.Accounts {
@@ -229,7 +218,7 @@ func (c config) profiles(s secrets, size provider.Size, agent string, build buil
 		ac := c.Accounts[pc.Account]
 		key, ok := s.accounts[pc.Account]
 		if !ok {
-			continue // loadSecrets has reported it
+			continue
 		}
 		p, guest, err := build(part{
 			account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: pacers[pc.Account],
@@ -256,8 +245,6 @@ func (a accountConfig) pacer() *httpx.Pacer {
 	return httpx.NewPacer(n, max(n/8, 2), a.HTTPPerMin)
 }
 
-// reapers builds an Adapter for each account that has no profile. It only lists
-// and deletes, so the options that a create needs are fixed here.
 func (c config) reapers(s secrets, agent string, build builder) ([]engine.Profile, error) {
 	covered := map[string]bool{}
 	for _, p := range c.Profiles {

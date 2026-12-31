@@ -1,8 +1,3 @@
-// Package boat is the Adapter for Boat v1.
-//
-// A Boat sandbox gets the owner's secrets unless the create request says no,
-// so the isolation flags are constants here and the reply is checked too. The
-// timer stops a sandbox and erases its disk, but never removes its record.
 package boat
 
 import (
@@ -33,31 +28,29 @@ const (
 	name      = "boat"
 	endpoint  = "https://boat.dev/api/v1"
 	workDir   = "/home/user/burst" // files may only live below /home/user and /tmp
-	directMax = 4 << 20            // of one JSON file call, below the 5 MiB limit
+	directMax = 4 << 20
 	replyMax  = 8 << 20
 	signedTTL = 60 // seconds, short because an open upload link delays a delete
 )
 
-// Config is one Boat profile.
 type Config struct {
 	Account   provider.AccountKey
 	Key       func() string
 	Pacer     *httpx.Pacer
 	UserAgent string
-	Endpoint  string            // tests only
-	Transport http.RoundTripper // tests only
+	Endpoint  string
+	Transport http.RoundTripper
 
-	Org              string // sent as X-Boat-Org
-	From             string // saved snapshot
+	Org              string
+	From             string
 	Egress           []string
 	DenyEgress       bool
-	InboundClosed    bool // only Boat itself may connect
+	InboundClosed    bool
 	DisablePresigned bool
 	MaxSourceBytes   int64
-	Size             provider.Size // checked against the plan by Preflight
+	Size             provider.Size
 }
 
-// Adapter implements provider.Provider.
 type Adapter struct {
 	c    Config
 	http *httpx.Client
@@ -66,7 +59,6 @@ type Adapter struct {
 
 var _ provider.Provider = (*Adapter)(nil)
 
-// New checks the config. It makes no request.
 func New(c Config) (*Adapter, error) {
 	if c.Account.Provider != name || c.Account.AccountID == "" || c.Key == nil {
 		return nil, errors.New("boat: account or key is missing")
@@ -113,7 +105,6 @@ func machineType(s provider.Size) (string, bool) {
 	return "", false
 }
 
-// Traits implements provider.Provider.
 func (a *Adapter) Traits() provider.Traits {
 	return provider.Traits{
 		Provider: name, Account: a.c.Account, MaxTTL: 24 * time.Hour,
@@ -124,7 +115,7 @@ func (a *Adapter) Traits() provider.Traits {
 // errorField reads both forms of "error": an object with a code and details, and
 // a plain string such as "plan_required".
 type errorField struct {
-	nested  bool // the object, whose code is never a sentence
+	nested  bool
 	Code    string
 	Details struct {
 		wait
@@ -132,12 +123,11 @@ type errorField struct {
 	}
 }
 
-// UnmarshalJSON implements json.Unmarshaler.
 func (e *errorField) UnmarshalJSON(b []byte) error {
 	if json.Unmarshal(b, &e.Code) == nil {
 		return nil
 	}
-	type object errorField // without this method
+	type object errorField
 	e.nested = true
 	return json.Unmarshal(b, (*object)(e))
 }
@@ -166,7 +156,6 @@ func fault(op string, err error) *provider.Fault {
 		if f.Kind == provider.FaultGone && body.Error.nested && body.Code != "" && body.Error.Code != "" && body.Error.Code != body.Code {
 			f.Kind, f.Effect = provider.FaultRetryable, provider.EffectUncertain // two codes, and only one says gone
 		}
-		// The cloud can say itself whether this one is worth another try.
 		switch again := body.Error.Details.Retryable; {
 		case again == nil:
 		case *again && (f.Kind == provider.FaultTerminal || f.Kind == provider.FaultInactive):
@@ -202,8 +191,7 @@ func byCode(f *provider.Fault) {
 	}
 }
 
-// call sends r and checks the envelope. A 2xx reply with "ok": false or of
-// another type than want is a failure.
+// A 2xx reply can still carry "ok": false.
 func call[T any](ctx context.Context, a *Adapter, op string, r httpx.Req, want string) (T, error) {
 	var out T
 	var raw json.RawMessage
@@ -225,7 +213,6 @@ func call[T any](ctx context.Context, a *Adapter, op string, r httpx.Req, want s
 
 func box(id string) string { return "/sandboxes/" + url.PathEscape(id) }
 
-// window is one rolling start window. The cloud leaves it out without a limit.
 type window struct {
 	Limit     int  `json:"limit"`
 	Used      int  `json:"used"`
@@ -239,8 +226,7 @@ func (w *window) limit() int {
 	return w.Limit
 }
 
-// used returns the starts that count against the limit, from every host. When
-// the two numbers of the cloud don't agree, it takes the careful one.
+// When the two numbers of the cloud don't agree, the careful one counts.
 func (w *window) used() int {
 	if w == nil || w.Limit <= 0 {
 		return 0
@@ -285,8 +271,6 @@ type limits struct {
 	} `json:"features"`
 }
 
-// Preflight checks the owner, the plan, the machine class, the network feature
-// and whether a start is possible now.
 func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	info := provider.AccountInfo{Account: a.c.Account}
 	l, err := call[limits](ctx, a, "preflight", httpx.Req{Method: "GET", Path: "/limits", Query: url.Values{"include": {"features"}}, Replay: true}, "limits.info")
@@ -320,7 +304,6 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	return info, startable(l)
 }
 
-// entitled finds a demand of this profile that the plan doesn't cover.
 func (a *Adapter) entitled(l limits, features []string) error {
 	refuse := func(format string, args ...any) error {
 		return provider.Reject(provider.FaultConfig, name, "preflight", format, args...)
@@ -343,8 +326,6 @@ func (a *Adapter) entitled(l limits, features []string) error {
 	return nil
 }
 
-// startable turns "no start now" into a wait when time or a finished sandbox
-// helps, and into a money problem when only the owner can.
 func startable(l limits) error {
 	for _, w := range []struct {
 		name  string
@@ -392,7 +373,6 @@ func (a *Adapter) network() *network {
 	return &n
 }
 
-// distinct reports whether each entry of an allow list counts and is there only once.
 func distinct(entries []string) bool {
 	seen := map[string]bool{"": true}
 	for _, e := range entries {
@@ -404,13 +384,12 @@ func distinct(entries []string) bool {
 	return true
 }
 
-// sameEntries compares two allow lists in any order. The cloud publishes no rule about
-// equal spellings, so none is guessed.
+// The cloud publishes no rule about equal spellings, so none is guessed.
 func sameEntries(a, b []string) bool {
 	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
-// text reads a JSON string. encoding/json would take a null for an empty one.
+// encoding/json would take a null for an empty text.
 func text(raw json.RawMessage) (string, bool) {
 	var s *string
 	if json.Unmarshal(raw, &s) != nil || s == nil {
@@ -419,7 +398,7 @@ func text(raw json.RawMessage) (string, bool) {
 	return *s, true
 }
 
-// entries reads an allow list of a reply. A null in it would pass for an empty text.
+// A null in the list would pass for an empty text.
 func entries(raw json.RawMessage) ([]string, bool) {
 	var items []json.RawMessage
 	if json.Unmarshal(raw, &items) != nil || items == nil {
@@ -436,8 +415,6 @@ func entries(raw json.RawMessage) ([]string, bool) {
 	return out, distinct(out)
 }
 
-// checkNetwork compares the rules in a reply with the ones of this profile. pending means that
-// the cloud still works on them. Any code but "" keeps the sandbox from running a job.
 func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) {
 	const unproven, mismatch = "network_unproven", "network_mismatch"
 	var got map[string]json.RawMessage
@@ -467,7 +444,7 @@ func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) 
 	if !okMode || !okAllow {
 		return false, unproven
 	}
-	for _, name := range []string{"httpsAllow", "inboundAllow"} { // burst asks for neither
+	for _, name := range []string{"httpsAllow", "inboundAllow"} {
 		var extra []json.RawMessage
 		if raw, sent := got[name]; !sent {
 			continue
@@ -491,7 +468,7 @@ func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) 
 		fits = fits && mode == "allow" && sameEntries(allow, want.Allow)
 	case "deny":
 		fits = fits && mode == "deny" && len(allow) == 0
-	default: // only the way in is closed, so the way out is as the cloud likes it
+	default:
 		fits = fits && (mode == "open" || mode == "deny") && len(allow) == 0
 	}
 	if !fits {
@@ -500,8 +477,7 @@ func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) 
 	return false, ""
 }
 
-// createRequest has no field for an environment, a variable, a count, a script
-// or a prompt. The isolation flags have no omitempty, so they are always sent.
+// The isolation flags have no omitempty: without them the sandbox gets the secrets of the owner.
 type createRequest struct {
 	Name       string            `json:"name"`
 	Type       string            `json:"type"`
@@ -512,7 +488,7 @@ type createRequest struct {
 	FailFast   bool              `json:"failFast"`
 	TTLSeconds int64             `json:"ttlSeconds"`
 	From       string            `json:"from,omitempty"`
-	KeepFiles  *bool             `json:"keepFiles,omitempty"` // valid only with from
+	KeepFiles  *bool             `json:"keepFiles,omitempty"`
 	Network    *network          `json:"network,omitempty"`
 }
 
@@ -529,8 +505,7 @@ type single struct {
 	Sandbox json.RawMessage `json:"sandbox"`
 }
 
-// decode also returns the fields by their exact names. encoding/json ignores the case of a
-// name, and a proof of the isolation must not.
+// encoding/json ignores the case of a name, and a proof of the isolation must not.
 func (r single) decode(op string) (sandbox, map[string]json.RawMessage, error) {
 	var s sandbox
 	var fields map[string]json.RawMessage
@@ -566,14 +541,11 @@ func (a *Adapter) observe(s sandbox, ref provider.Ref) provider.Observation {
 	return obs
 }
 
-// refuse keeps a sandbox without its isolation from running a job. It still tells whose it is,
-// so that the caller can delete it.
 func refuse(obs provider.Observation, code, why string) (provider.Observation, error) {
 	obs.Phase = provider.PhaseUnknown
 	return obs, &provider.Fault{Kind: provider.FaultIsolation, Effect: provider.EffectAccepted, Provider: name, Op: "inspect", Code: code, Err: errors.New(why)}
 }
 
-// withoutLogins wants the word of the cloud that a ready sandbox holds no personal logins.
 func withoutLogins(obs provider.Observation, fields map[string]json.RawMessage) (provider.Observation, error) {
 	switch raw := string(fields["holdsCreatorLogins"]); {
 	case obs.Phase != provider.PhaseReady || raw == "false":
@@ -584,7 +556,6 @@ func withoutLogins(obs provider.Observation, fields map[string]json.RawMessage) 
 	return refuse(obs, "isolation_unproven", "the cloud doesn't say whether the sandbox holds your personal logins")
 }
 
-// awaitsNetwork is what a caller does while nothing proves the network rules: ask again.
 func awaitsNetwork(obs provider.Observation) provider.Observation {
 	obs.Phase, obs.Reason = provider.PhasePending, "network_pending"
 	return obs
@@ -594,7 +565,6 @@ func awaitsNetwork(obs provider.Observation) provider.Observation {
 // command works any more, but the sandbox still costs money.
 func (s sandbox) degraded() bool { return s.Health == "degraded" }
 
-// Create implements provider.Provider.
 func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observation, error) {
 	kind, ok := machineType(s.Size)
 	if !ok {
@@ -631,13 +601,12 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 type deletion struct {
 	Operation struct {
 		ID     string `json:"id"`
-		Kind   string `json:"kind"` // of what it deletes, a sandbox or a snapshot
+		Kind   string `json:"kind"`
 		Status string `json:"status"`
 		Target string `json:"targetId"`
 	} `json:"operation"`
 }
 
-// Inspect implements provider.Provider.
 func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
 	if ref.DeleteOp != "" {
 		d, err := call[deletion](ctx, a, "delete", httpx.Req{Method: "GET", Path: "/deletion-operations/" + url.PathEscape(ref.DeleteOp), Replay: true, Cleanup: true, Strict: true}, "deletion.operation")
@@ -677,8 +646,7 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 	return obs, nil
 }
 
-// observe reads the state of the deletion ref.DeleteOp, and refuses any other operation. A
-// blocked one makes no progress by itself, so it is an error and never "still removing".
+// A blocked deletion makes no progress by itself, so it is an error and never "still removing".
 func (d deletion) observe(ref provider.Ref) (provider.Observation, error) {
 	asked := ref.ID
 	ref.ID = d.Operation.Target
@@ -708,8 +676,7 @@ type listing struct {
 	} `json:"pageInfo"`
 }
 
-// List implements provider.Provider. An unknown query parameter is an error on
-// this cloud, so only documented ones are sent.
+// An unknown query parameter is an error on this cloud.
 func (a *Adapter) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
 	return func(yield func(provider.Sandbox, error) bool) {
 		q := url.Values{"label": {provider.LabelPool + "=" + pool}, "limit": {"100"}}
@@ -760,8 +727,8 @@ type commandReply struct {
 	OOMKilled       bool   `json:"oomKilled"`
 }
 
-// Exec implements provider.Provider. The cloud has no idempotency key for a
-// command, so a lost reply is reported as uncertain and never resent here.
+// The cloud has no idempotency key for a command, so a lost reply is uncertain and never resent
+// here.
 func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 	var none provider.ExecResult
 	if err := provider.CheckCommand(cmd, provider.MaxCommandBytes); err != nil {
@@ -789,7 +756,6 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 	return provider.ExecResult{Completed: true, Exit: *out.ExitCode, Stdout: []byte(out.Stdout), Stderr: provider.Tail([]byte(out.Stderr))}, nil
 }
 
-// script runs a file step of this Adapter in the sandbox.
 func (a *Adapter) script(ctx context.Context, op string, ref provider.Ref, text string) (string, error) {
 	res, err := a.Exec(ctx, ref, provider.Command{CallID: "f-" + strconv.FormatInt(a.seq.Add(1), 10), Script: "set -eu\nLC_ALL=C; export LC_ALL\n" + text, Timeout: provider.MaxExecTimeout})
 	if err != nil {
@@ -807,8 +773,6 @@ func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + 
 
 const sumFunc = "sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }\n"
 
-// Put implements provider.Provider. Up to 4 MiB go in one JSON call. A larger
-// file uses a signed link, or pieces of 4 MiB when the sandbox accepts no link.
 func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.ReaderAt, size int64) error {
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return provider.Reject(provider.FaultTerminal, name, "put", "%w", err)
@@ -899,7 +863,6 @@ while [ "$i" -lt "$N" ]; do rm -f "$P.p$(printf %08d "$i")"; i=$((i+1)); done
 	return err
 }
 
-// Get implements provider.Provider.
 func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.Writer, limit int64) (int64, error) {
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return 0, provider.Reject(provider.FaultTerminal, name, "get", "%w", err)
@@ -986,8 +949,7 @@ while [ "$i" -lt "$N" ]; do tail -c "+$((i*C+1))" "$P" | head -c "$C" > "$D/$(pr
 	return total, nil
 }
 
-// Delete implements provider.Provider. The confirmation header must repeat the
-// exact ID.
+// The confirmation header must repeat the exact ID.
 func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, _ string) (provider.Observation, error) {
 	d, err := call[deletion](ctx, a, "delete", httpx.Req{Method: "DELETE", Path: box(ref.ID), Replay: true, Cleanup: true, Strict: true, Header: http.Header{"X-Ascii-Confirm-Delete": {ref.ID}}}, "sandbox.deleting")
 	if err != nil {
@@ -996,6 +958,6 @@ func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, _ string) (provi
 		}
 		return provider.Observation{Ref: ref, Phase: provider.PhaseGone}, nil
 	}
-	ref.DeleteOp = d.Operation.ID // news, but observe wants one
+	ref.DeleteOp = d.Operation.ID
 	return d.observe(ref)
 }

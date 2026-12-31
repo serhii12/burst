@@ -27,10 +27,9 @@ import (
 const (
 	maxJobs    = 10000
 	maxJobLine = 32 << 10
-	setupTime  = 5 * time.Minute // of the TTL, for boot, upload and collection
+	setupTime  = 5 * time.Minute
 )
 
-// jobFlags are the flags that run and wave share.
 type jobFlags struct {
 	repo, profiles, size, patch, setup, envFile string
 	ttl, timeout                                span
@@ -112,7 +111,6 @@ func (a *app) wave(ctx context.Context, args []string) (int, error) {
 	})
 }
 
-// jobLine is one line of a jobs file.
 type jobLine struct {
 	Name    string   `json:"name"`
 	Argv    []string `json:"argv"`
@@ -173,8 +171,6 @@ func (a *app) readJobs(ctx context.Context, name string, base engine.Task) ([]en
 	return out, nil
 }
 
-// jobs is the common path of run and wave. Everything that needs no network is
-// checked first, then the chosen accounts are asked, then money is spent.
 func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(engine.Task) ([]engine.Task, error)) (int, error) {
 	c, store, err := a.load(ctx, runsJobs)
 	if err != nil {
@@ -223,7 +219,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	}
 	defer unlock()
 	if err := rd.engine.Check(w.Profiles, ttl, src.Manifest.Bytes); err != nil {
-		return 0, refuse(codeExport, "", err) // the first check was fine, so it's the size
+		return 0, refuse(codeExport, "", err)
 	}
 	for _, r := range rd.engine.Preflight(ctx, w.Profiles) {
 		for _, text := range r.Info.Warnings {
@@ -241,7 +237,6 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	return a.summary(ctx, src.Wave, results, engine.ExitCode(results, ctx.Err() != nil), nil), nil
 }
 
-// plan turns the flags into checked tasks.
 func (a *app) plan(ctx context.Context, j jobFlags, rd ready, tasks func(engine.Task) ([]engine.Task, error)) ([]engine.Task, time.Duration, error) {
 	base, ttl, err := a.baseTask(ctx, j, rd)
 	if err != nil {
@@ -252,7 +247,6 @@ func (a *app) plan(ctx context.Context, j jobFlags, rd ready, tasks func(engine.
 		return nil, 0, err
 	}
 	for i, t := range all {
-		// First, because every later message and record has the name in it.
 		if rule, hit := source.HoldsToken(told(t), rd.keys.all()); hit {
 			return nil, 0, fmt.Errorf("the name, the command line or a report of job %d holds a secret (%s), use --env-file for one that the job needs", i+1, rule)
 		}
@@ -298,7 +292,7 @@ func (a *app) baseTask(ctx context.Context, j jobFlags, rd ready) (engine.Task, 
 		ttl = time.Duration(c.Defaults.TTL)
 	}
 	t.Job.Timeout = time.Duration(j.timeout)
-	if t.Job.Timeout == 0 { // a short --ttl shortens the default, never an explicit value
+	if t.Job.Timeout == 0 {
 		t.Job.Timeout = min(time.Duration(c.Defaults.JobTimeout), ttl-setupTime)
 	}
 	if j.envFile != "" {
@@ -311,14 +305,13 @@ func (a *app) baseTask(ctx context.Context, j jobFlags, rd ready) (engine.Task, 
 	return t, ttl, nil
 }
 
-// told is all of a job that others may read. The name is there twice, because a key with a
-// control character in it is whole again on a terminal.
+// The name is there twice, because a key with a control character in it is whole again on a
+// terminal.
 func told(t engine.Task) string {
 	parts := []string{t.Name, engine.Printable(t.Name), t.Job.Command, t.Job.Setup}
 	return strings.Join(slices.Concat(parts, t.Job.Argv, t.Reports), "\n")
 }
 
-// checkTask finds every problem that would otherwise cost a sandbox.
 func checkTask(t engine.Task, ttl time.Duration) error {
 	if err := t.Job.Validate(); err != nil {
 		return err
@@ -334,8 +327,7 @@ func checkTask(t engine.Task, ttl time.Duration) error {
 	return nil
 }
 
-// envFile reads job variables. A key made for the job is fine. A provider key
-// of this machine or a personal login token is not.
+// A key made for the job is fine. A provider key of this machine or a personal login token is not.
 func (a *app) envFile(ctx context.Context, name string, keys secrets) ([]guest.EnvVar, error) {
 	if err := a.allowed(ctx, "--env-file", name); err != nil {
 		return nil, err
@@ -371,8 +363,6 @@ func (a *app) envFile(ctx context.Context, name string, keys secrets) ([]guest.E
 	return env, nil
 }
 
-// repo resolves the working tree and checks it, and its Git directory, against
-// the host policy.
 func (a *app) repo(ctx context.Context, dir string) (string, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -415,7 +405,7 @@ func (a *app) export(ctx context.Context, repo string, j jobFlags, rd ready) (en
 		MaxFile: rd.c.Source.MaxFile, MaxBytes: rd.c.Source.MaxBytes, Deny: rd.c.Source.Deny, AllowSecret: rd.c.Source.AllowSecret, OwnKeys: rd.keys.all(),
 	})
 	if err != nil {
-		os.RemoveAll(src.Dir) // nothing uses it, and it may hold part of the tree
+		os.RemoveAll(src.Dir)
 		unlock()
 		return src, nil, err
 	}
@@ -430,8 +420,6 @@ func (a *app) export(ctx context.Context, repo string, j jobFlags, rd ready) (en
 	return src, unlock, nil
 }
 
-// summary tells how each job ended and returns the exit code of the process. A problem
-// after the jobs comes before the last record, which has the same exit code.
 func (a *app) summary(ctx context.Context, wave string, results []engine.Result, code int, after error) int {
 	debt := false
 	for _, r := range results {
@@ -457,7 +445,6 @@ func (a *app) summary(ctx context.Context, wave string, results []engine.Result,
 	return code
 }
 
-// describe says in one line how a job ended and what to do next.
 func describe(l lease.Lease) string {
 	var b strings.Builder
 	name := l.Name

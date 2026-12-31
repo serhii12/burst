@@ -1,16 +1,3 @@
-// Package boxd is the Adapter for boxd.sh and for clusters that run boxd themselves.
-//
-// boxd speaks gRPC, and this package speaks just enough of it: wire.go holds the messages,
-// frame.go one reply, rpc.go one call and its faults, zone.go the regions of a cluster, and
-// stream.go commands and files.
-//
-// A cluster can have several regions. Each keeps machines of its own, so an ID here names its
-// region too, and only a scan of every region is a complete one.
-//
-// A machine proves its owner only when boxd still has the labels that it was born with. Labels
-// can be edited and copied later, and a fork inherits them.
-//
-// Nobody has run this package against a live cluster yet, so an ordinary build leaves it out.
 package boxd
 
 import (
@@ -35,39 +22,36 @@ const (
 	endpoint   = "https://boxd.sh:9443"
 	workDir    = "/home/boxd/burst"
 	mediaType  = "application/grpc-web+proto"
-	denyAll    = "none" // the whole egress list of a machine without a network
+	denyAll    = "none"
 	defaultMax = 512 << 20
-	destroyed  = "destroyed" // the DeleteOp of a deletion
+	destroyed  = "destroyed"
 )
 
-// Config is one boxd profile.
 type Config struct {
-	Account        provider.AccountKey // the account ID is the ID of the org
+	Account        provider.AccountKey
 	Key            func() string
 	Pacer          *httpx.Pacer
 	UserAgent      string
-	BaseURL        string            // empty means boxd.sh
-	Transport      http.RoundTripper // tests only
-	Region         string            // empty means the home region of the org
-	Egress         []string          // hosts and addresses that a machine may reach, empty means all
+	BaseURL        string
+	Transport      http.RoundTripper
+	Region         string
+	Egress         []string
 	DenyEgress     bool
 	MaxSourceBytes int64
-	Size           provider.Size // checked against the org by Preflight
+	Size           provider.Size
 }
 
 var _ provider.Provider = (*Adapter)(nil)
 
-// Adapter implements provider.Provider.
 type Adapter struct {
 	c      Config
-	host   string // of BaseURL. Every region has to live below it
+	host   string
 	base   lane
 	dir    atomic.Pointer[directory]
 	slug   atomic.Pointer[string] // org slug from ListOrgs; ListVars requires slug, not org ID
-	noVars atomic.Bool            // the org and the person had no variables at the last look
+	noVars atomic.Bool
 }
 
-// New checks the config. It makes no request.
 func New(c Config) (*Adapter, error) {
 	if id := c.Account.AccountID; c.Account.Provider != name || !plain(id) || len(id) > maxID || c.Key == nil {
 		return nil, errors.New("boxd: account or key is missing, account_id is the ID of the org")
@@ -96,14 +80,13 @@ func New(c Config) (*Adapter, error) {
 		c.MaxSourceBytes = defaultMax
 	}
 	if c.Transport == nil {
-		c.Transport = httpx.NewTransport() // shared by all regions
+		c.Transport = httpx.NewTransport()
 	}
 	a := &Adapter{c: c, host: host}
 	a.base = lane{http: a.client(host, port)}
 	return a, nil
 }
 
-// Traits implements provider.Provider.
 func (a *Adapter) Traits() provider.Traits {
 	return provider.Traits{
 		Provider: name, Account: a.c.Account, MaxTTL: 23*time.Hour + 50*time.Minute,
@@ -111,12 +94,10 @@ func (a *Adapter) Traits() provider.Traits {
 	}
 }
 
-// plain accepts printable ASCII without a space.
 func plain(s string) bool {
 	return s != "" && !strings.ContainsFunc(s, func(c rune) bool { return c <= ' ' || c > '~' })
 }
 
-// boxSize gives a size in the words of a spec and as numbers.
 func boxSize(s provider.Size) (string, machineSize, bool) {
 	switch s {
 	case provider.SizeSmall:
@@ -129,7 +110,6 @@ func boxSize(s provider.Size) (string, machineSize, bool) {
 	return "", machineSize{}, false
 }
 
-// Preflight checks the org, its variables, the region and the machine size.
 func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	info, e, id := provider.AccountInfo{Account: a.c.Account}, errand{op: "preflight"}, a.c.Account.AccountID
 	a.noVars.Store(false) // an old answer must not outlive a check that fails
@@ -171,7 +151,6 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	return info, nil
 }
 
-// member wants the org of the account among those that the key can see.
 func (a *Adapter) member(ctx context.Context, e errand) error {
 	id := a.c.Account.AccountID
 	r, err := unary(ctx, a, call{errand: e, method: listOrgs, lane: a.base, replay: true}, decodeOrgs)
@@ -191,8 +170,7 @@ func (a *Adapter) member(ctx context.Context, e errand) error {
 	return f
 }
 
-// checkVars refuses an org or a person with variables, because boxd puts them into every
-// machine and no create can keep them out. One that is added later stays unseen.
+// boxd puts variables of the org or the person into every machine, and no create can keep them out.
 func (a *Adapter) checkVars(ctx context.Context, e errand) error {
 	a.noVars.Store(false)
 	err := a.askVars(ctx, e)
@@ -224,8 +202,8 @@ func (a *Adapter) askVars(ctx context.Context, e errand) error {
 	return nil
 }
 
-// Create implements provider.Provider. The name of the machine is the only thing that keeps
-// two creates of one lease apart, so a name that is taken is looked at.
+// Only the name of the machine keeps two creates of one lease apart, so a name that is taken is
+// looked at.
 func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observation, error) {
 	var none provider.Observation
 	e, labels := errand{op: "create"}, s.Owner.Labels()
@@ -262,15 +240,13 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	return provider.Observation{Ref: provider.Ref{ID: joinRef(l.id, r.id)}, Phase: provider.PhasePending}, nil
 }
 
-// unsent marks an error of the questions before the request itself, which never left.
 func unsent(err error) error {
 	f := *provider.AsFault(err)
 	f.Effect = provider.EffectRejected
 	return &f
 }
 
-// adopt looks at the machine that has the name of o. It is ours only when it was born with
-// exactly our labels. Else another one has the name, or the look proves nothing.
+// A machine is ours only when it was born with exactly our labels.
 func (a *Adapter) adopt(ctx context.Context, e errand, l lane, o provider.Owner, size string, cause error) (provider.Observation, error) {
 	taken := &provider.Fault{Kind: provider.FaultRetryable, Provider: name, Op: e.op, Status: http.StatusConflict, Code: "name_taken", Err: errors.New("the name of the sandbox is taken")}
 	m, err := unary(ctx, a, call{errand: e, method: getVM, lane: l, message: encodeName(o.Name()), replay: true}, decodeOneMachine)
@@ -293,7 +269,7 @@ func (a *Adapter) adopt(ctx context.Context, e errand, l lane, o provider.Owner,
 		return provider.Observation{}, taken
 	}
 	if m.born.size != size || !maps.Equal(m.born.labels, o.Labels()) {
-		return provider.Observation{}, taken // ours, but not as we asked for it
+		return provider.Observation{}, taken
 	}
 	return provider.Observation{Ref: provider.Ref{ID: id}, Phase: provider.PhasePending}, nil
 }
@@ -341,7 +317,6 @@ func (m machine) birth() time.Time {
 	return time.Unix(m.created, 0).UTC()
 }
 
-// Inspect implements provider.Provider.
 func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
 	obs, e := provider.Observation{Ref: ref}, errand{op: "inspect", cleanup: ref.DeleteOp != ""}
 	l, id, err := a.find(ctx, e, ref.ID)
@@ -379,8 +354,6 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 	return obs, nil
 }
 
-// unfit says why no job may run in a machine that is up. The machine exists, so it has to be
-// deleted.
 func (a *Adapter) unfit(m machine, obs provider.Observation) *provider.Fault {
 	bad := func(kind provider.FaultKind, code, why string) *provider.Fault {
 		return &provider.Fault{Kind: kind, Effect: provider.EffectAccepted, Provider: name, Op: "inspect", Status: http.StatusOK, Code: code, Err: errors.New(why)}
@@ -416,15 +389,12 @@ func (a *Adapter) unfit(m machine, obs provider.Observation) *provider.Fault {
 	return nil
 }
 
-// bare reports whether a spec asks for nothing that could bring somebody's data along.
 func (s machineSpec) bare() bool {
 	return !s.based && !s.assigned && s.networks+s.connections+s.agents+s.afterBoot == 0
 }
 
 func unique(list []string) []string { return slices.Compact(slices.Sorted(slices.Values(list))) }
 
-// List implements provider.Provider. It asks each region where the org can have a machine, and
-// each other one in which the cloud counts some. It ends well only after all of them.
 func (a *Adapter) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
 	return func(yield func(provider.Sandbox, error) bool) {
 		e := errand{op: "list", cleanup: true}
@@ -478,8 +448,6 @@ func unswept(e errand, region string) *provider.Fault {
 	return &provider.Fault{Kind: provider.FaultRetryable, Provider: name, Op: e.op, Status: http.StatusOK, Code: "unswept_region", Err: fmt.Errorf("the org has machines in region %q, which burst can't ask", provider.SafeCode(region))}
 }
 
-// sweep reads all machines of one region before anybody sees the first of them. It notes in
-// counted where the cloud knows of more.
 func (a *Adapter) sweep(ctx context.Context, e errand, d *directory, region string, seen, counted map[string]bool) ([]provider.Sandbox, error) {
 	l, err := d.lane(e.op, region)
 	if err != nil {
@@ -509,8 +477,7 @@ func (a *Adapter) sweep(ctx context.Context, e errand, d *directory, region stri
 	return out, nil
 }
 
-// Delete implements provider.Provider. The reply only says that the cloud has begun. The next
-// Inspect brings the proof, because boxd doesn't know a destroyed machine any more.
+// The reply only says that the cloud has begun. The next Inspect brings the proof.
 func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, _ string) (provider.Observation, error) {
 	obs, e := provider.Observation{Ref: ref}, errand{op: "delete", cleanup: true}
 	l, id, err := a.find(ctx, e, ref.ID)

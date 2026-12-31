@@ -22,8 +22,6 @@ const (
 	statusHeader = "Grpc-Status"
 )
 
-// replyState is how far one reply has come. Only a closed one that then ends says anything
-// about a machine.
 type replyState uint8
 
 const (
@@ -33,17 +31,15 @@ const (
 	replyBroken
 )
 
-// replyEvent is what the body of a reply shows.
 type replyEvent uint8
 
 const (
 	seesData replyEvent = iota
 	seesTrailer
-	seesEnd    // a clean end of the body
-	seesDamage // anything else: a cut, a wrong flag, a frame over its limit
+	seesEnd
+	seesDamage
 )
 
-// after is the whole grammar of a reply. single means that the call has one message at most.
 func (s replyState) after(e replyEvent, single bool) replyState {
 	switch {
 	case s == replyOpen && e == seesData, s == replyData && e == seesData && !single:
@@ -56,27 +52,23 @@ func (s replyState) after(e replyEvent, single bool) replyState {
 	return replyBroken
 }
 
-// replyError says why a reply can't be trusted. It never quotes the reply.
 type replyError string
 
-// Error implements error.
 func (e replyError) Error() string { return "the reply " + string(e) }
 
-// frame puts a message on the wire.
 func frame(message []byte) []byte {
 	b := make([]byte, frameHead, frameHead+len(message))
 	binary.BigEndian.PutUint32(b[1:], uint32(len(message)))
 	return append(b, message...)
 }
 
-// steady repeats the first error of a reader. io.ReadFull drops one that comes with the last
-// byte it wants, and then a cut could pass for a clean end.
+// io.ReadFull drops an error that comes with the last byte it wants, and then a cut could pass for
+// a clean end.
 type steady struct {
 	from io.Reader
 	err  error
 }
 
-// Read implements io.Reader.
 func (s *steady) Read(p []byte) (int, error) {
 	if s.err != nil {
 		return 0, s.err
@@ -86,19 +78,17 @@ func (s *steady) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// reply reads the frames of one HTTP 200.
 type reply struct {
 	state  replyState
 	single bool
-	most   int64 // bytes of one message
-	frames int   // of data
+	most   int64
+	frames int
 	end    trailer
 	http   *http.Response
 	body   *steady
-	room   []byte // of the last message, used again for the next
+	room   []byte
 }
 
-// openReply checks the headers. Only a refusal may come in them, with nothing behind it.
 func openReply(resp *http.Response, single bool, most int64) (*reply, error) {
 	r := &reply{single: single, most: most, http: resp, body: &steady{from: resp.Body}}
 	kind, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -132,8 +122,6 @@ func (r *reply) damage(why string) error {
 	return replyError(why)
 }
 
-// next returns the next message, which is good until the call after it. io.EOF means that the
-// reply is complete, and then end holds its status.
 func (r *reply) next() ([]byte, error) {
 	switch r.state {
 	case replyClosed:
@@ -181,7 +169,6 @@ func (r *reply) next() ([]byte, error) {
 	return nil, r.finish()
 }
 
-// finish wants the clean end of the body after the trailer.
 func (r *reply) finish() error {
 	var extra [1]byte
 	n, err := io.ReadFull(r.body, extra[:])
@@ -199,8 +186,6 @@ func (r *reply) finish() error {
 	return io.EOF
 }
 
-// only returns the one message of a reply with status 0, or nil and a good end with another
-// status.
 func (r *reply) only() ([]byte, error) {
 	message, err := r.next()
 	if err == io.EOF {
@@ -215,7 +200,6 @@ func (r *reply) only() ([]byte, error) {
 	return message, nil
 }
 
-// trailer is how the cloud says that a call ended.
 type trailer struct {
 	code    int
 	message string // only compared with fixed texts, never shown
@@ -230,7 +214,6 @@ const (
 	keyWait    = "retry-after"
 )
 
-// keep notes the four fields that matter, each at most once.
 func keep(kept map[string]string, name, value string) error {
 	switch name {
 	case keyStatus, keyMessage, keyReason, keyWait:
@@ -276,7 +259,6 @@ func parseTrailer(text string) (trailer, error) {
 	return settle(kept)
 }
 
-// token reports whether s can be the name of an HTTP header.
 func token(s string) bool {
 	return s != "" && !strings.ContainsFunc(s, func(c rune) bool {
 		return (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && !strings.ContainsRune("!#$%&'*+-.^_`|~", c)

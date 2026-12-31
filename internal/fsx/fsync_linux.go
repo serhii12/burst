@@ -6,7 +6,6 @@ import (
 	"syscall"
 )
 
-// SyncFile flushes f to stable storage.
 func SyncFile(f *os.File) error {
 	_, err := flush(f)
 	return err

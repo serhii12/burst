@@ -18,57 +18,46 @@ import (
 
 const day = 24 * time.Hour
 
-// Limits are the caps for one admission. Zero means no cap.
 type Limits struct {
 	MaxLive        int
 	ProfileMaxLive int
 	PerMinute      int
 	PerHour        int
 	PerDay         int
-	MemoryMiB      int64 // awake RAM ceiling, safety margin already taken off
+	MemoryMiB      int64
 }
 
-// Account is the durable quota state of one cloud account. Every profile and
-// every process on this machine shares it. Its size doesn't grow with the jobs.
 type Account struct {
 	Key    provider.AccountKey `json:"key"`
-	Starts []Tally             `json:"starts"`          // oldest first
-	Rooms  map[string]Room     `json:"rooms,omitempty"` // by window
+	Starts []Tally             `json:"starts"`
+	Rooms  map[string]Room     `json:"rooms,omitempty"`
 	// StartsObservedAt is when the cloud was asked for the answer behind Rooms. One
 	// that was asked for earlier but comes later must not replace it.
 	StartsObservedAt time.Time              `json:"starts_observed_at,omitzero"`
-	Cooldowns        map[string]time.Time   `json:"cooldowns"` // lane to not-before
-	Live             map[string]Reservation `json:"live"`      // lease ID to slot
+	Cooldowns        map[string]time.Time   `json:"cooldowns"`
+	Live             map[string]Reservation `json:"live"`
 }
 
-// Tally counts the create requests of one second. After a minute it covers a
-// whole minute, so a day never has more than about 1500 of them.
 type Tally struct {
-	At   time.Time `json:"at"` // of the last one, rounded up to a second
-	N    int       `json:"n"`
-	Void int       `json:"void,omitempty"` // of N: the cloud made no sandbox
-	// Known is when the last finished one of them got the name of its sandbox.
+	At    time.Time `json:"at"`
+	N     int       `json:"n"`
+	Void  int       `json:"void,omitempty"`
 	Known time.Time `json:"known,omitzero"`
 	// Lead is how many seconds before At the first one of them was admitted, at least one.
 	// Zero comes from an older version, which didn't write it down, and nobody can tell now.
 	Lead int64 `json:"lead,omitempty"`
 }
 
-// first is a moment that is surely before each start in t, by the clock of this machine and
-// by that of the cloud. It needs a Lead.
 func (t Tally) first() time.Time { return t.At.Add(-time.Duration(t.Lead) * time.Second) }
 
-// after reports whether each start in t is surely younger than from.
 func (t Tally) after(from time.Time) bool { return t.Lead > 0 && t.first().After(from) }
 
-// led returns t with the Lead that reaches back to at.
 func (t Tally) led(at time.Time) Tally {
 	t.Lead = max(int64((t.At.Sub(at)+time.Second-1)/time.Second), 1)
 	return t
 }
 
-// with joins two entries. The later one gives the time from which both age. An unknown
-// Lead stays unknown.
+// The later one gives the time from which both age. An unknown Lead stays unknown.
 func (t Tally) with(o Tally) Tally {
 	sum := Tally{At: later(t.At, o.At), N: t.N + o.N, Void: t.Void + o.Void, Known: later(t.Known, o.Known)}
 	if t.Lead <= 0 || o.Lead <= 0 {
@@ -81,43 +70,31 @@ func (t Tally) with(o Tally) Tally {
 	return sum.led(first)
 }
 
-// Room is how many starts of this machine fit into a window next to those of
-// other hosts. Nobody knows when those were, so it holds for a whole window.
+// Nobody knows when the starts of other hosts were, so this holds for a whole window.
 type Room struct {
 	Starts int       `json:"starts"`
-	Seen   time.Time `json:"seen"` // when the answer came, so no start in it is younger
+	Seen   time.Time `json:"seen"`
 }
 
-// Reservation is one slot in use.
 type Reservation struct {
 	Profile   string    `json:"profile"`
 	AwakeMiB  int64     `json:"awake_mib,omitempty"`
-	Since     time.Time `json:"since"`               // of its start, as the windows count it
-	Started   bool      `json:"started,omitempty"`   // the cloud has it. Before that, it may come at any time
-	Forgotten bool      `json:"forgotten,omitempty"` // its start doesn't count
+	Since     time.Time `json:"since"`
+	Started   bool      `json:"started,omitempty"`
+	Forgotten bool      `json:"forgotten,omitempty"`
 }
 
-// AccountLane is the cooldown lane of the whole account.
 const AccountLane = "account"
 
-// ProfileLane is the cooldown lane of one profile.
 func ProfileLane(name string) string { return "profile:" + name }
 
-// Denied says which limit stopped an admission. RetryAt is zero when only a
-// release can help.
 type Denied struct {
 	Reason  string
 	RetryAt time.Time
-	// Stuck means that the slots are full and no living process holds one. Only a
-	// reap can free them, so not even RetryAt helps.
-	Stuck bool
-	// Ask means that starts of other hosts fill the window. At RetryAt the cloud
-	// must be asked again.
-	Ask bool
+	Stuck   bool
+	Ask     bool
 }
 
-// window is one rolling start window. again is the pause before the next look at
-// one that other hosts have filled.
 type window struct {
 	name        string
 	span, again time.Duration
@@ -157,7 +134,6 @@ func (a *Account) admit(l Lease, lim Limits, now time.Time) *Denied {
 	return nil
 }
 
-// full names the limit on live sandboxes that leaves no slot for l, or "".
 func (a *Account) full(l Lease, lim Limits) string {
 	inProfile, awake := 0, int64(0)
 	for _, r := range a.Live {
@@ -200,8 +176,6 @@ func (a *Account) closed(w window, now time.Time) *Denied {
 	return &Denied{Reason: w.name, RetryAt: t, Ask: true}
 }
 
-// opens returns when a window that holds limit starts takes one more. A time
-// that isn't after now means at once.
 func (a *Account) opens(span time.Duration, limit int, now time.Time) time.Time {
 	if limit <= 0 {
 		return now.Add(span)
@@ -222,8 +196,7 @@ func (a *Account) opens(span time.Duration, limit int, now time.Time) time.Time 
 	return now
 }
 
-// waiting counts the starts that may not have reached the cloud yet, by tally and
-// in total. Each may still come right now, so none of them ages.
+// Each of these starts may still reach the cloud right now, so none of them ages.
 func (a *Account) waiting() (byTally map[int]int, total int) {
 	byTally = map[int]int{}
 	for _, r := range a.Live {
@@ -240,8 +213,6 @@ func (a *Account) waiting() (byTally map[int]int, total int) {
 
 func tick(t time.Time) time.Time { return t.Add(time.Second - 1).Truncate(time.Second) }
 
-// compact drops what is older than a day and joins the seconds of each minute
-// that is over.
 func (a *Account) compact(now time.Time) {
 	out := a.Starts[:0]
 	for _, t := range a.Starts {
@@ -265,8 +236,7 @@ func later(a, b time.Time) time.Time {
 	return a
 }
 
-// count adds a start that ages from at. The cloud may have counted it at any time since it
-// was admitted.
+// The cloud may have counted the start at any time since it was admitted.
 func (a *Account) count(at, admitted time.Time) {
 	one := Tally{At: tick(at), N: 1}.led(admitted)
 	i, known := slices.BinarySearchFunc(a.Starts, one.At, func(t Tally, at time.Time) int { return t.At.Compare(at) })
@@ -277,8 +247,7 @@ func (a *Account) count(at, admitted time.Time) {
 	a.Starts = slices.Insert(a.Starts, i, one)
 }
 
-// begin lets the start of a lease age from at, when the cloud surely had it. That
-// happens once, and never makes a start older than it was.
+// This happens once, and never makes a start older than it was.
 func (a *Account) begin(id string, at time.Time) {
 	r, ok := a.Live[id]
 	if !ok || r.Started || r.Forgotten {
@@ -294,7 +263,6 @@ func (a *Account) begin(id string, at time.Time) {
 	a.Live[id] = r
 }
 
-// drop takes one start out of a tally. A negative index means that none has it.
 func (a *Account) drop(i int) {
 	if i < 0 {
 		return
@@ -304,7 +272,6 @@ func (a *Account) drop(i int) {
 	}
 }
 
-// tally finds the entry that counts a start made at since, or -1.
 func (a *Account) tally(since time.Time) int {
 	if time.Since(since) >= day {
 		return -1
@@ -312,7 +279,6 @@ func (a *Account) tally(since time.Time) int {
 	return slices.IndexFunc(a.Starts, func(t Tally) bool { return !t.At.Before(tick(since)) })
 }
 
-// forget takes back the start of a lease. Doing it twice is fine.
 func (a *Account) forget(id string) {
 	r, ok := a.Live[id]
 	if !ok || r.Forgotten {
@@ -323,11 +289,10 @@ func (a *Account) forget(id string) {
 	a.drop(a.tally(r.Since))
 }
 
-// free gives the slot of a finished lease back. The start of one that never got
-// a sandbox stays, but the cloud didn't count it.
+// The start of a lease that never got a sandbox stays, but the cloud didn't count it.
 func (a *Account) free(l Lease) {
 	if l.Named.IsZero() {
-		a.begin(l.ID, l.Updated) // its request had an end by then
+		a.begin(l.ID, l.Updated)
 	} else {
 		a.begin(l.ID, l.Named)
 	}
@@ -345,8 +310,6 @@ func (a *Account) free(l Lease) {
 	delete(a.Live, l.ID)
 }
 
-// SeeStarts stores what the cloud said about its start windows. asked is the time
-// before the question left. An answer to an older question changes nothing.
 func (s *Store) SeeStarts(ctx context.Context, k provider.AccountKey, got provider.StartLimits, asked time.Time) error {
 	asked, heard := asked.UTC().Round(0), time.Now().UTC().Round(0)
 	return s.UpdateAccount(ctx, k, func(a *Account) error {
@@ -384,8 +347,7 @@ func (s *Store) SeeStarts(ctx context.Context, k provider.AccountKey, got provid
 	})
 }
 
-// counted returns, for each tally, the starts of this machine that the cloud
-// surely knew at asked. A request that was still on its way then is none of them.
+// A request that was still on its way at asked is none of them.
 func (s *Store) counted(a *Account, asked time.Time) []int {
 	sure, open := make([]int, len(a.Starts)), make([]int, len(a.Starts))
 	for id, r := range a.Live {
@@ -406,13 +368,11 @@ func (s *Store) counted(a *Account, asked time.Time) []int {
 	return sure
 }
 
-// Backlog is what earlier runs left in the slots of an account.
 type Backlog struct {
-	Debt    bool // slots are taken, and no living process holds any of them
-	Blocked bool // and they leave no room for the lease
+	Debt    bool
+	Blocked bool
 }
 
-// Backlog looks at the slots that l would need, without taking one.
 func (s *Store) Backlog(ctx context.Context, l Lease, lim Limits) (Backlog, error) {
 	var b Backlog
 	err := s.UpdateAccount(ctx, l.Account, func(a *Account) error {
@@ -424,8 +384,6 @@ func (s *Store) Backlog(ctx context.Context, l Lease, lim Limits) (Backlog, erro
 	return b, err
 }
 
-// UpdateAccount changes the quota state of one account under its lock, for which
-// it waits until ctx ends. An error from change leaves the file as it was.
 func (s *Store) UpdateAccount(ctx context.Context, k provider.AccountKey, change func(*Account) error) error {
 	sum := sha256.Sum256([]byte(k.Provider + "|" + k.AccountID))
 	dir := filepath.Join(s.dir, "accounts", hex.EncodeToString(sum[:8]))
@@ -447,8 +405,11 @@ func (s *Store) UpdateAccount(ctx context.Context, k provider.AccountKey, change
 	case err != nil:
 		return fmt.Errorf("account state: %w", err)
 	default:
-		if err := json.Unmarshal(raw, &a); err != nil || a.Key != k {
-			return fmt.Errorf("account state %s is damaged: %v", path, err)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return fmt.Errorf("account state %s is damaged: %w", path, err)
+		}
+		if a.Key != k {
+			return fmt.Errorf("account state %s is damaged: it belongs to another account", path)
 		}
 	}
 	if a.Cooldowns == nil {
@@ -470,8 +431,6 @@ func (s *Store) UpdateAccount(ctx context.Context, k provider.AccountKey, change
 	return s.disk.WriteAtomic(path, next, 0o600, true)
 }
 
-// ForgetStart takes back the start of a lease whose request never left this
-// machine.
 func (s *Store) ForgetStart(ctx context.Context, l Lease) error {
 	return s.UpdateAccount(ctx, l.Account, func(a *Account) error {
 		a.forget(l.ID)
@@ -479,7 +438,6 @@ func (s *Store) ForgetStart(ctx context.Context, l Lease) error {
 	})
 }
 
-// Cool blocks a lane until t, unless it is already blocked for longer.
 func (s *Store) Cool(ctx context.Context, k provider.AccountKey, lane string, t time.Time) error {
 	return s.UpdateAccount(ctx, k, func(a *Account) error {
 		if t = t.UTC().Round(0); t.After(a.Cooldowns[lane]) {

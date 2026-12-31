@@ -19,7 +19,6 @@ import (
 	"github.com/serhii12/burst/internal/source"
 )
 
-// pick returns the leases that the arguments name.
 func pick(s *lease.Store, pos []string, wave string, all bool) ([]lease.Lease, error) {
 	named := len(pos)
 	if wave != "" {
@@ -48,7 +47,6 @@ func pick(s *lease.Store, pos []string, wave string, all bool) ([]lease.Lease, e
 	return out, err
 }
 
-// find reads one lease. A wrong ID is wrong usage, a damaged file is not.
 func find(s *lease.Store, id string) (lease.Lease, error) {
 	l, err := s.Get(id)
 	if errors.Is(err, lease.ErrNotFound) {
@@ -145,7 +143,6 @@ func (a *app) cancel(ctx context.Context, args []string) (int, error) {
 			errs = append(errs, err)
 			continue
 		}
-		// Only a live process reads the marker.
 		if h, free, err := s.TryAcquire(l.ID); err == nil && free {
 			errs = append(errs, h.Release(ctx))
 			a.errorf("%s has no running process. Finish it with: burst collect %s", l.ID, l.ID)
@@ -156,7 +153,6 @@ func (a *app) cancel(ctx context.Context, args []string) (int, error) {
 	return engine.ExitOK, errors.Join(errs...)
 }
 
-// waveSource loads the export that a lease started from.
 func waveSource(ctx context.Context, s *lease.Store, l lease.Lease) (engine.Source, error) {
 	dir := s.WaveDir(l.Wave)
 	m, err := source.Load(ctx, dir)
@@ -218,7 +214,6 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	return a.summary(ctx, l.Wave, results, code, copyErr), copyErr
 }
 
-// copyBundle copies the results of one lease. It never replaces a file.
 func copyBundle(ctx context.Context, from, to string) error {
 	if err := os.MkdirAll(to, 0o700); err != nil {
 		return err
@@ -337,7 +332,7 @@ func (a *app) reap(ctx context.Context, args []string) (int, error) {
 	} else if len(pos) > 0 {
 		return 0, badUsage("reap takes no argument")
 	}
-	a.mute = a.json // the report has every deletion
+	a.mute = a.json
 	u := runsJobs
 	if *stateless {
 		u = reaperOnly
@@ -371,7 +366,7 @@ func (a *app) reap(ctx context.Context, args []string) (int, error) {
 			}
 		}
 	}
-	if err = errors.Join(rd.partial, err); err != nil { // the healthy accounts are clean by now
+	if err = errors.Join(rd.partial, err); err != nil {
 		return combineExit(code, engine.ExitJobFailed), err
 	}
 	return code, nil
@@ -395,8 +390,6 @@ func (a *app) prune(ctx context.Context, args []string) (int, error) {
 	return engine.ExitOK, err
 }
 
-// privateFile creates path with data unless it exists. It reports whether it
-// wrote it.
 func privateFile(ctx context.Context, path string, data []byte) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err

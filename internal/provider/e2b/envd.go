@@ -26,32 +26,27 @@ const (
 
 	streamType = "application/connect+json"
 	fileType   = "application/octet-stream"
-	readMargin = 15 * time.Second // for the end of a command that ran out of time
+	readMargin = 15 * time.Second
 	ackMax     = 1 << 20
 
 	redacted = "[redacted]"
 )
 
-// accessToken opens the guest of one sandbox. It sits in a closure, so that a dump of a
-// struct around it shows an address and no text.
+// The token sits in a closure, so that a dump of a struct around it shows an address and no text.
 type accessToken struct{ reveal func() string }
 
 func (t accessToken) empty() bool { return t.reveal == nil }
 
-// String hides the token.
 func (accessToken) String() string { return redacted }
 
-// GoString hides it from %#v.
 func (accessToken) GoString() string { return redacted }
 
-// MarshalJSON hides it from each encoder.
 func (accessToken) MarshalJSON() ([]byte, error) { return []byte(`"` + redacted + `"`), nil }
 
-// LogValue hides it from each logger.
 func (accessToken) LogValue() slog.Value { return slog.StringValue(redacted) }
 
-// UnmarshalJSON leaves the token empty when the text can't be a header. An error would also
-// hide the owner of the sandbox, and then nobody could delete it.
+// A text that can't be a header leaves the token empty. An error would also hide the owner, and
+// then nobody could delete the sandbox.
 func (t *accessToken) UnmarshalJSON(b []byte) error {
 	*t = accessToken{}
 	var s string
@@ -67,8 +62,6 @@ func (t *accessToken) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// envdFault reads an error of the data plane. This plane knows files and processes, so it
-// never says that a sandbox is gone or that the key of the account is bad.
 func envdFault(op string, err error) *provider.Fault {
 	return planeFault(op, err, func(se *httpx.StatusError, _ errorReply, f *provider.Fault) {
 		changes := op == "exec" || op == "put"
@@ -97,8 +90,8 @@ func envdFault(op string, err error) *provider.Fault {
 	})
 }
 
-// readyDetail looks at the sandbox right before a guest call. An earlier look may have found it
-// open to the world, and the engine still collects from a sandbox that is proven to be its own.
+// An earlier look may have found the sandbox open to the world, so look again right before a guest
+// call.
 func (a *Adapter) readyDetail(ctx context.Context, op string, ref provider.Ref) (accessToken, error) {
 	unsent := func(f *provider.Fault) (accessToken, error) {
 		f.Op, f.Effect = op, provider.EffectRejected
@@ -119,8 +112,8 @@ func (a *Adapter) readyDetail(ctx context.Context, op string, ref provider.Ref) 
 	return unsent(&provider.Fault{Kind: provider.FaultRetryable, Provider: name, Code: "not_ready"})
 }
 
-// classifyEnvd reads an error of a guest call. The edge says 502 for a sandbox that is gone, that
-// sleeps or that only stumbled, so the control plane has to tell.
+// The edge says 502 for a sandbox that is gone, that sleeps or that only stumbled, so the control
+// plane has to tell.
 func (a *Adapter) classifyEnvd(ctx context.Context, op string, ref provider.Ref, err error) *provider.Fault {
 	f := envdFault(op, err)
 	if f.Status == http.StatusBadGateway {
@@ -129,8 +122,6 @@ func (a *Adapter) classifyEnvd(ctx context.Context, op string, ref provider.Ref,
 	return f
 }
 
-// corroborate asks the control plane once about a sandbox that didn't answer. Without a clear
-// word f stays as it is. The caller has given its turn at the Pacer back.
 func (a *Adapter) corroborate(ctx context.Context, op string, ref provider.Ref, f *provider.Fault) *provider.Fault {
 	obs, _, err := a.detail(ctx, provider.Ref{ID: ref.ID}, time.Time{}, false)
 	if err != nil {
@@ -151,7 +142,6 @@ func (a *Adapter) corroborate(ctx context.Context, op string, ref provider.Ref, 
 	return &told
 }
 
-// admit checks what each guest call needs before anything leaves this machine.
 func (a *Adapter) admit(op string, ref provider.Ref) error {
 	switch {
 	case a.c.ReaperOnly:
@@ -162,7 +152,6 @@ func (a *Adapter) admit(op string, ref provider.Ref) error {
 	return nil
 }
 
-// admitFile also keeps path inside of the one work directory of this cloud.
 func (a *Adapter) admitFile(op string, ref provider.Ref, path string) error {
 	if err := a.admit(op, ref); err != nil {
 		return err
@@ -180,8 +169,7 @@ func guestHeader(ref provider.Ref, token accessToken) http.Header {
 	return http.Header{"E2b-Sandbox-Id": {ref.ID}, "E2b-Sandbox-Port": {envdPort}, "X-Access-Token": {token.reveal()}}
 }
 
-// plain reports whether the header name speaks of no encoding. A second value can contradict
-// the first one, and Header.Get would hide it.
+// A second value can contradict the first one, and Header.Get would hide it.
 func plain(h http.Header, name string) bool {
 	switch values := h.Values(name); len(values) {
 	case 0:
@@ -192,7 +180,6 @@ func plain(h http.Header, name string) bool {
 	return false
 }
 
-// carriesStream wants the one type of a command, and no encoding around or inside of it.
 func carriesStream(h http.Header) bool {
 	kinds := h.Values("Content-Type")
 	if len(kinds) != 1 || !plain(h, "Content-Encoding") || !plain(h, "Connect-Content-Encoding") {
@@ -202,7 +189,7 @@ func carriesStream(h http.Header) bool {
 	return err == nil && kind == streamType
 }
 
-// Exec implements provider.Provider. The cloud knows no key for a command, so it is sent once.
+// The cloud knows no key for a command, so it is sent once.
 func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 	var none provider.ExecResult
 	if err := a.admit("exec", ref); err != nil {
@@ -248,7 +235,6 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 	return none, f
 }
 
-// start sends one command and reads its whole reply. The turn at the Pacer ends with it.
 func (a *Adapter) start(ctx context.Context, r httpx.Req) (provider.ExecResult, error) {
 	resp, err := a.envd.Stream(ctx, r)
 	if err != nil {
@@ -271,7 +257,6 @@ type entryInfo struct {
 	Type string `json:"type"`
 }
 
-// Put implements provider.Provider.
 func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.ReaderAt, size int64) error {
 	if err := a.admitFile("put", ref, path); err != nil {
 		return err
@@ -300,7 +285,6 @@ func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.R
 	return nil
 }
 
-// upload sends one file and reads what envd says about it. The turn at the Pacer ends with it.
 func (a *Adapter) upload(ctx context.Context, r httpx.Req) (files []entryInfo, status int, err error) {
 	resp, err := a.envd.Stream(ctx, r)
 	if err != nil {
@@ -329,7 +313,6 @@ func fileQuery(path string) url.Values {
 	return url.Values{"path": {path}, "username": {guestUser}}
 }
 
-// Get implements provider.Provider.
 func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.Writer, limit int64) (int64, error) {
 	if err := a.admitFile("get", ref, path); err != nil {
 		return 0, err
@@ -357,8 +340,6 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 	return httpx.CopyBody(w, resp, limit, name)
 }
 
-// soleType returns the one type of a reply, or "" for a reply without any. It is not ok when
-// there are more, or when the type is broken.
 func soleType(h http.Header) (kind string, ok bool) {
 	switch kinds := h.Values("Content-Type"); {
 	case len(kinds) == 0, len(kinds) == 1 && kinds[0] == "":
@@ -371,14 +352,13 @@ func soleType(h http.Header) (kind string, ok bool) {
 	}
 }
 
-// carriesFile refuses the types that an error page or an error reply has.
 func carriesFile(h http.Header) bool {
 	kind, ok := soleType(h)
 	return ok && kind != "application/json" && kind != "text/html"
 }
 
-// carriesAck refuses an error page and each encoding. net/http has taken "chunked" out of the
-// headers, so a Transfer-Encoding that is still there is a strange one.
+// net/http has taken "chunked" out of the headers, so a Transfer-Encoding that is still there is a
+// strange one.
 func carriesAck(h http.Header) bool {
 	kind, ok := soleType(h)
 	return ok && kind != "text/html" && plain(h, "Content-Encoding") && plain(h, "Transfer-Encoding")

@@ -1,11 +1,3 @@
-// Package execfs is the Module that moves files through a command channel.
-//
-// An Adapter uses it when its cloud has no file endpoint.
-//
-// Its Interface is Put and Get. Its Implementation splits a file into parts
-// that fit the argument limit of Linux, uploads several parts at once, checks
-// size and digest of each part and of the whole, and renames atomically. No
-// step appends in place, so a repeated call can't duplicate a byte.
 package execfs
 
 import (
@@ -26,22 +18,18 @@ import (
 )
 
 const (
-	// PutChunk is the raw size of one uploaded part: 96 KiB as base64.
 	PutChunk = 72 << 10
-	// GetChunk is the raw size of one downloaded part: 256 KiB as base64.
 	GetChunk = 192 << 10
 
 	maxTries = 5
 )
 
-// ExecFunc runs one command in the sandbox.
 type ExecFunc func(ctx context.Context, cmd provider.Command) (provider.ExecResult, error)
 
-// FS moves files for one sandbox.
 type FS struct {
 	Exec     ExecFunc
-	NewID    func() string // fresh call ID for each logical call
-	Parallel int           // uploads at once, 1 to 8
+	NewID    func() string
+	Parallel int
 }
 
 const helpers = `set -u
@@ -88,7 +76,6 @@ func assign(pairs ...string) string {
 	return b.String()
 }
 
-// Put uploads size bytes of r to path.
 func (f FS) Put(ctx context.Context, path string, r io.ReaderAt, size int64) error {
 	h := sha256.New()
 	if n, err := io.Copy(h, io.NewSectionReader(r, 0, size)); err != nil || n != size {
@@ -104,8 +91,8 @@ func (f FS) Put(ctx context.Context, path string, r io.ReaderAt, size int64) err
 	return err
 }
 
-// putParts runs a small worker pool. After a transient failure the part goes back
-// to the queue and its worker leaves, unless it is the last, so pressure drops.
+// After a transient failure the part goes back to the queue and its worker leaves, unless it is the
+// last, so pressure drops.
 func (f FS) putParts(ctx context.Context, dir string, r io.ReaderAt, size int64, count int) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -119,7 +106,7 @@ func (f FS) putParts(ctx context.Context, dir string, r io.ReaderAt, size int64,
 		mu     sync.Mutex
 		left   = count
 		active = min(max(f.Parallel, 1), 8, max(count, 1))
-		quiet  time.Time // no worker sends before this, the cloud asked for it
+		quiet  time.Time
 	)
 	if count == 0 {
 		return nil
@@ -197,8 +184,6 @@ func (f FS) putOne(ctx context.Context, dir string, r io.ReaderAt, size int64, i
 	return err
 }
 
-// Get downloads path into w and returns its size. A file above limit is
-// refused before the first byte.
 func (f FS) Get(ctx context.Context, path string, w io.Writer, limit int64) (int64, error) {
 	out, err := f.call(ctx, "get", 60*time.Second, assign("P", path)+getStat, "")
 	if err != nil {
@@ -234,8 +219,7 @@ func (f FS) Get(ctx context.Context, path string, w io.Writer, limit int64) (int
 	return size, nil
 }
 
-// call repeats a transient failure with a fresh call ID. Every script here is
-// safe to run twice.
+// Every script here is safe to run twice, so a fresh call ID is fine.
 func (f FS) call(ctx context.Context, op string, limit time.Duration, script, want string) ([]byte, error) {
 	for try := 1; ; try++ {
 		out, err := f.once(ctx, op, f.NewID(), limit, script, want)
@@ -267,7 +251,6 @@ func transient(err error) bool {
 	return false
 }
 
-// delay is the wait before another try. The deadline of the cloud is its floor.
 func delay(err error, tries int) time.Duration {
 	return max(provider.AsFault(err).Wait(time.Now()), time.Duration(tries)*300*time.Millisecond)
 }
@@ -277,7 +260,7 @@ func pause(ctx context.Context, d time.Duration) error {
 		return nil
 	}
 	if end, ok := ctx.Deadline(); ok && time.Until(end) < d {
-		return context.DeadlineExceeded // the wait alone would use up the time
+		return context.DeadlineExceeded
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()

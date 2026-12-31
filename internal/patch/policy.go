@@ -14,8 +14,6 @@ import (
 	"github.com/serhii12/burst/internal/gitx"
 )
 
-// Policy says which patches may pass. The zero value refuses everything, so
-// start from DefaultPolicy.
 type Policy struct {
 	MaxBytes      int64    `json:"max_bytes"`
 	MaxBlob       int64    `json:"max_blob"`
@@ -23,19 +21,17 @@ type Policy struct {
 	MaxFiles      int      `json:"max_files"`
 	AllowBinary   bool     `json:"allow_binary"`
 	AllowSymlinks bool     `json:"allow_symlinks"`
-	Deny          []string `json:"deny"` // on top of the built-in list
-	Warn          []string `json:"warn"` // on top of the built-in list
+	Deny          []string `json:"deny"`
+	Warn          []string `json:"warn"`
 	// AllowPath opens exact paths that the path rules refuse. It never opens a
 	// structural refusal.
 	AllowPath []string `json:"allow_path"`
 }
 
-// DefaultPolicy returns the limits of the specification.
 func DefaultPolicy() Policy {
 	return Policy{MaxBytes: 32 << 20, MaxBlob: 20 << 20, MaxExpanded: 128 << 20, MaxFiles: 2000}
 }
 
-// Hash identifies the policy, so that a verdict can't outlive its rules.
 func (p Policy) Hash() string {
 	for _, l := range []*[]string{&p.Deny, &p.Warn, &p.AllowPath} {
 		*l = append([]string{}, *l...)
@@ -73,7 +69,6 @@ func warnPaths() []string {
 	}
 }
 
-// structural returns the rule that a path breaks, or "". No option opens it.
 func structural(p string) string {
 	switch {
 	case p == "" || path.IsAbs(p):
@@ -99,7 +94,6 @@ func structural(p string) string {
 	return ""
 }
 
-// gitSegment reports whether some file system would open seg as .git.
 func gitSegment(seg string) bool {
 	seg = strings.Map(func(r rune) rune {
 		if ignorable(r) {
@@ -121,13 +115,11 @@ func ignorable(r rune) bool {
 	return r >= 0x200c && r <= 0x200f || r >= 0x202a && r <= 0x202e || r >= 0x206a && r <= 0x206f || r == 0xfeff
 }
 
-// bidi lists the characters that can make source text read differently from
-// what it does.
 func bidi(r rune) bool {
 	return r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 || r == 0x200e || r == 0x200f || r == 0x061c
 }
 
-// folder gives two paths the same key when APFS or HFS+ treats them as one.
+// APFS and HFS+ treat two paths with the same key as one.
 type folder struct{ nfd map[rune]string }
 
 func newFolder() folder {
@@ -153,7 +145,7 @@ func (f folder) key(p string) string {
 		case ignorable(r):
 		case ok:
 			out = append(out, []rune(d)...)
-		case r >= 0xac00 && r <= 0xd7a3: // Hangul syllable
+		case r >= 0xac00 && r <= 0xd7a3:
 			s := r - 0xac00
 			out = append(out, 0x1100+s/588, 0x1161+s%588/28)
 			if t := s % 28; t != 0 {

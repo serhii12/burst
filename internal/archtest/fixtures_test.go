@@ -69,7 +69,7 @@ func TestRulesOnFixtures(t *testing.T) {
 			{name: "two sentences on two lines", file: "lease.go", src: "// Package lease is one.\n// It has two.\npackage lease", want: "several sentences"},
 			{name: "no period", file: "lease.go", src: "// Package lease is one\npackage lease", want: "capital and a period"},
 			{name: "too short", file: "lease.go", src: "// Leases here.\npackage lease", want: "too short"},
-			{name: "missing", file: "lease.go", src: code, want: "no opening sentence"},
+			{name: "none", file: "lease.go", src: code},
 			{name: "doc.go", file: "doc.go", src: doc},
 		},
 		"no-file-header-comment": {
@@ -117,6 +117,7 @@ func TestRulesOnFixtures(t *testing.T) {
 		"no-restating-comments": {
 			{name: "type", src: code + "// Lease store\ntype LeaseStore struct{}", want: "only repeats"},
 			{name: "method", src: code + "type a struct{}\n// Close.\nfunc (a) Close() {}", want: "only repeats"},
+			{name: "none", src: code + "type Store struct{}\nfunc (Store) Open() {}\nfunc New() Store { return Store{} }"},
 			{name: "adds a fact", src: code + "// Close gives the slot back.\nfunc Close() {}"},
 		},
 		"glossary": {
@@ -248,7 +249,6 @@ func TestRulesOnFixtures(t *testing.T) {
 			{name: "init", src: code + "func init() {}", want: "init function"},
 			{name: "environment", src: code + "import \"os\"\nfunc f() { os.Getenv(\"A\") }", want: "outside internal/app"},
 			{name: "default client", src: code + "import \"net/http\"\nfunc f() { _ = http.DefaultClient }", want: "http.DefaultClient"},
-			{name: "no comment", src: code + "func F() {}", want: "no comment"},
 		},
 		"virtual time": {
 			{name: "file", file: "a_test.go", src: code + "import (\"os\"; \"testing\"; \"testing/synctest\")\nfunc f(t *testing.T) { synctest.Test(t, func(t *testing.T) { os.ReadFile(\"a\") }) }", want: "ReadFile in virtual time"},

@@ -1,4 +1,3 @@
-// Command burst runs jobs in throwaway cloud sandboxes.
 package main
 
 import (
@@ -15,13 +14,14 @@ import (
 
 func main() { os.Exit(run()) }
 
-// run turns the first signal into a clean stop, and a later one into an abort of the
-// cleanup too. A reader that goes away only ever asks for the clean stop.
 func run() int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	signals := make(chan os.Signal, 16) // a broken pipe sends one for each write
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE)
+	if !signal.Ignored(syscall.SIGHUP) { // Notify would undo what nohup has set
+		signal.Notify(signals, syscall.SIGHUP)
+	}
 	defer signal.Stop(signals)
 	abort, done := make(chan struct{}), make(chan struct{})
 	var wg sync.WaitGroup

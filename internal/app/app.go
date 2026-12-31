@@ -1,9 +1,3 @@
-// Package app is the Module that joins everything into the burst command.
-//
-// Its Interface is Main. Its Implementation reads the config, enforces the host
-// policy, builds the Adapters, runs one subcommand, prints events, and picks
-// the exit code. It is the only place that reads the process environment or
-// knows a cloud by name.
 package app
 
 import (
@@ -26,38 +20,38 @@ import (
 	"github.com/serhii12/burst/internal/release"
 )
 
-// Env is the outside world of one command.
 type Env struct {
-	Args   []string // without the program name
+	Args   []string
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
-	Abort  <-chan struct{} // closed by the second signal
+	Abort  <-chan struct{}
 
-	// The rest is for tests in this package.
 	getenv     func(string) string
 	policyPath string
 	policyUID  uint32
 	build      builder
-	date       func(ctx context.Context, cloud, baseURL string) (time.Time, error) // the clock of a cloud
-	release    func() *release.Client                                              // called only by version --check and upgrade
+	date       func(ctx context.Context, cloud, baseURL string) (time.Time, error)
+	release    func() *release.Client
 	exe        func() (string, error)
-	releaseTag string // instead of the stamp of a release
-	demoRoot   string // instead of the temporary directory
+	releaseTag string
+	demoRoot   string
 }
 
 type app struct {
 	Env
 	policy hostPolicy
-	config string // --config
+	config string
 	json   bool
-	mute   bool // print no events
+	mute   bool
 
-	hidden []string // the keys of this machine in each spelling, the longest first
+	hidden []string
 
-	mu       sync.Mutex // guards the two writers and what follows
-	writeErr error      // the first record that got lost
-	closed   bool       // the last record is out, so an error record would contradict it
+	stdout, stderr *outlet // behind Stdout and Stderr of Env, nil without Main
+
+	mu       sync.Mutex
+	writeErr error
+	closed   bool // the last record is out, so an error record would contradict it
 }
 
 const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up.
@@ -84,20 +78,16 @@ Exit codes: 0 all good, 1 a job failed, 2 the cloud failed, 3 a sandbox may
 still exist (run "burst reap"), 4 bad usage or config, 130 interrupted.
 `
 
-// usageError makes the exit code 4.
 type usageError struct{ err error }
 
-// Error implements error.
 func (u *usageError) Error() string { return u.err.Error() }
 
-// Unwrap returns the cause.
 func (u *usageError) Unwrap() error { return u.err }
 
 func badUsage(format string, args ...any) error {
 	return refuse(codeUsage, "", fmt.Errorf(format, args...))
 }
 
-// Main runs one command and returns the exit code.
 func Main(ctx context.Context, env Env) int {
 	if env.getenv == nil {
 		env.getenv = os.Getenv
@@ -117,7 +107,10 @@ func Main(ctx context.Context, env Env) int {
 	if env.exe == nil {
 		env.exe = os.Executable
 	}
-	a := &app{Env: env}
+	a := &app{Env: env, stdout: newOutlet(env.Stdout, ctx.Done()), stderr: newOutlet(env.Stderr, ctx.Done())}
+	a.Stdout, a.Stderr = a.stdout, a.stderr
+	defer a.stderr.flush(a.Abort)
+	defer a.stdout.flush(a.Abort)
 	if len(env.Args) == 0 || env.Args[0] == "help" || env.Args[0] == "-h" || env.Args[0] == "--help" {
 		fmt.Fprint(a.Stdout, usage)
 		if len(env.Args) == 0 {
@@ -132,7 +125,7 @@ func Main(ctx context.Context, env Env) int {
 	}
 	cmd, ok := commands[name]
 	if !ok {
-		a.json = wantsJSON(nil, env.Args) // a flag in front of the command is unknown too
+		a.json = wantsJSON(nil, env.Args)
 		return a.conclude(ctx, name, 0, refuse(codeUnknownCommand, "burst help", errors.New("unknown command, run: burst help")))
 	}
 	code, err := cmd(ctx, args)
@@ -154,15 +147,12 @@ func (a *app) printf(format string, args ...any) {
 	fmt.Fprint(a.Stdout, engine.Printable(fmt.Sprintf(format, args...)))
 }
 
-// flags starts a flag set with the flags of every command.
 func (a *app) flags(name string) *flag.FlagSet {
 	f := a.bare(name)
 	f.StringVar(&a.config, "config", a.configPath(), "config file")
 	return f
 }
 
-// parse accepts flags before and after the arguments. Everything after "--" is
-// left alone and returned as tail.
 func parse(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 	for i, x := range args {
 		if x == "--" {
@@ -189,8 +179,7 @@ func parse(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 	return pos, tail, nil
 }
 
-// refusal says which flag of the command was refused, and never its value. Anything else that was
-// typed can be a secret, so it tells only the place, which starts at from. args starts with a flag.
+// The text never quotes what was typed, because that can be a secret. It tells only the place.
 func refusal(f *flag.FlagSet, args []string, from int) error {
 	what := "a flag is wrong"
 	for i := 0; i < len(args); i++ {
@@ -218,22 +207,16 @@ func refusal(f *flag.FlagSet, args []string, from int) error {
 	return badUsage("%s, see: %s -h", what, f.Name())
 }
 
-// list is a flag that may be given many times.
 type list []string
 
-// String implements flag.Value.
 func (l *list) String() string { return strings.Join(*l, ",") }
 
-// Set implements flag.Value.
 func (l *list) Set(s string) error { *l = append(*l, s); return nil }
 
-// span is a duration flag that also knows days.
 type span time.Duration
 
-// String implements flag.Value.
 func (s *span) String() string { return time.Duration(*s).String() }
 
-// Set implements flag.Value.
 func (s *span) Set(text string) error {
 	v, err := parseDuration(text)
 	*s = span(v)
@@ -258,7 +241,6 @@ func (a *app) stateDir(c config) string {
 	return filepath.Join(a.home("XDG_STATE_HOME", ".local/state"), "burst")
 }
 
-// load reads the config and opens the state directory.
 func (a *app) load(ctx context.Context, u use) (config, *lease.Store, error) {
 	path, err := filepath.Abs(a.config)
 	if err != nil {
@@ -284,17 +266,15 @@ func (a *app) load(ctx context.Context, u use) (config, *lease.Store, error) {
 	return c, s, nil
 }
 
-// ready is a loaded config with a working engine.
 type ready struct {
 	c       config
 	store   *lease.Store
 	keys    secrets
 	engine  *engine.Engine
 	names   []engine.Profile
-	partial error // accounts or profiles that could not be built
+	partial error
 }
 
-// start loads the config and builds the engine.
 func (a *app) start(ctx context.Context, size provider.Size, u use) (ready, error) {
 	c, store, err := a.load(ctx, u)
 	if err != nil {
@@ -303,7 +283,6 @@ func (a *app) start(ctx context.Context, size provider.Size, u use) (ready, erro
 	return a.assemble(c, store, size, u)
 }
 
-// assemble builds the engine. Commands that run jobs refuse a partial one.
 func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) (ready, error) {
 	keys, ring, partial, err := c.loadSecrets()
 	a.remember(keys.all())
@@ -324,8 +303,7 @@ func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) 
 	return r, nil
 }
 
-// event prints one event of the engine. Job output goes to stdout, everything
-// else to stderr, so that "burst run" can stand in a pipe.
+// Job output goes to stdout and everything else to stderr, so that "burst run" can stand in a pipe.
 func (a *app) event(e engine.Event) {
 	if a.mute {
 		return
@@ -334,6 +312,10 @@ func (a *app) event(e engine.Event) {
 	if e.Kind != "log" { // the output of a job stays as it is, no key was ever in its sandbox
 		e.Text = a.hide(e.Text)
 	}
+	if e.Kind == "log" && a.stdout.stalled() {
+		a.drop()
+		return
+	}
 	if a.json {
 		line(a, e)
 		return
@@ -341,31 +323,37 @@ func (a *app) event(e engine.Event) {
 	e.Task, e.Text = strings.ReplaceAll(engine.Printable(e.Task), "\n", " "), engine.Printable(e.Text)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	var text strings.Builder // one write for each event, so that no part of it can get lost alone
 	if e.Kind == "log" {
 		for line := range strings.Lines(e.Text) {
 			if e.Task != "" {
-				fmt.Fprintf(a.Stdout, "[%s] ", e.Task)
+				fmt.Fprintf(&text, "[%s] ", e.Task)
 			}
-			fmt.Fprint(a.Stdout, line)
-			if !strings.HasSuffix(line, "\n") {
-				fmt.Fprintln(a.Stdout)
-			}
+			text.WriteString(strings.TrimSuffix(line, "\n") + "\n")
 		}
+		io.WriteString(a.Stdout, text.String())
 		return
 	}
 	if e.Kind == "finished" {
-		return // the summary has it
+		return
 	}
-	fmt.Fprintf(a.Stderr, "burst: %s", e.Kind)
+	fmt.Fprintf(&text, "burst: %s", e.Kind)
 	for _, s := range []string{e.Task, e.Lease, e.Profile, e.Text} {
 		if s != "" {
-			fmt.Fprintf(a.Stderr, " %s", s)
+			fmt.Fprintf(&text, " %s", s)
 		}
 	}
-	fmt.Fprintln(a.Stderr)
+	fmt.Fprintln(a.Stderr, text.String())
 }
 
-// buildVersion trusts the stamp of a release first, then what the go command knows.
+func (a *app) drop() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.json && a.writeErr == nil {
+		a.writeErr = errStalled
+	}
+}
+
 func buildVersion() string {
 	if releaseTag != "" {
 		return strings.TrimPrefix(releaseTag, "v")
@@ -376,5 +364,4 @@ func buildVersion() string {
 	return "0.0.0-dev"
 }
 
-// userAgent holds the version and nothing else.
 func userAgent() string { return "burst/" + buildVersion() }

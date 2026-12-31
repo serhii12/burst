@@ -23,32 +23,30 @@ const (
 	fileTries = 3
 )
 
-// run is the life of one lease in this process.
 type run struct {
 	e      *Engine
 	held   *lease.Held
 	p      Profile
 	src    Source
 	abort  <-chan struct{}
-	upload chan struct{} // bounds uploads across the wave
-	noSave bool          // skip collection after a cancel
+	upload chan struct{}
+	noSave bool
 
 	state runState
 	seq   int64
 	guest *guest.Guest
-	lines []byte    // log bytes after the last newline
-	quiet time.Time // the cloud wants no call before this
+	lines []byte
+	quiet time.Time
 	claim claim
 }
 
-// claim is what the cloud itself has said about the sandbox of a lease. Without its
-// word, no command runs in the sandbox and no request deletes it.
+// Without the word of the cloud, no command runs in the sandbox and no request deletes it.
 type claim uint8
 
 const (
 	unproven claim = iota
-	ours           // it has the exact labels and the proof
-	absent         // it's gone
+	ours
+	absent
 )
 
 func newRun(e *Engine, held *lease.Held, p Profile, src Source) *run {
@@ -68,13 +66,11 @@ func clip(s string) string {
 	return s
 }
 
-// canceled reports whether somebody left a marker for this lease or its wave.
 func (r *run) canceled() bool {
 	l := r.held.Lease()
 	return r.e.store.CancelRequested(l.ID) || r.e.store.WaveCanceled(l.Wave)
 }
 
-// halted is asked before each step that costs money or changes the sandbox.
 func (r *run) halted(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return provider.AsFault(ctx.Err())
@@ -85,13 +81,11 @@ func (r *run) halted(ctx context.Context) error {
 	return nil
 }
 
-// guarded lets the Adapter ask halted once more when the turn of a request has
-// come. A cancel then stops what still waits, and nothing that has left.
+// A cancel stops what still waits for its turn, and nothing that has left.
 func (r *run) guarded(ctx context.Context) context.Context {
 	return provider.WithHalt(ctx, func() error { return r.halted(ctx) })
 }
 
-// nap sleeps for d. It wakes early after a cancel, and the caller must look.
 func (r *run) nap(ctx context.Context, d time.Duration) error {
 	for end := time.Now().Add(d); ; {
 		left := time.Until(end)
@@ -104,8 +98,7 @@ func (r *run) nap(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// call runs one provider request and repeats it after a transient failure. The
-// deadline that the cloud gives is a floor for the wait and is never cut short.
+// The deadline that the cloud gives is a floor for the wait and is never cut short.
 func (r *run) call(ctx context.Context, tries int, do func() error) error {
 	for try := 1; ; try++ {
 		if err := r.hold(ctx); err != nil {
@@ -127,7 +120,6 @@ func (r *run) call(ctx context.Context, tries int, do func() error) error {
 	}
 }
 
-// heed keeps the deadline of f and tells the gate what concerns the account.
 func (r *run) heed(ctx context.Context, f *provider.Fault, least time.Duration) {
 	switch f.Kind {
 	case provider.FaultAuth, provider.FaultFunds, provider.FaultRateLimited, provider.FaultCapacity:
@@ -139,8 +131,6 @@ func (r *run) heed(ctx context.Context, f *provider.Fault, least time.Duration) 
 	}
 }
 
-// hold waits until the cloud takes calls again. When that is too late for the
-// sandbox or for ctx, it says so at once.
 func (r *run) hold(ctx context.Context) error {
 	switch r.claim {
 	case ours:
@@ -168,8 +158,7 @@ func (r *run) hold(ctx context.Context) error {
 	}
 }
 
-// exec is the only way from the engine to Provider.Exec. Each try gets a new call
-// ID, which is safe because each guest script may run twice.
+// A new call ID for each try is safe, because each guest script may run twice.
 func (r *run) exec(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
 	var res provider.ExecResult
 	err := r.call(ctx, r.state.stage.tries(), func() error {
@@ -193,7 +182,6 @@ func transient(err error) bool {
 	return false
 }
 
-// job runs one task from the create request to the reviewed patch.
 func (r *run) job(ctx context.Context, t Task, size provider.Size, ttl time.Duration, attempt int) Result {
 	defer r.e.letGo(ctx, r.held)
 	err := r.create(ctx, size, ttl, attempt)
@@ -215,8 +203,7 @@ func (r *run) job(ctx context.Context, t Task, size provider.Size, ttl time.Dura
 	return Result{Lease: r.held.Lease(), Err: err, started: r.state.started, again: r.state.retry(err, canceled, r.held.Lease().Debt())}
 }
 
-// launch starts the job and follows it. From the phase "running" on the job may
-// have run, so nobody retries by default.
+// From the phase "running" on the job may have run, so nobody retries by default.
 func (r *run) launch(ctx context.Context, t Task) error {
 	if err := r.halted(ctx); err != nil {
 		return err
@@ -235,7 +222,6 @@ func (r *run) launch(ctx context.Context, t Task) error {
 	return r.follow(ctx, time.Now().Add(t.Job.Timeout+90*time.Second))
 }
 
-// fail turns an error into an outcome.
 func (r *run) fail(ctx context.Context, err error) {
 	kind := provider.AsFault(err).Kind
 	switch {
@@ -250,8 +236,8 @@ func (r *run) fail(ctx context.Context, err error) {
 	}
 }
 
-// learn stores new remote IDs before anything else happens. A crash after this
-// line can always find the sandbox again.
+// New remote IDs are stored before anything else happens, so that a crash can always find the
+// sandbox again.
 func (r *run) learn(ref provider.Ref) error {
 	l := r.held.Lease()
 	if (ref.ID == "" || ref.ID == l.RemoteID) && (ref.CreateOp == "" || ref.CreateOp == l.CreateOp) {
@@ -260,7 +246,6 @@ func (r *run) learn(ref provider.Ref) error {
 	return r.held.Apply(lease.RemoteNamed{ID: ref.ID, CreateOp: ref.CreateOp})
 }
 
-// create sends one create request and waits until the sandbox is ready.
 func (r *run) create(ctx context.Context, size provider.Size, ttl time.Duration, attempt int) error {
 	l, p := r.held.Lease(), r.p.Provider
 	owner, err := r.e.keys.Sign(provider.Owner{Provider: l.Account.Provider, AccountID: l.Account.AccountID, Pool: r.e.pool, Lease: l.ID, Expires: l.Expires})
@@ -271,7 +256,7 @@ func (r *run) create(ctx context.Context, size provider.Size, ttl time.Duration,
 		return err
 	}
 	if err := r.halted(ctx); err != nil {
-		return errors.Join(err, r.forgetStart(ctx), r.abandon()) // nothing was sent
+		return errors.Join(err, r.forgetStart(ctx), r.abandon())
 	}
 	r.e.emit("creating", r.held.Lease(), "")
 	short, cancel := context.WithTimeout(ctx, r.p.BootTimeout)
@@ -287,7 +272,6 @@ func (r *run) create(ctx context.Context, size provider.Size, ttl time.Duration,
 	return r.boot(ctx, owner)
 }
 
-// boot waits until the sandbox is ready and proves that it is ours.
 func (r *run) boot(ctx context.Context, owner provider.Owner) error {
 	limited, cancel := context.WithTimeout(ctx, r.p.BootTimeout)
 	defer cancel()
@@ -322,7 +306,7 @@ func (r *run) boot(ctx context.Context, owner provider.Owner) error {
 			default:
 				return unready("boot_"+obs.Phase.String(), errors.New(Printable(obs.Reason)))
 			}
-		case limited.Err() != nil: // the sleep below tells why
+		case limited.Err() != nil:
 		case transient(err):
 			f := provider.AsFault(err)
 			r.heed(ctx, f, 0)
@@ -343,12 +327,11 @@ func (r *run) isolation(ctx context.Context, text string) error {
 	return f
 }
 
-// settle decides what a failed create left behind. A definite refusal closes
-// the lease. Anything else is looked up first, and never retried blindly.
+// A definite refusal closes the lease. Anything else is looked up first, and never retried blindly.
 func (r *run) settle(ctx context.Context, cause error) error {
 	l, f := r.held.Lease(), provider.AsFault(cause)
 	if l.RemoteID != "" {
-		return cause // finish deletes it
+		return cause
 	}
 	if f.Effect == provider.EffectRejected {
 		if f.Status == 0 {
@@ -392,13 +375,12 @@ func (r *run) forgetStart(ctx context.Context) error {
 }
 
 func (r *run) abandon() error {
-	if open, _ := r.e.store.Owes(r.held.Lease().ID); open { // so it had a sandbox after all
+	if open, _ := r.e.store.Owes(r.held.Lease().ID); open {
 		return errOwed
 	}
 	return r.held.Apply(lease.NothingCreated{Work: r.state.work})
 }
 
-// prepare probes the sandbox and uploads the source and the job.
 func (r *run) prepare(ctx context.Context, t Task) error {
 	r.guest = guest.New(r.exec, r.held.Lease().WorkDir, "")
 	minFree := max(r.src.Manifest.Bytes*8, 512<<20) >> 10
@@ -449,13 +431,11 @@ func (r *run) put(ctx context.Context, name string, data io.ReaderAt, size int64
 	return r.call(ctx, fileTries, func() error { return r.p.Provider.Put(r.guarded(ctx), l.Ref(), l.WorkDir+"/"+name, data, size) })
 }
 
-// get downloads one file whose size the guest has announced.
 func (r *run) get(ctx context.Context, name string, w io.Writer, size int64) (int64, error) {
 	l := r.held.Lease()
 	return r.p.Provider.Get(r.guarded(ctx), l.Ref(), l.WorkDir+"/"+name, w, size)
 }
 
-// follow copies the log until the job ends, the user cancels, or time is up.
 func (r *run) follow(ctx context.Context, hang time.Time) error {
 	l := r.held.Lease()
 	log, offset, err := r.e.store.Disk().Append(r.e.store.Path(l.ID, "out.log"))
@@ -476,7 +456,7 @@ func (r *run) follow(ctx context.Context, hang time.Time) error {
 			r.stop(ctx, work)
 			return nil
 		case followWait:
-			_ = sleep(ctx, min(w.quiet, time.Second)) // the top of the loop sees the end of ctx
+			_ = sleep(ctx, min(w.quiet, time.Second))
 			continue
 		}
 		res, err := r.guest.Poll(ctx, offset)
@@ -484,7 +464,7 @@ func (r *run) follow(ctx context.Context, hang time.Time) error {
 			f := provider.AsFault(err)
 			switch {
 			case ctx.Err() != nil || errors.Is(err, errCanceled) || errors.Is(err, errLate):
-				continue // the next turn stops the job
+				continue
 			case transient(err) || f.Kind == provider.FaultCanceled:
 				// The network or the cloud is away. The job isn't. Keep asking
 				// until the time is up.
@@ -519,11 +499,11 @@ func (r *run) follow(ctx context.Context, hang time.Time) error {
 			noted = time.Now()
 			_ = r.held.Logged(offset)
 		}
-		_ = sleep(ctx, pause) // the top of the loop sees the end of ctx
+		_ = sleep(ctx, pause)
 	}
 }
 
-// logLines emits whole lines, so that a UTF-8 character is never cut in two.
+// Only whole lines go out, so that a UTF-8 character is never cut in two.
 func (r *run) logLines(b []byte) {
 	r.lines = append(r.lines, b...)
 	cut := bytes.LastIndexByte(r.lines, '\n') + 1
@@ -542,11 +522,10 @@ func (r *run) stop(ctx context.Context, why lease.Work) {
 	ctx, cancel := detached(ctx, r.abort, 30*time.Second)
 	defer cancel()
 	if err := r.guest.Stop(ctx); err != nil {
-		r.e.emit("warning", r.held.Lease(), "stop: %v", err) // the delete ends it anyway
+		r.e.emit("warning", r.held.Lease(), "stop: %v", err)
 	}
 }
 
-// collect brings the patch and the reports home while the sandbox still lives.
 func (r *run) collect(ctx context.Context) {
 	r.enter(stageCollecting)
 	l := r.held.Lease()
@@ -576,7 +555,7 @@ func (r *run) collect(ctx context.Context) {
 			r.end(lease.OutcomePatchRejected, "%v", refused)
 		} else {
 			r.end(lease.OutcomeInfraFailed, "collect: %v", err)
-			r.e.emit("warning", l, "collect: %v", err) // the outcome may already say more
+			r.e.emit("warning", l, "collect: %v", err)
 		}
 		// An earlier patch may be here, and after a crash its review must not hide this failure.
 		if err := r.held.Apply(lease.OutcomeKnown{Work: r.state.work}); err != nil {
@@ -585,10 +564,8 @@ func (r *run) collect(ctx context.Context) {
 	}
 }
 
-// patchError is a patch problem that the job caused.
 type patchError struct{ text string }
 
-// Error implements error.
 func (p *patchError) Error() string { return p.text }
 
 func (r *run) export(ctx context.Context, l lease.Lease) error {
@@ -628,7 +605,7 @@ func (r *run) export(ctx context.Context, l lease.Lease) error {
 		if err := r.held.Apply(lease.PatchReceived{SHA256: ex.SHA256, Bytes: ex.PatchBytes, Work: r.state.work}); err != nil {
 			return err
 		}
-		r.state.work = r.held.Lease().Work() // good work now waits for its review
+		r.state.work = r.held.Lease().Work()
 	}
 	if ex.ReportSize != 0 {
 		if err := r.report(ctx, l, ex.ReportSize); err != nil {
@@ -679,8 +656,7 @@ func (r *run) report(ctx context.Context, l lease.Lease, size int64) error {
 	return r.held.Reported()
 }
 
-// finish deletes the sandbox first and reviews the patch after, so nobody pays
-// for a machine that waits for a review.
+// The delete comes first, so nobody pays for a machine that waits for a review.
 func (r *run) finish(ctx context.Context) {
 	r.enter(stageDeleting)
 	if l := r.held.Lease(); l.RemoteID != "" && !l.Phase.Terminal() {
@@ -693,7 +669,7 @@ func (r *run) finish(ctx context.Context) {
 		}
 		cancel()
 		r.e.gate.free(ctx, r.held)
-	} else if !l.Phase.Terminal() || l.Outcome == lease.OutcomeNone { // else it's final, unless a review changes it
+	} else if !l.Phase.Terminal() || l.Outcome == lease.OutcomeNone {
 		if err := r.held.Apply(lease.OutcomeKnown{Work: r.state.work}); err != nil {
 			r.e.emit("warning", l, "%v", err)
 		}
@@ -723,7 +699,6 @@ func (r *run) clean(ctx context.Context) error {
 	return r.e.remove(ctx, r.held, r.p.Provider, r.claim, r.state.work)
 }
 
-// review judges the patch offline. It never touches the user's repo.
 func (r *run) review(ctx context.Context) {
 	l := r.held.Lease()
 	if l.PatchSHA == "" || l.Verdict != "" {
@@ -771,14 +746,11 @@ func copyPatch(ctx context.Context, file, dir, id string, rejected bool) error {
 	return fsx.WriteAtomicFrom(filepath.Join(dir, name), fsx.Stoppable(ctx, in), 0o600, true)
 }
 
-// outage reports whether the cloud gave no answer about the sandbox. One word about it,
-// next to whatever error, is an answer.
 func outage(obs provider.Observation, err error) bool {
-	obs.Ref = provider.Ref{} // it only repeats the question
+	obs.Ref = provider.Ref{}
 	return err != nil && obs == (provider.Observation{}) && provider.AsFault(err).Outage()
 }
 
-// weigh reads the claim out of one answer. Only an outage leaves it as it was.
 func (r *run) weigh(obs provider.Observation, err error) {
 	switch {
 	case r.e.owns(r.held.Lease(), obs.Owner) == nil:
@@ -790,26 +762,20 @@ func (r *run) weigh(obs provider.Observation, err error) {
 
 const vetTries = 3
 
-// vetResult is one answer about the sandbox of a lease. The claim alone allows its deletion.
 type vetResult struct {
 	claim claim
 	phase provider.Phase
-	cause error // why the cloud or the Adapter objects to a sandbox that is ours
+	cause error
 }
 
-// usable reports whether a command may run in the sandbox: it is ours, ready, and nobody
-// doubts its isolation.
 func (v vetResult) usable() bool {
 	return v.claim == ours && v.cause == nil && v.phase == provider.PhaseReady
 }
 
-// lost reports whether the sandbox can't run a command any more.
 func (v vetResult) lost() bool {
 	return v.claim == absent || v.cause == nil && v.phase == provider.PhaseInactive
 }
 
-// vet asks the cloud whose the sandbox of a lease is, in whatever phase it may be.
-// An error with errForeign means that nobody here may touch it.
 func (e *Engine) vet(ctx context.Context, p provider.Provider, l lease.Lease, tries int) (vetResult, error) {
 	for try := 1; ; try++ {
 		short, cancel := context.WithTimeout(ctx, callLimit)
@@ -835,7 +801,6 @@ func (e *Engine) vet(ctx context.Context, p provider.Provider, l lease.Lease, tr
 	}
 }
 
-// rest sleeps for d. It reports false, and at once, when ctx ends before that.
 func rest(ctx context.Context, d time.Duration) bool {
 	if end, ok := ctx.Deadline(); ok && time.Until(end) < d {
 		return false

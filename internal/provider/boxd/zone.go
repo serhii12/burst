@@ -17,16 +17,14 @@ import (
 
 const (
 	callPort = "9443"
-	enabled  = "enabled" // the org may use the region
+	enabled  = "enabled"
 )
 
-// lane is the way to one region. A cluster in one place has a single lane without an ID.
 type lane struct {
 	id   string
 	http *httpx.Client
 }
 
-// client returns a client for one host of the cluster.
 func (a *Adapter) client(host, port string) *httpx.Client {
 	return httpx.New(httpx.Options{
 		BaseURL: "https://" + net.JoinHostPort(host, cmp.Or(port, callPort)), Transport: a.c.Transport, Pacer: a.c.Pacer, UserAgent: a.c.UserAgent,
@@ -34,17 +32,16 @@ func (a *Adapter) client(host, port string) *httpx.Client {
 	})
 }
 
-// directory is what a cluster says about its regions.
 type directory struct {
 	single bool
 	base   lane
-	home   string // new machines go here unless the config says otherwise
+	home   string
 	rows   map[string]regionRow
-	lanes  map[string]lane // without a region whose host lies outside of the cluster
+	lanes  map[string]lane
 }
 
-// load asks for the directory. The reply also names the org of the key, so that a key of
-// another org can't make a machine look deleted. Without it, ListOrgs has to show membership.
+// The reply also names the org of the key, so that a key of another org can't make a machine look
+// deleted.
 func (a *Adapter) load(ctx context.Context, e errand, member bool) (*directory, error) {
 	r, err := unary(ctx, a, call{errand: e, method: listRegions, lane: a.base, message: encodeName(a.c.Account.AccountID), replay: true}, decodeRegions)
 	if f := provider.AsFault(err); f != nil && f.Kind == provider.FaultConfig && f.Status == http.StatusNotImplemented {
@@ -111,7 +108,6 @@ func (a *Adapter) inZone(row regionRow, here string) (lane, bool) {
 	return lane{id: row.id, http: a.client(host, port)}, true
 }
 
-// lane returns the way to a region that the directory knows.
 func (d *directory) lane(op, region string) (lane, error) {
 	if d.single {
 		return d.base, nil
@@ -125,7 +121,6 @@ func (d *directory) lane(op, region string) (lane, error) {
 	return l, nil
 }
 
-// target returns the lane for new machines.
 func (d *directory) target(op, region string) (lane, error) {
 	if d.single && region != "" {
 		return lane{}, provider.Reject(provider.FaultConfig, name, op, "the cluster has no regions, leave region out")
@@ -137,7 +132,6 @@ func (d *directory) target(op, region string) (lane, error) {
 	return d.lane(op, region)
 }
 
-// enabled returns the regions in which the org can have machines, the home region first.
 func (d *directory) enabled() []string {
 	if d.single {
 		return []string{""}
@@ -154,7 +148,6 @@ func (d *directory) enabled() []string {
 	return out
 }
 
-// directory returns the last directory that came, or asks for one.
 func (a *Adapter) directory(ctx context.Context, e errand) (d *directory, fresh bool, err error) {
 	if d := a.dir.Load(); d != nil {
 		return d, false, nil
@@ -163,8 +156,7 @@ func (a *Adapter) directory(ctx context.Context, e errand) (d *directory, fresh 
 	return d, true, err
 }
 
-// find returns the lane of a machine and its ID there. A region that nobody knows may be a new
-// one, so it is worth one more question. It proves nothing about the machine.
+// A region that nobody knows may be a new one. It proves nothing about the machine.
 func (a *Adapter) find(ctx context.Context, e errand, ref string) (lane, string, error) {
 	region, id, err := splitRef(ref)
 	if err != nil {
@@ -211,7 +203,6 @@ func splitRef(ref string) (region, id string, err error) {
 	return region, id, nil
 }
 
-// machineID keeps anything out that a name could mean something else with.
 func machineID(s string) bool {
 	if len(s) < 1 || len(s) > maxID || s == "." || s == ".." {
 		return false
@@ -224,7 +215,6 @@ func machineID(s string) bool {
 	return true
 }
 
-// regionID accepts the short code of a region.
 func regionID(s string) bool {
 	if len(s) < 1 || len(s) > 32 {
 		return false
@@ -237,8 +227,6 @@ func regionID(s string) bool {
 	return true
 }
 
-// name returns the full ID of a machine in a reply from l. It refuses one without an ID, and one
-// that says it lives in another region.
 func (l lane) name(op, asked string, m machine) (string, error) {
 	if !machineID(m.id) {
 		return "", named(op, asked, "")
@@ -250,7 +238,6 @@ func (l lane) name(op, asked string, m machine) (string, error) {
 	return joinRef(l.id, m.id), nil
 }
 
-// named is provider.Named for a reply that did come, so that its fault is no outage.
 func named(op, asked, id string) error {
 	err := provider.Named(name, op, asked, id)
 	if f := provider.AsFault(err); f != nil {

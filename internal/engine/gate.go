@@ -14,11 +14,9 @@ import (
 
 const (
 	preflightTimeout = 30 * time.Second
-	cancelLook       = time.Second // how often a waiter looks for a cancel marker
+	cancelLook       = time.Second
 )
 
-// gate decides which profile takes the next lease. The numbers live on disk in
-// the Store. The gate adds what only this process knows about each lane.
 type gate struct {
 	store *lease.Store
 	turn  chan struct{} // one placement at a time, so waiters don't crowd the disk
@@ -32,7 +30,6 @@ func newGate(s *lease.Store) *gate {
 	return &gate{store: s, turn: make(chan struct{}, 1), notify: make(chan struct{}), known: admission{}}
 }
 
-// wake tells every waiter to look again.
 func (g *gate) wake() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -59,7 +56,6 @@ func (g *gate) apply(p Profile, ev gateEvent) (cool time.Time) {
 	return g.known.apply(p, ev)
 }
 
-// tell applies ev, lets other processes know of a cooldown and wakes the waiters.
 func (g *gate) tell(ctx context.Context, p Profile, ev gateEvent) {
 	defer g.wake()
 	cool := g.apply(p, ev)
@@ -72,7 +68,6 @@ func (g *gate) tell(ctx context.Context, p Profile, ev gateEvent) {
 	_ = g.store.Cool(ctx, p.Provider.Traits().Account, lease.AccountLane, cool)
 }
 
-// cause returns why nothing in this process can open p any more, or nil.
 func (g *gate) cause(p Profile) error {
 	if l := g.lane(p); l.state == laneDead {
 		return l.err
@@ -80,7 +75,6 @@ func (g *gate) cause(p Profile) error {
 	return nil
 }
 
-// check asks the cloud whether p may work, and opens or closes its lane.
 func (g *gate) check(ctx context.Context, p Profile) (provider.AccountInfo, error) {
 	short, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
@@ -92,8 +86,6 @@ func (g *gate) check(ctx context.Context, p Profile) (provider.AccountInfo, erro
 	return info, g.learn(ctx, p, info, err)
 }
 
-// learn stores the answer of a preflight. The result also covers a demand that
-// the cloud doesn't check, but that could never be met.
 func (g *gate) learn(ctx context.Context, p Profile, info provider.AccountInfo, err error) error {
 	ev := gateEvent{kind: preflightPassed}
 	if err == nil {
@@ -106,15 +98,12 @@ func (g *gate) learn(ctx context.Context, p Profile, info provider.AccountInfo, 
 	return err
 }
 
-// checked reports whether this process knows anything about p yet.
 func (g *gate) checked(p Profile) bool { return g.lane(p).state != laneUnchecked }
 
-// refuse closes the lane of p after a preflight that failed.
 func (g *gate) refuse(ctx context.Context, p Profile, err error) {
 	g.tell(ctx, p, gateEvent{kind: preflightRefused, err: err})
 }
 
-// report learns from the result of a provider call. nil clears the backoff.
 func (g *gate) report(ctx context.Context, p Profile, err error) {
 	ev := gateEvent{kind: callPassed}
 	if err != nil {
@@ -123,17 +112,15 @@ func (g *gate) report(ctx context.Context, p Profile, err error) {
 	g.tell(ctx, p, ev)
 }
 
-// offer is the answer of one look at all profiles.
 type offer struct {
 	held   *lease.Held
 	p      Profile
-	causes []error   // profiles that are out for good
-	opens  time.Time // the first moment at which time alone helps
-	full   bool      // a release can help
-	stuck  int       // full profiles whose slots nobody alive can give back
+	causes []error
+	opens  time.Time
+	full   bool
+	stuck  int
 }
 
-// look tries to reserve a lease on the first profile that has room.
 func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, ttl time.Duration) (offer, error) {
 	var o offer
 	soon := func(t time.Time) {
@@ -153,7 +140,7 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 		l2.Expires = time.Now().Add(ttl).UTC().Truncate(time.Second)
 		switch l.state {
 		case laneUnchecked:
-			continue // recheck asks about it now
+			continue
 		case laneCooldown, laneReask:
 			b, err := g.store.Backlog(ctx, l2, g.limits(p))
 			switch {
@@ -161,7 +148,7 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 				return o, fmt.Errorf("look at the slots: %w", err)
 			case l.hopeless(b):
 				o.stuck++
-				g.apply(p, gateEvent{kind: debtStays}) // the cloud isn't asked again for nothing
+				g.apply(p, gateEvent{kind: debtStays})
 			default:
 				soon(l.again)
 			}
@@ -188,8 +175,6 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 	return o, nil
 }
 
-// owed reports whether old sandboxes that nobody deletes keep a refused profile
-// from its slot, here or, when the cloud calls itself full, over there.
 func (g *gate) owed(ctx context.Context, profiles []Profile, draft lease.Lease) bool {
 	for _, p := range profiles {
 		t := p.Provider.Traits()
@@ -202,7 +187,6 @@ func (g *gate) owed(ctx context.Context, profiles []Profile, draft lease.Lease) 
 	return false
 }
 
-// crowded reports a refusal for lack of room, which an old sandbox can cause.
 func crowded(err error) bool {
 	if err == nil {
 		return false
@@ -211,19 +195,16 @@ func crowded(err error) bool {
 	return kind == provider.FaultCapacity || kind == provider.FaultRateLimited
 }
 
-// recheck asks again about each closed lane whose time has come.
 func (g *gate) recheck(ctx context.Context, profiles []Profile) (asked bool) {
 	for _, p := range profiles {
 		if g.lane(p).due(time.Now()) && ctx.Err() == nil {
 			asked = true
-			_, _ = g.check(ctx, p) // the lane remembers the answer
+			_, _ = g.check(ctx, p)
 		}
 	}
 	return asked
 }
 
-// place reserves a lease. It waits while a release, a cooldown or a new check can
-// help, and fails when nothing in this process can change the answer any more.
 func (g *gate) place(ctx context.Context, profiles []Profile, draft lease.Lease, ttl time.Duration) (*lease.Held, Profile, error) {
 	select {
 	case g.turn <- struct{}{}:
@@ -275,24 +256,20 @@ func (g *gate) place(ctx context.Context, profiles []Profile, draft lease.Lease,
 
 type noCapacity struct{ err error }
 
-// Error implements error.
 func (n *noCapacity) Error() string { return "no account can take the job: " + n.err.Error() }
 
-// Unwrap returns the causes.
 func (n *noCapacity) Unwrap() error { return n.err }
 
-// release gives a slot back and wakes the waiters.
 func (g *gate) release(ctx context.Context, h *lease.Held) error {
 	err := h.Release(ctx)
 	g.wake()
 	return err
 }
 
-// free gives the slot of a deleted sandbox back before the lease is released.
 func (g *gate) free(ctx context.Context, h *lease.Held) {
 	ctx, cancel := detached(ctx, nil, lockLimit)
 	defer cancel()
-	if err := h.FreeSlot(ctx); err == nil { // Release tries again after an error
+	if err := h.FreeSlot(ctx); err == nil {
 		g.wake()
 	}
 }

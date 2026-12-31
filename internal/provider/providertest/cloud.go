@@ -22,43 +22,36 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// Key is the credential that every simulated cloud expects.
 const Key = "sk_test_0123456789abcdef"
 
-// ProjectID is the account ID that the simulated clouds know.
 const ProjectID = "11111111-2222-3333-4444-555555555555"
 
-// Cloud is one simulated vendor on a real TLS socket. It checks requests and its
-// own replies against the vendor document and runs commands in a ShellGuest.
 type Cloud struct {
 	T         testing.TB
-	URL       string // first plane
-	URL2      string // sandbox plane of Agent37, file host of Boat
+	URL       string
+	URL2      string
 	Transport http.RoundTripper
 
-	// Hook can answer a request itself. It returns true when it did.
 	Hook func(w http.ResponseWriter, r *http.Request, body []byte) bool
 
-	// Knobs, set before the first request.
 	BootPolls     int
 	DeletePolls   int
-	Growing       bool           // Heaven: each transfer step says "growing" once
-	InboundClosed bool           // Boat: no signed links
-	HoldsLogins   bool           // Boat: the isolation flag failed
-	LoginsUnknown bool           // Boat: the reply leaves the isolation flag out
-	NetPolls      int            // Boat: so many looks at a ready sandbox find its network rules pending
-	DeleteStatus  string         // Boat: every deletion stays in this state
-	FailCreates   int            // InstaBox: so many create operations fail for lack of capacity
-	Limits        map[string]any // Boat: overrides of GET /limits
-	Org           map[string]any // InstaBox: overrides of the workspace
-	Actions       []string       // Heaven: permissions of the key
-	WalletMicros  int64          // Heaven
-	Billing       map[string]any // Agent37: overrides, nil removes a field
+	Growing       bool
+	InboundClosed bool
+	HoldsLogins   bool
+	LoginsUnknown bool
+	NetPolls      int
+	DeleteStatus  string
+	FailCreates   int
+	Limits        map[string]any
+	Org           map[string]any
+	Actions       []string
+	WalletMicros  int64
+	Billing       map[string]any
 	Tier          string
 	AutoTopUp     any
 	NoMountPath   bool
-	// Drift changes the view of a Boat sandbox or an InstaBox machine before each reply.
-	Drift func(view map[string]any)
+	Drift         func(view map[string]any)
 
 	api  *Spec
 	name string
@@ -80,8 +73,8 @@ type simVM struct {
 	body   node
 	guest  *ShellGuest
 	polls  int
-	looks  int    // at the ready sandbox
-	state  string // vendor state, "" while it follows the polls
+	looks  int
+	state  string
 	born   time.Time
 }
 
@@ -97,8 +90,6 @@ type simTransfer struct {
 	grew map[string]bool
 }
 
-// Requests returns what the cloud received, filtered by method and a part of
-// the path. Empty strings match all.
 func (c *Cloud) Requests(method, part string) []Recorded {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -111,14 +102,12 @@ func (c *Cloud) Requests(method, part string) []Recorded {
 	return out
 }
 
-// Alive returns the IDs of the machines that still exist.
 func (c *Cloud) Alive() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Sorted(maps.Keys(c.vms))
 }
 
-// SetState forces the vendor state of a machine.
 func (c *Cloud) SetState(id, state string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -133,7 +122,6 @@ func newCloud(t testing.TB, name, base string, api bool) *Cloud {
 	return c
 }
 
-// serve starts a TLS server for mux. auth reports a wrong credential.
 func (c *Cloud) serve(mux *http.ServeMux, checkAPI bool, auth func(h http.Header) string) string {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -173,10 +161,8 @@ func (c *Cloud) pool() []*httptest.Server {
 	return nil
 }
 
-// anyTLS trusts each test server.
 type anyTLS struct{ servers []*httptest.Server }
 
-// RoundTrip implements http.RoundTripper.
 func (a *anyTLS) RoundTrip(r *http.Request) (*http.Response, error) {
 	for _, s := range a.servers {
 		if strings.HasSuffix(s.URL, r.URL.Host) {
@@ -195,7 +181,6 @@ func (c *Cloud) reply(w http.ResponseWriter, r *http.Request, status int, body a
 	WriteJSON(w, status, body)
 }
 
-// WriteJSON sends a JSON reply. Hooks use it.
 func WriteJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -209,7 +194,6 @@ func bearer(h http.Header) string {
 	return ""
 }
 
-// create makes a machine, or finds the one that the key already made.
 func (c *Cloud) create(key string, id func(n int) string, labelField, alias string, body []byte) *simVM {
 	var b node
 	json.Unmarshal(body, &b)
@@ -245,8 +229,6 @@ func (c *Cloud) drop(id string) {
 	}
 }
 
-// settling counts one more look at a ready sandbox and reports whether its network rules
-// are still pending.
 func (c *Cloud) settling(vm *simVM) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -254,7 +236,6 @@ func (c *Cloud) settling(vm *simVM) bool {
 	return vm.looks <= c.NetPolls
 }
 
-// booted advances the boot of vm and reports whether it is up.
 func (c *Cloud) booted(vm *simVM) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -271,13 +252,12 @@ func (c *Cloud) operation(kind, vm string) string {
 		c.FailCreates--
 		op.failed = true
 		c.vms[vm].guest.Destroy()
-		delete(c.vms, vm) // its ID was only provisional
+		delete(c.vms, vm)
 	}
 	c.ops[id] = op
 	return id
 }
 
-// finished advances an operation. A finished delete removes the machine.
 func (c *Cloud) finished(id string) (*simOp, bool) {
 	c.mu.Lock()
 	op := c.ops[id]
@@ -298,7 +278,6 @@ func (c *Cloud) finished(id string) (*simOp, bool) {
 	return op, true
 }
 
-// inPool lists the machines of one pool in creation order, one page of size.
 func (c *Cloud) inPool(pool, cursor string, size int) (page []*simVM, next string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -317,7 +296,6 @@ func (c *Cloud) inPool(pool, cursor string, size int) (page []*simVM, next strin
 	return all[min(start, end):end], next
 }
 
-// overCap tells a command that said too much from one that ran out of time.
 func overCap(err error) bool { return err != nil && provider.AsFault(err).Code == "truncated" }
 
 func null(s string) any {
@@ -329,7 +307,6 @@ func null(s string) any {
 
 func stamp(t time.Time) string { return t.Format(time.RFC3339) }
 
-// NewHeaven simulates Heaven v2.
 func NewHeaven(t testing.TB) *Cloud {
 	c := newCloud(t, "heaven", "", true)
 	mux := http.NewServeMux()
@@ -563,7 +540,6 @@ func (c *Cloud) heavenTransfer(w http.ResponseWriter, r *http.Request, fail func
 	c.reply(w, r, 200, out)
 }
 
-// NewInstabox simulates InstaBox v1.
 func NewInstabox(t testing.TB) *Cloud {
 	c := newCloud(t, "instabox", "", true)
 	c.Tier = "pro"
@@ -571,7 +547,7 @@ func NewInstabox(t testing.TB) *Cloud {
 	fail := func(w http.ResponseWriter, r *http.Request, status int, code string) {
 		c.reply(w, r, status, node{"error": node{"code": code, "message": "simulated", "requestId": "r", "retryable": false, "operationId": nil}})
 	}
-	id := func(n int) string { // "m_" and 26 characters of a-z2-7
+	id := func(n int) string {
 		return "m_" + strings.Repeat("a", 22) + strings.NewReplacer("0", "b", "1", "c", "8", "d", "9", "e").Replace(fmt.Sprintf("%04d", n))
 	}
 	show := func(vm *simVM, up bool) node {
@@ -608,11 +584,11 @@ func NewInstabox(t testing.TB) *Cloud {
 		var q node
 		json.Unmarshal(body, &q)
 		if q["templateId"] == "ci" {
-			fail(w, r, 403, "template_job_only") // only GitHub Actions may use it
+			fail(w, r, 403, "template_job_only")
 			return
 		}
 		if q["snapshotId"] != nil && (q["vcpus"] != nil || q["memMiB"] != nil) {
-			fail(w, r, 400, "spec_not_allowed") // the snapshot has a locked size
+			fail(w, r, 400, "spec_not_allowed")
 			return
 		}
 		vm := c.create(r.Header.Get("Idempotency-Key"), id, "metadata", "/data/home/burst", body)

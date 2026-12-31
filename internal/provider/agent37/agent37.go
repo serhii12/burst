@@ -1,9 +1,3 @@
-// Package agent37 is the Adapter for Agent37 VM instances.
-//
-// Agent37 has two planes with two hosts, two auth headers and two error forms.
-// It has no file endpoint for plain VMs, no filter on its list, and no timer
-// for a running machine: only a sleeping one is deleted later. A command wakes
-// a sleeper, so the engine never sends one near the expiry.
 package agent37
 
 import (
@@ -34,38 +28,36 @@ const (
 	sandboxURL  = "https://sandbox.agent37.app"
 	replyMax    = 8 << 20
 	listMax     = 256 << 20
-	rowMax      = 256 << 10 // of one instance in the list
-	maxBody     = 1 << 20   // of one exec request
+	rowMax      = 256 << 10
+	maxBody     = 1 << 20
 	defaultDisk = 12
-	smallDisk   = 60 // GB, the most that a small machine takes
+	smallDisk   = 60
 	lowBalance  = 1.0
 
 	billingPage = "https://www.agent37.com/dashboard/cloud/billing"
 )
 
-// Config is one Agent37 profile.
 type Config struct {
 	Account    provider.AccountKey
 	Key        func() string
 	Pacer      *httpx.Pacer
 	UserAgent  string
-	ControlURL string            // tests only
-	SandboxURL string            // tests only
-	Transport  http.RoundTripper // tests only
+	ControlURL string
+	SandboxURL string
+	Transport  http.RoundTripper
 
-	Type           string // vm or performance
+	Type           string
 	Region         string
 	Template       string
 	DiskGB         int
-	Allow          []string // domains and IPv4 ranges, empty means no network
-	OpenNetwork    bool     // the public internet
+	Allow          []string
+	OpenNetwork    bool
 	AllowAutoTopUp bool
 	MaxSourceBytes int64
-	Parallel       int           // uploads at once, 4 to 8
-	Size           provider.Size // for the RAM estimate
+	Parallel       int
+	Size           provider.Size
 }
 
-// Adapter implements provider.Provider.
 type Adapter struct {
 	c   Config
 	ctl *httpx.Client
@@ -75,7 +67,6 @@ type Adapter struct {
 
 var _ provider.Provider = (*Adapter)(nil)
 
-// New checks the config. It makes no request.
 func New(c Config) (*Adapter, error) {
 	if c.Template == "" && c.Type == "vm" {
 		c.Template = "agent37-ubuntu"
@@ -130,7 +121,6 @@ func New(c Config) (*Adapter, error) {
 	return a, nil
 }
 
-// resources are vCPUs and GB.
 type resources struct {
 	CPU    int `json:"cpu"`
 	Memory int `json:"memory"`
@@ -152,13 +142,12 @@ func resourcesForSize(s provider.Size, disk int) (resources, error) {
 	return resources{}, provider.Reject(provider.FaultConfig, name, "create", "size is not set")
 }
 
-// Traits implements provider.Provider.
 func (a *Adapter) Traits() provider.Traits {
 	size := a.c.Size
 	if size == provider.SizeUnset {
-		size = provider.SizeLarge // the careful guess for the RAM gate
+		size = provider.SizeLarge
 	}
-	r, _ := resourcesForSize(size, 0) // the disk doesn't change the RAM
+	r, _ := resourcesForSize(size, 0)
 	return provider.Traits{
 		Provider: name, Account: a.c.Account, MaxTTL: 24 * time.Hour, Backstop: provider.BackstopIdleOnly,
 		MaxSourceBytes: a.c.MaxSourceBytes, RunsAsRoot: true, AwakeMiB: int64(r.Memory) << 10,
@@ -169,7 +158,6 @@ func (a *Adapter) Traits() provider.Traits {
 // from the sandbox plane.
 type apiError struct{ Code string }
 
-// UnmarshalJSON implements json.Unmarshaler.
 func (e *apiError) UnmarshalJSON(b []byte) error {
 	if json.Unmarshal(b, &e.Code) == nil {
 		return nil
@@ -212,8 +200,7 @@ func fault(op string, err error) *provider.Fault {
 	})
 }
 
-// Preflight reads the wallet. It needs a clear answer about the RAM limit and
-// about the card that refills by itself, which makes a runaway an open bill.
+// A card that refills by itself makes a runaway an open bill.
 func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	info := provider.AccountInfo{Account: a.c.Account}
 	var b struct {
@@ -280,13 +267,11 @@ type createRequest struct {
 	Network    network           `json:"network"`
 }
 
-// network is a word such as "deny-all", or an object with an allowlist.
 type network struct {
 	mode  string
-	allow []string // wins over mode
+	allow []string
 }
 
-// MarshalJSON implements json.Marshaler.
 func (n network) MarshalJSON() ([]byte, error) {
 	if len(n.allow) == 0 {
 		return json.Marshal(n.mode)
@@ -296,10 +281,8 @@ func (n network) MarshalJSON() ([]byte, error) {
 	}{n.allow})
 }
 
-// metadata keeps the text values. Other tools may store numbers and objects.
 type metadata map[string]string
 
-// UnmarshalJSON implements json.Unmarshaler.
 func (m *metadata) UnmarshalJSON(b []byte) error {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
@@ -350,8 +333,8 @@ func (a *Adapter) observe(i instance, ref provider.Ref) provider.Observation {
 	return provider.Observation{Ref: ref, Phase: i.phase(), Owner: provider.OwnerFromLabels(a.c.Account, i.Metadata), Created: time.Unix(i.Created, 0).UTC(), Reason: provider.SafeCode(i.Status)}
 }
 
-// Create implements provider.Provider. The cloud frees the idempotency key when
-// a machine is deleted, so a late resend could even build a second one.
+// The cloud frees the idempotency key when a machine is deleted, so a late resend could even build
+// a second one.
 func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observation, error) {
 	res, err := resourcesForSize(s.Size, a.c.DiskGB)
 	if err != nil {
@@ -379,7 +362,6 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	return obs, nil
 }
 
-// Inspect implements provider.Provider.
 func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
 	var i instance
 	if _, err := a.ctl.JSON(ctx, httpx.Req{Method: "GET", Path: "/v1/instances/" + url.PathEscape(ref.ID), Replay: true, Cleanup: ref.DeleteOp != "", Strict: true}, &i, replyMax); err != nil {
@@ -397,8 +379,6 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 	return obs, nil
 }
 
-// List implements provider.Provider. The cloud returns every instance of the
-// workspace in one reply, so the rows are decoded one at a time.
 func (a *Adapter) List(ctx context.Context, pool string) iter.Seq2[provider.Sandbox, error] {
 	return func(yield func(provider.Sandbox, error) bool) {
 		resp, err := a.ctl.Stream(ctx, httpx.Req{Method: "GET", Path: "/v1/instances", Replay: true, Cleanup: true})
@@ -429,7 +409,6 @@ type meter struct {
 	left int
 }
 
-// Read implements io.Reader.
 func (m *meter) Read(p []byte) (int, error) {
 	if m.left <= 0 {
 		return 0, errors.New("one row is too large")
@@ -439,8 +418,7 @@ func (m *meter) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// readList calls row for each element of "data" until it returns false. Only a
-// complete reply that says at most once that nothing follows is a success.
+// Only a complete reply that says at most once that nothing follows is a success.
 func readList(r io.Reader, row func(instance) bool) error {
 	in := &meter{r: io.LimitReader(r, listMax), left: rowMax}
 	dec := json.NewDecoder(in)
@@ -454,7 +432,7 @@ func readList(r io.Reader, row func(instance) bool) error {
 		if err != nil {
 			return cut(err)
 		}
-		field, _ := key.(string) // the decoder gives nothing else here
+		field, _ := key.(string)
 		if err := names.Add(field); err != nil {
 			return cut(err)
 		}
@@ -515,14 +493,18 @@ func readList(r io.Reader, row func(instance) bool) error {
 }
 
 func want(dec *json.Decoder, d json.Delim) error {
-	if tok, err := dec.Token(); err != nil || tok != d {
+	tok, err := dec.Token()
+	if err == nil && tok != d {
+		err = fmt.Errorf("want %q", d.String())
+	}
+	if err != nil {
 		return cut(err)
 	}
 	return nil
 }
 
 func cut(err error) error {
-	return &provider.Fault{Kind: provider.FaultRetryable, Code: "list_cut", Err: fmt.Errorf("the list is not complete: %v", err)}
+	return &provider.Fault{Kind: provider.FaultRetryable, Code: "list_cut", Err: fmt.Errorf("the list is not complete: %w", err)}
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -545,8 +527,8 @@ type execRequest struct {
 	Name    string `json:"name"`
 }
 
-// Exec implements provider.Provider. The call ID is the run label of the cloud:
-// a resend joins the run, a new call must have a new one.
+// The call ID is the run label of the cloud: a resend joins the run, a new call must have a new
+// one.
 func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 	var none provider.ExecResult
 	if err := provider.CheckCommand(cmd, provider.MaxCommandBytes); err != nil {
@@ -554,7 +536,7 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 	}
 	limit := provider.CeilSeconds(cmd.Timeout, 1, 600)
 	req := execRequest{Command: wrap(cmd.Script, limit), Name: cmd.CallID}
-	if len(req.Command) >= provider.MaxCommandBytes { // the shell gets it as one argument
+	if len(req.Command) >= provider.MaxCommandBytes {
 		return none, provider.Reject(provider.FaultTerminal, name, "exec", "the quoted script has %d bytes", len(req.Command))
 	}
 	if raw, err := json.Marshal(req); err != nil || len(raw) >= maxBody {
@@ -592,7 +574,6 @@ func (a *Adapter) fs(ref provider.Ref) execfs.FS {
 	}
 }
 
-// Put implements provider.Provider over the command channel.
 func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.ReaderAt, size int64) error {
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return provider.Reject(provider.FaultTerminal, name, "put", "%w", err)
@@ -600,7 +581,6 @@ func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.R
 	return a.fs(ref).Put(ctx, path, r, size)
 }
 
-// Get implements provider.Provider over the command channel.
 func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.Writer, limit int64) (int64, error) {
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return 0, provider.Reject(provider.FaultTerminal, name, "get", "%w", err)
@@ -608,8 +588,8 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 	return a.fs(ref).Get(ctx, path, w, limit)
 }
 
-// Delete implements provider.Provider. It never calls stop, which fails on a
-// machine in cold storage. A repeated delete answers 404, which is a success.
+// Never stop first: that fails on a machine in cold storage. A repeated delete answers 404, which
+// is a success.
 func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, _ string) (provider.Observation, error) {
 	var out struct {
 		ID      string `json:"id"`

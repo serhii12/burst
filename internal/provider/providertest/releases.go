@@ -27,32 +27,29 @@ import (
 	"time"
 )
 
-// The two hosts and the path that a release download goes through.
 const (
 	releaseHost = "github.com"
 	assetHost   = "release-assets.githubusercontent.com"
 	releasePage = "/serhii12/burst/releases"
 	assetPath   = "/github-production-release-asset/"
-	AssetURL    = "https://" + assetHost + assetPath // where a download may be sent to
+	AssetURL    = "https://" + assetHost + assetPath
 )
 
-// Releases simulates the release pages of burst on GitHub. The server is on loopback, but its
-// certificate names the real hosts, so a client can use the real URLs.
+// The server is on loopback, but its certificate names the real hosts, so a client can use the real
+// URLs.
 type Releases struct {
-	Latest string            // tag of the latest release, "" when there is none
-	Files  map[string][]byte // name of the asset to its content, for every tag
-	// Hook answers a request in its own way, or returns false.
-	Hook func(w http.ResponseWriter, r *http.Request) bool
+	Latest string
+	Files  map[string][]byte
+	Hook   func(w http.ResponseWriter, r *http.Request) bool
 
-	Addr      string          // host and port of the server
-	CertFile  string          // for curl --cacert
-	Transport *http.Transport // sends every host to Addr
+	Addr      string
+	CertFile  string
+	Transport *http.Transport
 
 	mu  sync.Mutex
 	log []string
 }
 
-// NewReleases starts the simulation with no release in it.
 func NewReleases(t *testing.T) *Releases {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -115,22 +112,18 @@ func (s *Releases) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Requests returns the host and the path of every request so far.
 func (s *Releases) Requests() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string{}, s.log...)
 }
 
-// Targets lists the platforms of a release in the order of SHA256SUMS.
 func Targets() []string {
 	return []string{"darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64"}
 }
 
-// AssetName returns the name of the archive for one of the Targets.
 func AssetName(tag, target string) string { return "burst_" + tag + "_" + target + ".tar.gz" }
 
-// Publish makes tag the latest release. Each archive holds what binary returns for its target.
 func (s *Releases) Publish(tag string, binary func(target string) []byte) {
 	for _, target := range Targets() {
 		s.Files[AssetName(tag, target)] = Gzip(Tar(ReleaseMembers(binary(target))...))
@@ -139,7 +132,6 @@ func (s *Releases) Publish(tag string, binary func(target string) []byte) {
 	s.Sum(tag)
 }
 
-// Sum writes SHA256SUMS again, after a test has changed an archive of tag.
 func (s *Releases) Sum(tag string) {
 	var rows bytes.Buffer
 	for _, target := range Targets() {
@@ -149,13 +141,11 @@ func (s *Releases) Sum(tag string) {
 	s.Files["SHA256SUMS"] = rows.Bytes()
 }
 
-// Member is one entry of an archive.
 type Member struct {
 	tar.Header
 	Body string
 }
 
-// ReleaseMembers returns the three files of a good archive.
 func ReleaseMembers(binary []byte) []Member {
 	file := func(name, body string, mode int64) Member {
 		return Member{tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: mode, Size: int64(len(body)), ModTime: time.Unix(0, 0), Format: tar.FormatUSTAR}, body}
@@ -163,13 +153,12 @@ func ReleaseMembers(binary []byte) []Member {
 	return []Member{file("burst", string(binary), 0o755), file("LICENSE", "license\n", 0o644), file("README.md", "readme\n", 0o644)}
 }
 
-// Tar packs members in their order, also when they make no valid release.
 func Tar(members ...Member) []byte {
 	var out bytes.Buffer
 	w := tar.NewWriter(&out)
 	for _, m := range members {
 		if err := w.WriteHeader(&m.Header); err != nil {
-			panic(err) // the test asked for a header that no tar can hold
+			panic(err)
 		}
 		w.Write([]byte(m.Body))
 	}
@@ -177,7 +166,6 @@ func Tar(members ...Member) []byte {
 	return out.Bytes()
 }
 
-// Gzip packs raw as one member.
 func Gzip(raw []byte) []byte {
 	var out bytes.Buffer
 	w := gzip.NewWriter(&out)

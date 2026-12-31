@@ -205,17 +205,17 @@ func TestStartRunsOnceAndClosesDescriptors(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r := setup(t, shell, "sha1", map[string]string{"a": "a"})
-			began := time.Now()
-			r.start(t, Job{Command: `echo run >> "$TMPDIR/../count"; for f in /dev/fd/*; do [ "${f##*/}" -lt 10 ] && [ "${f##*/}" -gt 3 ] && echo "open $f"; done; sleep 1; echo done`}, r.probe.HasTimeout)
-			// The exec call returned although the job is still running.
-			if time.Since(began) > 900*time.Millisecond && !strings.Contains(r.read("out.log"), "") {
-				t.Errorf("start took %s", time.Since(began))
+			r.start(t, Job{Command: `echo run >> "$TMPDIR/../count"; for f in /dev/fd/*; do [ "${f##*/}" -lt 10 ] && [ "${f##*/}" -gt 3 ] && echo "open $f"; done; until [ -f "$TMPDIR/../go" ]; do sleep 0.05; done; echo done`}, r.probe.HasTimeout)
+			// The job waits for a file that isn't there yet, so the exec call can't have waited for the job.
+			if exit := r.read("exit"); exit != "" {
+				t.Fatalf("the job ended before it was let go: exit %s", exit)
 			}
 			for range 3 {
 				if err := r.Start(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 			}
+			r.put(t, "go", nil)
 			code, log := r.wait(t)
 			if code != 0 || log != "done\n" || r.read("count") != "run\n" {
 				t.Fatalf("exit %d log %q count %q", code, log, r.read("count"))
@@ -401,10 +401,20 @@ func TestPollNoticesADeadWrapper(t *testing.T) {
 	for r.read("cpid") == "" {
 		time.Sleep(20 * time.Millisecond)
 	}
-	exec.Command("kill", "-KILL", r.read("pid")).Run()
-	time.Sleep(100 * time.Millisecond)
-	if p, err := r.Poll(t.Context(), 0); err != nil || !p.Lost {
-		t.Fatalf("%+v %v", p, err)
+	if err := exec.Command("kill", "-KILL", r.read("pid")).Run(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		p, err := r.Poll(t.Context(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Lost {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the wrapper is dead, but the job doesn't count as lost: %+v", p)
+		}
 	}
 }
 

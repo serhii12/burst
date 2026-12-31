@@ -22,15 +22,12 @@ const (
 	maxPolicy        = 64 << 10
 )
 
-// hostPolicy is the root-owned guard of a shared machine. It names the users
-// that may not run burst and the directories that burst may not touch.
 type hostPolicy struct {
 	ForbidUsers []string `json:"forbid_users"`
 	ForbidRoots []string `json:"forbid_roots"`
 }
 
-// loadPolicy reads the guard. Only a file that surely doesn't exist means "no
-// guard". Every other problem stops burst.
+// Only a file that surely doesn't exist means "no guard". Every other problem stops burst.
 func loadPolicy(ctx context.Context, path string, ownerUID uint32) (hostPolicy, error) {
 	var p hostPolicy
 	bad := func(err error) (hostPolicy, error) { return p, fmt.Errorf("host policy %s: %w", path, err) }
@@ -87,7 +84,6 @@ func loadPolicy(ctx context.Context, path string, ownerUID uint32) (hostPolicy, 
 	return p, nil
 }
 
-// checkUser refuses a forbidden account, by name and by uid.
 func (p hostPolicy) checkUser(uid int) error {
 	if len(p.ForbidUsers) == 0 {
 		return nil
@@ -106,8 +102,6 @@ func (p hostPolicy) checkUser(uid int) error {
 	return nil
 }
 
-// checkPath refuses a path that is in a forbidden directory, before and after
-// its symlinks are resolved. The path itself may not exist yet.
 func (p hostPolicy) checkPath(ctx context.Context, what, path string) error {
 	if len(p.ForbidRoots) == 0 || path == "" {
 		return nil
@@ -143,7 +137,6 @@ func (p hostPolicy) checkPath(ctx context.Context, what, path string) error {
 	return nil
 }
 
-// blindSpots lists the forbidden roots that this user can't resolve.
 func (p hostPolicy) blindSpots(ctx context.Context) []string {
 	var out []string
 	for _, root := range p.ForbidRoots {
@@ -154,8 +147,8 @@ func (p hostPolicy) blindSpots(ctx context.Context) []string {
 	return out
 }
 
-// resolveRoot resolves a forbidden root. When a private directory hides it, the
-// answer is that directory, so everything next to the root is forbidden too.
+// When a private directory hides the root, the answer is that directory, so everything next to the
+// root is forbidden too.
 func resolveRoot(ctx context.Context, root string) (real string, blind bool, err error) {
 	for cur := root; ; cur = filepath.Dir(cur) {
 		real, err := realPath(ctx, cur)
@@ -166,7 +159,6 @@ func resolveRoot(ctx context.Context, root string) (real string, blind bool, err
 	}
 }
 
-// ownedByMe checks the owner of the part of path that exists.
 func ownedByMe(ctx context.Context, path string) error {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -187,7 +179,6 @@ func ownedByMe(ctx context.Context, path string) error {
 	}
 }
 
-// realPath resolves symlinks in the part of path that exists.
 func realPath(ctx context.Context, path string) (string, error) {
 	rest := ""
 	for cur := path; ; {

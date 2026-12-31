@@ -1,11 +1,3 @@
-// Package source is the Module that turns a dirty Git working tree into one
-// clean, deterministic archive.
-//
-// Its Interface is Export and Load. Its Implementation works on a copy of the
-// index and on its own object directory, so the user's .git stays byte for byte
-// the same. It drops submodules, symlinks, secret paths and huge files, streams
-// every blob once through the secret scanner into a PAX tar.gz, and fails closed
-// on a finding.
 package source
 
 import (
@@ -38,29 +30,26 @@ const (
 	maxLink      = 4 << 10
 )
 
-// Options says what to export and where to put it.
 type Options struct {
-	Repo           string // the top directory of a working tree
-	Dir            string // an existing private wave directory
-	CacheDir       string // scan cache, "" turns it off
+	Repo           string
+	Dir            string
+	CacheDir       string
 	Include        []string
 	IncludeIgnored bool
-	Strict         bool // a dropped submodule is an error
+	Strict         bool
 	AllowSymlinks  bool
 	MaxFile        int64
-	MaxBytes       int64 // compressed
+	MaxBytes       int64
 	Deny           []string
-	AllowSecret    []string // "glob" or "glob:rule"
+	AllowSecret    []string
 	OwnKeys        []fsx.Secret
 }
 
-// Dropped is a tracked path that did not go into the archive.
 type Dropped struct {
 	Path   string `json:"path"`
-	Reason string `json:"reason"` // submodule, symlink, denied or too_large
+	Reason string `json:"reason"`
 }
 
-// Manifest describes a finished export.
 type Manifest struct {
 	BaseTree     string    `json:"base_tree"`
 	ObjectFormat string    `json:"object_format"`
@@ -70,15 +59,12 @@ type Manifest struct {
 	Dropped      []Dropped `json:"dropped"`
 }
 
-// TarPath returns the archive inside the wave directory.
 func (m Manifest) TarPath(dir string) string {
 	return filepath.Join(dir, "source-"+m.SHA256+".tar.gz")
 }
 
-// ObjectsPath returns the object directory that holds the exported tree.
 func ObjectsPath(dir string) string { return filepath.Join(dir, objectsDir) }
 
-// Load reads the manifest of an earlier export.
 func Load(ctx context.Context, dir string) (Manifest, error) {
 	var m Manifest
 	if err := ctx.Err(); err != nil {
@@ -104,12 +90,11 @@ type exporter struct {
 	o    Options
 	root string
 	tmp  string
-	git  *gitx.Git // isolated index and objects
-	real *gitx.Git // read-only view of the user's repo
+	git  *gitx.Git
+	real *gitx.Git
 	m    Manifest
 }
 
-// Export writes the archive, the manifest and the objects into o.Dir.
 func Export(ctx context.Context, o Options) (Manifest, error) {
 	x := &exporter{o: o, tmp: filepath.Join(o.Dir, "tmp")}
 	if err := x.open(ctx); err != nil {
@@ -139,7 +124,6 @@ func Export(ctx context.Context, o Options) (Manifest, error) {
 	return x.m, fsx.WriteAtomic(filepath.Join(o.Dir, manifestFile), append(raw, '\n'), 0o600, true)
 }
 
-// TopLevel returns the top directory of the working tree that holds dir.
 func TopLevel(ctx context.Context, dir string) (string, error) {
 	g, err := gitx.New(ctx, dir)
 	if err != nil {
@@ -152,7 +136,6 @@ func TopLevel(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
-// open checks that the repo is one that can be copied faithfully.
 func (x *exporter) open(ctx context.Context) error {
 	want, err := filepath.EvalSymlinks(x.o.Repo)
 	if err != nil {
@@ -205,8 +188,6 @@ func (x *exporter) gitPath(ctx context.Context, name string) (string, error) {
 	return p, err
 }
 
-// isolate copies the index, points Git at a private object directory, and
-// stages the tracked edits there.
 func (x *exporter) isolate(ctx context.Context) error {
 	realObjects, err := x.gitPath(ctx, "objects")
 	if err != nil {
@@ -243,8 +224,8 @@ func (x *exporter) isolate(ctx context.Context) error {
 	return x.git.Run(ctx, nil, nil, "add", "-u")
 }
 
-// copyIndex keeps the modification time. Git compares it with each file, and a
-// newer copy would hide an edit within the same clock tick.
+// Git compares the modification time with each file, and a newer copy would hide an edit within the
+// same clock tick.
 func copyIndex(ctx context.Context, from, to string) error {
 	src, err := os.Open(from)
 	if err != nil {
@@ -269,7 +250,6 @@ func copyIndex(ctx context.Context, from, to string) error {
 	return os.Chtimes(to, info.ModTime(), info.ModTime())
 }
 
-// include stages untracked paths that the user named.
 func (x *exporter) include(ctx context.Context) error {
 	if len(x.o.Include) == 0 {
 		return nil
@@ -324,7 +304,6 @@ func (x *exporter) deny() gitx.Rules {
 	return gitx.NewRules(append(gitx.SecretPaths(), x.o.Deny...)...)
 }
 
-// filter drops what must not travel and writes the tree of the rest.
 func (x *exporter) filter(ctx context.Context) ([]entry, error) {
 	list, err := x.git.Output(ctx, maxListing, "ls-files", "-s", "-z")
 	if err != nil {
@@ -396,7 +375,6 @@ func (x *exporter) filter(ctx context.Context) ([]entry, error) {
 	return keep, err
 }
 
-// link returns the target of a symlink that may travel, or "".
 func (x *exporter) link(ctx context.Context, e entry) (string, error) {
 	if !x.o.AllowSymlinks || e.size == 0 || e.size > maxLink {
 		return "", nil
@@ -412,8 +390,6 @@ func (x *exporter) link(ctx context.Context, e entry) (string, error) {
 	return t, nil
 }
 
-// archive streams every blob through one git process, the scanner and the tar
-// writer.
 func (x *exporter) archive(ctx context.Context, keep []entry) error {
 	tmp := filepath.Join(x.tmp, "source.tar.gz")
 	f, err := fsx.CreateExclusive(tmp, 0o600)
@@ -492,7 +468,6 @@ const errTooLarge = constErr("archive is too large")
 
 type constErr string
 
-// Error implements error.
 func (e constErr) Error() string { return string(e) }
 
 type cappedWriter struct {
@@ -500,7 +475,6 @@ type cappedWriter struct {
 	left int64
 }
 
-// Write implements io.Writer.
 func (c *cappedWriter) Write(p []byte) (int, error) {
 	if int64(len(p)) > c.left {
 		return 0, errTooLarge

@@ -20,38 +20,33 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-// E2BTemplate is the template that the simulated E2B knows.
 const E2BTemplate = "burst-base"
 
 const e2bWork = "/home/user/burst"
 
-// E2B is a simulated E2B. URL is the control plane, URL2 the one of the guests.
 type E2B struct {
 	*Cloud
 
-	// Knobs, set before the first request.
 	EnvdVersion       string
-	DefaultBuild      map[string]any       // nil: no build of the template is ready
-	PageSize          int                  // rows of one page, below the asked limit
-	DropNextToken     bool                 // the list ends early without a word
-	TotalOffset       int                  // added to the count of running sandboxes
-	HideNetwork       bool                 // the detail leaves the network out
-	Edge502           bool                 // no guest request gets through
-	IgnoreIdempotency bool                 // each create makes a sandbox
-	DelayVisibility   time.Duration        // for so long a new sandbox is in no list
-	Detail            func(map[string]any) // changes the detail of a running sandbox
+	DefaultBuild      map[string]any
+	PageSize          int
+	DropNextToken     bool
+	TotalOffset       int
+	HideNetwork       bool
+	Edge502           bool
+	IgnoreIdempotency bool
+	DelayVisibility   time.Duration
+	Detail            func(map[string]any)
 
 	files *Spec
-	sent  map[string]*e2bCreate // by idempotency key
+	sent  map[string]*e2bCreate
 }
 
-// e2bCreate is one create that the cloud remembers.
 type e2bCreate struct {
 	body  []byte
-	reply node // nil while the first request runs
+	reply node
 }
 
-// NewE2B simulates the hosted E2B with both of its planes.
 func NewE2B(t testing.TB) *E2B {
 	c := &E2B{
 		Cloud: newCloud(t, "e2b", "", true), EnvdVersion: "0.12.0", PageSize: 2, files: LoadSpec(t, "e2b-envd"), sent: map[string]*e2bCreate{},
@@ -90,7 +85,6 @@ func NewE2B(t testing.TB) *E2B {
 	return c
 }
 
-// guest finds the sandbox of a request. The edge gives one answer for all that it can't reach.
 func (c *E2B) guest(next func(http.ResponseWriter, *http.Request, *simVM)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("E2b-Sandbox-Id")
@@ -106,7 +100,6 @@ func (c *E2B) guest(next func(http.ResponseWriter, *http.Request, *simVM)) http.
 	}
 }
 
-// E2BFrame is one message of the command protocol.
 func E2BFrame(flags byte, body any) []byte {
 	raw, _ := json.Marshal(body)
 	return append(binary.BigEndian.AppendUint32([]byte{flags}, uint32(len(raw))), raw...)
@@ -164,7 +157,6 @@ func (c *E2B) run(w http.ResponseWriter, r *http.Request, vm *simVM) {
 	w.Write(E2BFrame(2, node{}))
 }
 
-// checkFile compares a file request with the document of envd.
 func (c *E2B) checkFile(r *http.Request) string {
 	for _, p := range c.files.CheckRequest(r, r.URL.Path, nil) {
 		c.T.Errorf("e2b: %s %s: %s", r.Method, r.URL.Path, p)
@@ -208,7 +200,6 @@ func (c *E2B) download(w http.ResponseWriter, r *http.Request, vm *simVM) {
 	w.Write(b.Bytes())
 }
 
-// E2BError is the error form of both planes. An empty code stays out.
 func E2BError(status int, code string) map[string]any {
 	out := node{"code": status, "message": "simulated"}
 	if code != "" {
@@ -221,10 +212,8 @@ func (c *E2B) refuse(w http.ResponseWriter, r *http.Request, status int, code st
 	c.reply(w, r, status, E2BError(status, code))
 }
 
-// Pause puts a sandbox to sleep, like a person in the dashboard.
 func (c *E2B) Pause(id string) { c.SetState(id, "paused") }
 
-// Kill removes a sandbox, like its own deadline.
 func (c *E2B) Kill(id string) { c.drop(id) }
 
 func e2bToken(id string) string { return "tok_" + id + "_0123456789" }
@@ -288,7 +277,6 @@ func (vm *simVM) e2bState() string {
 	return "running"
 }
 
-// row holds what the list and the detail have in common.
 func (c *E2B) row(vm *simVM) node {
 	secs, _ := vm.body["timeout"].(float64)
 	return node{"templateID": "tpl0001", "alias": E2BTemplate, "sandboxID": vm.id, "clientID": "c", "startedAt": stamp(vm.born), "endAt": stamp(vm.born.Add(time.Duration(secs) * time.Second)),
@@ -317,7 +305,7 @@ func (c *E2B) show(w http.ResponseWriter, r *http.Request) {
 	}
 	if c.Detail != nil && vm.e2bState() == "running" {
 		c.Detail(out)
-		WriteJSON(w, 200, out) // a test may break the document on purpose
+		WriteJSON(w, 200, out)
 		return
 	}
 	c.reply(w, r, 200, out)
@@ -363,7 +351,6 @@ func (c *E2B) list(w http.ResponseWriter, r *http.Request) {
 	c.reply(w, r, 200, rows)
 }
 
-// Sandbox makes a machine without the Adapter, with the labels of o.
 func (c *E2B) Sandbox(id string, o provider.Owner, state string) {
 	labels := node{}
 	for k, v := range o.Labels() {

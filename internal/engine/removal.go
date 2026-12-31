@@ -14,37 +14,34 @@ import (
 )
 
 const (
-	callLimit   = 12 * time.Second        // for one request, so a hanging one can't eat the sweep
-	glanceLimit = 2500 * time.Millisecond // for all short looks before a request together
-	glances     = 16                      // of them at once
-	maxAsks     = 3                       // delete requests for one sandbox in one sweep
+	callLimit   = 12 * time.Second
+	glanceLimit = 2500 * time.Millisecond
+	glances     = 16
+	maxAsks     = 3
 )
 
-// removal is one sandbox on its way out. Its lease or a receipt has it on the
-// disk before the cloud hears of it, and until the sandbox is surely gone.
 type removal struct {
-	ref    provider.Ref // with the operation, once the cloud has named one
+	ref    provider.Ref
 	lease  string
 	reason string
-	done   reapAction  // the word for its end, delete or close
-	held   *lease.Held // nil without a lease here
-	slip   bool        // a receipt is on the disk
+	done   reapAction
+	held   *lease.Held
+	slip   bool
 
 	state    deletionState
-	unlisted bool // the scan didn't show it
-	frozen   bool // the scan forbids its deletion, so only its end counts
-	brief    bool // one look per sweep is enough
-	seen     bool // somebody has asked about it in this sweep
+	unlisted bool
+	frozen   bool
+	brief    bool
+	seen     bool
 
-	last  time.Time // when an earlier sweep tried it, zero for never
-	asked time.Time // of its receipt
+	last  time.Time
+	asked time.Time
 	asks  int
-	quiet time.Time // the cloud wants no call before this
-	err   error     // why the last request failed
-	disk  error     // a note that couldn't be written, but that the disk can do without
+	quiet time.Time
+	err   error
+	disk  error
 }
 
-// hold ties r to the lease that it ends.
 func (r *removal) hold(held *lease.Held) {
 	l := held.Lease()
 	r.held, r.ref, r.last = held, l.Ref(), l.Looked
@@ -53,7 +50,6 @@ func (r *removal) hold(held *lease.Held) {
 	}
 }
 
-// enter sets the first state. A deletion that an earlier pass has started goes on.
 func (r *removal) enter(s deletionState) {
 	if r.state = s; r.ref.DeleteOp != "" {
 		r.state = delRunning
@@ -67,27 +63,24 @@ func latest(a, b time.Time) time.Time {
 	return a
 }
 
-// arrange puts first what no sweep has tried for the longest time.
 func (s *sweep) arrange() {
 	rand.Shuffle(len(s.queue), func(i, j int) { s.queue[i], s.queue[j] = s.queue[j], s.queue[i] })
 	slices.SortStableFunc(s.queue, func(a, b *removal) int { return a.last.Compare(b.last) })
 }
 
-// request asks for each deletion that is due.
 func (s *sweep) request(ctx context.Context) {
 	s.queue = slices.DeleteFunc(s.queue, func(r *removal) bool {
 		return ctx.Err() == nil && r.state == delDue && s.ask(ctx, r)
 	})
 }
 
-// prove waits for the ends, and hands over what has none in this sweep.
 func (s *sweep) prove(ctx context.Context) {
 	open := s.queue
 	// A look can be slow too, so the order must not favor the same ones each time.
 	rand.Shuffle(len(open), func(i, j int) { open[i], open[j] = open[j], open[i] })
 	end := time.Now().Add(reapConfirm)
 	for wait := 250 * time.Millisecond; len(open) > 0; wait = min(wait*2, 3*time.Second) {
-		first := wait == 250*time.Millisecond // everybody gets one look, however long the round takes
+		first := wait == 250*time.Millisecond
 		if !first && time.Now().Add(wait).After(end) || sleep(ctx, wait) != nil {
 			break
 		}
@@ -98,8 +91,6 @@ func (s *sweep) prove(ctx context.Context) {
 	}
 }
 
-// glance looks at all hidden sandboxes that nobody has asked about yet, if a request is about
-// to leave. They share one short time, so those without an answer hold up nothing.
 func (s *sweep) glance(ctx context.Context) {
 	if !slices.ContainsFunc(s.queue, func(r *removal) bool { return r.state == delDue }) {
 		return
@@ -137,15 +128,12 @@ func (s *sweep) glance(ctx context.Context) {
 	}
 }
 
-// learn notes the lease that an answer about a sandbox proves, whatever else it says. Each
-// answer of a sweep comes by here before the next request leaves.
 func (s *sweep) learn(id string, obs provider.Observation) {
 	if s.e.prove(s.key, obs.Owner) == nil {
 		s.seen.witness(obs.Owner.Lease, id)
 	}
 }
 
-// search looks for the hidden sandboxes, the longest untried first.
 func (s *sweep) search(ctx context.Context) {
 	first := true
 	s.queue = slices.DeleteFunc(s.queue, func(r *removal) bool {
@@ -157,14 +145,13 @@ func (s *sweep) search(ctx context.Context) {
 			limit = min(limit, time.Until(end)/2)
 		}
 		if limit < callLimit && !first {
-			return false // the next sweep begins with this one, and the proofs get the time
+			return false
 		}
 		first = false
 		return s.vet(ctx, r, limit)
 	})
 }
 
-// tried notes the turn of r. A lost note only costs the others some patience.
 func (s *sweep) tried(r *removal) {
 	if r.held != nil {
 		_ = r.held.Looked(time.Now())
@@ -173,8 +160,7 @@ func (s *sweep) tried(r *removal) {
 	_ = s.e.store.KeepReceipt(lease.Receipt{Account: s.key, RemoteID: r.ref.ID, DeleteOp: r.ref.DeleteOp, Lease: r.lease, Asked: r.asked, Looked: time.Now().UTC().Round(0)})
 }
 
-// vet asks the cloud about a sandbox that the scan didn't show. Being off a list
-// proves nothing: only its own labels allow a deletion. True ends the removal.
+// Being off a list proves nothing: only its own labels allow a deletion.
 func (s *sweep) vet(ctx context.Context, r *removal, limit time.Duration) bool {
 	s.tried(r)
 	r.seen = true
@@ -216,8 +202,6 @@ func (s *sweep) vet(ctx context.Context, r *removal, limit time.Duration) bool {
 	return s.settle(ctx, r, evProven, nil)
 }
 
-// foreign reports whether a live sandbox doesn't belong to r by its labels, or not
-// for sure. It is never touched, but the lease that once had it stays open.
 func (s *sweep) foreign(r *removal, o provider.Owner) bool {
 	switch {
 	case s.e.prove(s.key, o) != nil || r.held != nil && o.Lease == r.lease && s.e.owns(r.held.Lease(), o) != nil:
@@ -233,8 +217,6 @@ func (s *sweep) foreign(r *removal, o provider.Owner) bool {
 	return true
 }
 
-// settle moves r on by one event and writes down what the next sweep must know. It reports
-// whether r has its end in this sweep, and books that. Only a proof counts as done.
 func (s *sweep) settle(ctx context.Context, r *removal, ev deletionEvent, err error) bool {
 	at := r.state.after(ev)
 	r.state = at.next
@@ -249,7 +231,7 @@ func (s *sweep) settle(ctx context.Context, r *removal, ev deletionEvent, err er
 	case delGivenUp, delIgnored:
 		r.ref.DeleteOp = ""
 	}
-	if diskErr := s.write(r, at, err); diskErr != nil { // the next sweep knows the sandbox, but must ask again
+	if diskErr := s.write(r, at, err); diskErr != nil {
 		r.disk = errors.Join(r.disk, fmt.Errorf("the state of the deletion of sandbox %s is not on the disk: %w", provider.SafeCode(r.ref.ID), diskErr))
 	}
 	if !at.next.ended() {
@@ -259,7 +241,7 @@ func (s *sweep) settle(ctx context.Context, r *removal, ev deletionEvent, err er
 		s.error(r.disk)
 	}
 	switch at.next {
-	case delDisputed: // it says nothing about this sandbox, so nobody touches either of them
+	case delDisputed:
 		s.error(err)
 		s.note(actAlert, "unverified", r.ref.ID, r.lease)
 		s.out.Debt++
@@ -272,8 +254,7 @@ func (s *sweep) settle(ctx context.Context, r *removal, ev deletionEvent, err er
 	return true
 }
 
-// ask writes the intent down and sends one request. Without the note nothing
-// leaves, because a lost reply would make the sandbox invisible for good.
+// Without the note nothing leaves, because a lost reply would make the sandbox invisible for good.
 func (s *sweep) ask(ctx context.Context, r *removal) bool {
 	if s.twin(r.lease, r.ref.ID) { // a copy may have shown up since the decision or the last request
 		s.copied(r.ref.ID, r.lease)
@@ -317,11 +298,11 @@ func (s *sweep) intend(r *removal) error {
 	return nil
 }
 
-// write puts a step on the disk, into the lease or else into the receipt. When both know
-// the operation, both must forget it, or the next sweep finds it again.
+// When both the lease and the receipt know the operation, both must forget it, or the next sweep
+// finds it again.
 func (s *sweep) write(r *removal, at deletionStep, cause error) error {
 	var err error
-	if r.held != nil && at.note != noteNothing && r.held.Lease().RemoteID == "" && r.ref.ID != "" { // only the scan knew it
+	if r.held != nil && at.note != noteNothing && r.held.Lease().RemoteID == "" && r.ref.ID != "" {
 		err = r.held.Apply(lease.RemoteNamed{ID: r.ref.ID})
 	}
 	if r.held != nil && err == nil {
@@ -333,17 +314,15 @@ func (s *sweep) write(r *removal, at deletionStep, cause error) error {
 	return err
 }
 
-// keep stores what is known about the request of r in a receipt.
 func (s *sweep) keep(r *removal) error {
 	err := s.e.store.KeepReceipt(lease.Receipt{Account: s.key, RemoteID: r.ref.ID, DeleteOp: r.ref.DeleteOp, Lease: r.lease, Asked: time.Now().UTC().Round(0)})
 	r.slip = r.slip || err == nil
 	return err
 }
 
-// step moves r on by one request. True ends the removal for this sweep.
 func (s *sweep) step(ctx context.Context, r *removal) bool {
 	switch {
-	case time.Now().Before(r.quiet) || r.state == delHidden: // nobody has looked for it yet
+	case time.Now().Before(r.quiet) || r.state == delHidden:
 		return false
 	case r.state == delDue || r.state == delFailing:
 		return r.asks < maxAsks && s.ask(ctx, r)
@@ -359,27 +338,26 @@ func (s *sweep) step(ctx context.Context, r *removal) bool {
 	return s.settle(ctx, r, ev, err) || r.brief && s.postpone(ctx, r)
 }
 
-// postpone hands r over to the next sweep. It always returns true.
 func (s *sweep) postpone(ctx context.Context, r *removal) bool {
 	return s.settle(ctx, r, evTimeUp, r.err)
 }
 
-// owed says why the receipt of r must stay although the sandbox is gone, or "". Its lease may have
-// no other memory of the sandbox, and only a complete scan lets the lease take it over.
+// The lease may have no other memory of the sandbox, and only a complete scan lets it take that
+// over.
 func (s *sweep) owed(r *removal) string {
 	if !s.out.ListOK {
 		return "broken_scan"
 	}
 	l, err := s.e.store.Get(r.lease)
 	switch {
-	case errors.Is(err, lease.ErrNotFound): // another host has it
+	case errors.Is(err, lease.ErrNotFound):
 		return ""
 	case err != nil:
 		return "unreadable_lease"
 	case l.Phase != lease.Creating || l.RemoteID != "":
 		return ""
 	}
-	open, _ := s.e.store.Receipts() // the last one of several is enough
+	open, _ := s.e.store.Receipts()
 	if slices.ContainsFunc(open, func(o lease.Receipt) bool {
 		return o.Account == s.key && o.Lease == r.lease && o.RemoteID != r.ref.ID
 	}) {
@@ -388,8 +366,7 @@ func (s *sweep) owed(r *removal) string {
 	return "unsettled_lease"
 }
 
-// finish books a sandbox that is surely gone. The receipt of its lease goes last, when nobody
-// needs it any more. Until then the next sweep hands it to the lease.
+// The receipt goes last. Until then the next sweep can hand it to the lease.
 func (s *sweep) finish(ctx context.Context, r *removal, at deletionStep) {
 	var err error
 	if r.held == nil {
@@ -399,10 +376,10 @@ func (s *sweep) finish(ctx context.Context, r *removal, at deletionStep) {
 		}
 	} else {
 		story := closing(r.held.Lease(), r.reason)
-		if r.held.Lease().RemoteID == "" { // only the scan knew it, and the lease must remember
+		if r.held.Lease().RemoteID == "" {
 			err = r.held.Apply(lease.RemoteNamed{ID: r.ref.ID})
 		}
-		if err == nil && r.held.Lease().Phase != lease.Deleting { // nothing was asked for, or the disk refused that note
+		if err == nil && r.held.Lease().Phase != lease.Deleting {
 			err = s.e.intend(r.held, story)
 		}
 		if err == nil {
@@ -416,8 +393,8 @@ func (s *sweep) finish(ctx context.Context, r *removal, at deletionStep) {
 	s.release(ctx, r.held)
 }
 
-// look asks about one sandbox. An unknown sandbox is gone. An unknown operation
-// says nothing about its sandbox, so that one is asked about next.
+// An unknown sandbox is gone. An unknown operation says nothing about its sandbox, so that one is
+// asked about next.
 func look(ctx context.Context, p provider.Provider, ref provider.Ref) (provider.Observation, error) {
 	obs, err := inspect(ctx, p, ref)
 	switch {

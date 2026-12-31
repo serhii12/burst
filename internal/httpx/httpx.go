@@ -1,10 +1,3 @@
-// Package httpx is the Module for bounded HTTPS calls to a sandbox cloud.
-//
-// Its Interface has three calls: JSON, Call for a reply that the caller reads by
-// itself, and Stream for one that stays open. Its Implementation never follows a
-// redirect, never reads a proxy variable, caps every reply that it reads, retries
-// only what the caller marked as safe, and never puts a header, a body or a URL
-// in an error.
 package httpx
 
 import (
@@ -29,20 +22,16 @@ import (
 
 const defaultErrBody = 64 << 10
 
-// Options configures a Client.
 type Options struct {
 	BaseURL    string
-	Auth       func(h http.Header) // never applied when Req.NoAuth is set
-	Transport  http.RoundTripper   // nil means NewTransport()
-	Pacer      *Pacer              // optional, shared by one account
+	Auth       func(h http.Header)
+	Transport  http.RoundTripper
+	Pacer      *Pacer
 	UserAgent  string
 	MaxErrBody int64
-	// Fault reads an error reply. A 5xx that surely changed nothing, such as "no
-	// capacity", is not sent again here. Nor is a reply that asks for a long wait.
-	Fault func(*StatusError) *provider.Fault
+	Fault      func(*StatusError) *provider.Fault
 }
 
-// Client sends requests to one base URL.
 type Client struct {
 	base   string
 	auth   func(h http.Header)
@@ -53,8 +42,7 @@ type Client struct {
 	fault  func(*StatusError) *provider.Fault
 }
 
-// NewTransport returns a transport with TLS 1.2 or newer, 15s TCP keepalive and
-// no proxy, so credentials can't leave through an ambient proxy variable.
+// No proxy, so credentials can't leave through an ambient proxy variable.
 func NewTransport() *http.Transport {
 	d := &net.Dialer{
 		Timeout:         15 * time.Second,
@@ -74,7 +62,6 @@ func NewTransport() *http.Transport {
 	}
 }
 
-// New builds a Client.
 func New(o Options) *Client {
 	if o.Transport == nil {
 		o.Transport = NewTransport()
@@ -99,51 +86,42 @@ func New(o Options) *Client {
 	}
 }
 
-// Req is one request. At most one of JSON, Raw and Body is set.
 type Req struct {
 	Method string
-	Path   string // below the base URL. A full https URL only with NoAuth
+	Path   string
 	Query  url.Values
 	Header http.Header
 	JSON   any
-	Raw    []byte // a complete body of any media type, see Content-Type in Header
+	Raw    []byte
 	Body   io.Reader
-	Size   int64 // exact length, required with Body
-	// Replay marks a request that is safe to send twice: a GET, or a mutation
-	// with a verified idempotency key.
+	Size   int64
 	Replay bool
 	// Strict refuses a reply that names a field twice. Set it where the answer
 	// decides whether a sandbox exists or whose it is.
 	Strict  bool
-	NoAuth  bool // presigned URL: send no credential
-	Cleanup bool // use the reserved cleanup lane of the Pacer
+	NoAuth  bool
+	Cleanup bool
 	// NotAfter stops a request whose turn comes too late. It is checked after
 	// the Pacer and before every resend. Zero means no limit.
 	NotAfter time.Time
 }
 
-// Meta is the status and the headers of a successful reply.
 type Meta struct {
 	Status int
 	Header http.Header
 }
 
-// StatusError is a reply outside 2xx. Its text never shows the body. The
-// Adapter reads Body to find the provider code.
 type StatusError struct {
 	Status int
-	Header http.Header // Retry-After, Date and Should-Retry, and with Req.NoAuth also Location
-	Body   []byte      // without the credential, nil when it was over the limit or broke off
+	Header http.Header
+	Body   []byte
 	// PriorUncertain is set when an earlier try of the same call may have
 	// reached the provider, so a clean refusal now proves nothing.
 	PriorUncertain bool
 }
 
-// Error implements error.
 func (e *StatusError) Error() string { return fmt.Sprintf("HTTP %d", e.Status) }
 
-// JSON sends r and decodes the reply into out, which may be nil. It ignores unknown fields.
-// An outage in a later try never hides that an earlier one got an answer.
 func (c *Client) JSON(ctx context.Context, r Req, out any, maxResp int64) (*Meta, error) {
 	return c.Call(ctx, r, func(resp *http.Response) error {
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
@@ -168,8 +146,6 @@ func (c *Client) JSON(ctx context.Context, r Req, out any, maxResp int64) (*Meta
 	})
 }
 
-// Call sends r and hands each reply inside 2xx to read, which must not keep it. It sends r
-// again by the rules of JSON. A fault of read is one try, and so is a body that breaks off.
 func (c *Client) Call(ctx context.Context, r Req, read func(*http.Response) error) (*Meta, error) {
 	payload, err := r.payload()
 	if err != nil {
@@ -218,8 +194,6 @@ func (c *Client) once(ctx context.Context, r Req, payload []byte, read func(*htt
 	return &Meta{Status: resp.StatusCode, Header: resp.Header}, nil
 }
 
-// Stream sends r once and returns the open reply. The caller closes the body.
-// A status outside 2xx becomes a StatusError.
 func (c *Client) Stream(ctx context.Context, r Req) (*http.Response, error) {
 	payload, err := r.payload()
 	if err != nil {
@@ -228,7 +202,6 @@ func (c *Client) Stream(ctx context.Context, r Req) (*http.Response, error) {
 	return c.send(ctx, r, payload)
 }
 
-// payload returns a body that is complete in memory, or nil.
 func (r Req) payload() ([]byte, error) {
 	if r.JSON != nil && r.Raw != nil || r.Body != nil && (r.JSON != nil || r.Raw != nil) {
 		return nil, local("request sets more than one body")
@@ -327,8 +300,7 @@ const (
 	redacted      = "[redacted]"
 )
 
-// scrub takes the credential of c out of an error reply, because a cloud may echo it. A body
-// that isn't JSON goes as a whole, since nobody reads it.
+// A cloud may echo the credential. A body that isn't JSON goes as a whole, since nobody reads it.
 func (c *Client) scrub(raw []byte) []byte {
 	if !json.Valid(raw) {
 		return nil
@@ -336,7 +308,7 @@ func (c *Client) scrub(raw []byte) []byte {
 	var secrets []string
 	probe := http.Header{}
 	c.auth(probe)
-	delete(probe, "X-Boat-Org") // a public name, and a part of honest messages
+	delete(probe, "X-Boat-Org")
 	for _, values := range probe {
 		for _, v := range values {
 			for _, secret := range append([]string{v}, strings.Fields(v)...) {
@@ -366,8 +338,7 @@ func (c *Client) scrub(raw []byte) []byte {
 	return raw
 }
 
-// timing keeps the three headers about time that a caller reads. Each is written anew from its
-// meaning, so that no text of the cloud gets through.
+// Each header is written anew from its meaning, so that no text of the cloud gets through.
 func timing(from http.Header) http.Header {
 	kept := http.Header{}
 	if t, err := http.ParseTime(from.Get("Date")); err == nil {
@@ -392,7 +363,6 @@ func timing(from http.Header) http.Header {
 	return kept
 }
 
-// plain drops each character that provider.SafeCode drops.
 func plain(text string) string {
 	return strings.Map(func(r rune) rune {
 		if provider.SafeCode(string(r)) == "" {
@@ -402,8 +372,6 @@ func plain(text string) string {
 	}, text)
 }
 
-// eachText passes each string and name of a valid JSON value through change, without its escapes.
-// A text that change leaves alone keeps its spelling.
 func eachText(raw []byte, change func(string) string) []byte {
 	var out []byte
 	for len(raw) > 0 {
@@ -420,7 +388,7 @@ func eachText(raw []byte, change func(string) string) []byte {
 		part, text := raw[:size], ""
 		if size > 1 && json.Unmarshal(part, &text) == nil {
 			if changed := change(text); changed != text {
-				part, _ = json.Marshal(changed) // a string always has a spelling
+				part, _ = json.Marshal(changed)
 			}
 		}
 		out, raw = append(out, part...), raw[size:]
@@ -440,8 +408,8 @@ func resends(req *http.Request) bool {
 	return keyed || extended
 }
 
-// turn waits for the Pacer. The check of ctx has the last word, because it may
-// have changed during the wait. It never stops a cleanup.
+// The check of ctx has the last word, because it may have changed during the wait. It never stops a
+// cleanup.
 func (c *Client) turn(ctx context.Context, cleanup bool) (release func(), err error) {
 	if cleanup {
 		ctx = provider.WithHalt(ctx, nil)
@@ -471,13 +439,11 @@ func (c *Client) target(r Req) (string, error) {
 	return target, nil
 }
 
-// pacedBody gives the Pacer slot back at the first Close.
 type pacedBody struct {
 	io.ReadCloser
-	release func() // does nothing the second time
+	release func()
 }
 
-// Close implements io.Closer.
 func (b *pacedBody) Close() error {
 	defer b.release()
 	return b.ReadCloser.Close()
@@ -487,8 +453,8 @@ func local(format string, args ...any) *provider.Fault {
 	return &provider.Fault{Kind: provider.FaultTerminal, Effect: provider.EffectRejected, Err: fmt.Errorf(format, args...)}
 }
 
-// transport maps a network error. It strips the URL, which can be presigned. A
-// failed dial proves that the provider never saw the request.
+// The URL is stripped, because it can be presigned. A failed dial proves that the provider never
+// saw the request.
 func transport(err error) *provider.Fault {
 	if ue, ok := errors.AsType[*url.Error](err); ok {
 		err = ue.Err
@@ -514,10 +480,8 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-const maxWait = 24 * time.Hour // that a cloud can ask for
+const maxWait = 24 * time.Hour
 
-// ParseRetryAfter reads Retry-After as seconds or as a date. A longer wait in the
-// body wins over the header.
 func ParseRetryAfter(h http.Header, now time.Time, bodySeconds ...float64) time.Duration {
 	wait := time.Duration(0)
 	longest := func(s float64) {

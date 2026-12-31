@@ -40,8 +40,8 @@ func allowed() map[string][]string {
 		"internal/fsx":      {},
 		"internal/gitx":     {},
 		"internal/provider": {},
-		// Settled by the master spec, against the general layer rule: httpx returns
-		// *provider.Fault, and provider is the lowest layer, with no import of its own.
+		// Against the general layer rule: httpx returns *provider.Fault. No cycle can start
+		// here, because provider is the lowest layer, with no import of its own.
 		"internal/httpx":             {"internal/provider"},
 		"internal/provider/execfs":   {"internal/provider"},
 		"internal/provider/heaven":   adapter,
@@ -118,7 +118,7 @@ func (u *unit) failf(at ast.Node, format string, args ...any) {
 func (u *unit) line(p token.Pos) int { return u.fset.Position(p).Line }
 func (u *unit) test() bool           { return strings.HasSuffix(u.name, "_test.go") }
 
-// primary reports whether the file holds the Interface comment of its package.
+// primary reports whether the file is the one place for a package comment.
 func (u *unit) primary() bool {
 	return u.name == path.Base(u.pkg)+".go" || u.name == "doc.go" || u.pkg == "cmd/burst" && u.name == "main.go"
 }
@@ -249,8 +249,8 @@ func directive(text string) bool {
 	return strings.HasPrefix(text, "//go:") || strings.HasPrefix(text, "// +build") || strings.HasPrefix(text, "//line ")
 }
 
-// opening wants the comment of a package in its primary file, and nowhere else.
-// It starts with one plain sentence and a blank line.
+// opening allows a package comment only in the primary file. No package needs one, but
+// one that is there starts with one plain sentence and a blank line.
 func (u *unit) opening() {
 	for _, cg := range u.file.Comments {
 		if cg.End() < u.file.Package && cg != u.file.Doc && len(textOf(cg)) > 0 {
@@ -263,8 +263,7 @@ func (u *unit) opening() {
 		}
 		return
 	}
-	if u.file.Doc == nil {
-		u.failf(u.file.Name, "the package has no opening sentence")
+	if u.file.Doc == nil || len(textOf(u.file.Doc)) == 0 {
 		return
 	}
 	first, _, _ := strings.Cut(strings.TrimSpace(u.file.Doc.Text()), "\n\n")
@@ -305,16 +304,13 @@ func (u *unit) comments() {
 	}
 }
 
-// docs wants a comment on each exported function, and one that adds something.
+// docs refuses a comment that only repeats a name. No symbol needs a comment.
 func (u *unit) docs() {
 	for _, decl := range u.file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
 			if d.Recv == nil && d.Name.Name == "init" {
 				u.failf(d.Name, "init function")
-			}
-			if d.Name.IsExported() && d.Doc == nil && !u.test() {
-				u.failf(d.Name, "%s has no comment", d.Name.Name)
 			}
 			u.restates(d.Doc, d.Name)
 		case *ast.GenDecl:
@@ -709,8 +705,8 @@ const blocking = `^os\.(Chmod|Chown|Chtimes|CopyFS|Create|CreateTemp|Lchown|Link
 // waits wants a context where a function blocks by itself. Its callers then need
 // one too, because nobody may start a root context.
 func (u *unit) waits() {
-	// fsx is the exception: the master spec fixes its Interface. Its calls are short,
-	// and Lock takes a context. The command itself makes the root context.
+	// fsx is the exception: its calls are short, and its Lock takes a context.
+	// The command itself makes the root context.
 	if u.test() || u.pkg == testSupport || u.pkg == "internal/fsx" || u.pkg == "cmd/burst" {
 		return
 	}

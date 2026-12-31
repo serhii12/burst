@@ -19,27 +19,24 @@ import (
 )
 
 const (
-	lookups    = 5                // lists that may stay empty after a lost create reply
-	sendMargin = 30 * time.Second // no command leaves this close to the expiry
+	lookups    = 5
+	sendMargin = 30 * time.Second
 )
 
-// Harness is one Adapter under test. The same suite runs on the Fake, on every
-// Adapter against its simulated cloud, and with -tags live on the real clouds.
 type Harness struct {
 	Provider provider.Provider
 	Keys     *provider.Keyring
 	Pool     string
 	TTL      time.Duration
-	Poll     time.Duration // pause between Inspect calls
-	Sizes    []int         // file sizes to move
+	Poll     time.Duration
+	Sizes    []int
 
-	Rejected provider.Provider // the same cloud with a key that it refuses, or nil
-	Sent     func() int        // the requests of Rejected so far
-	Secret   string            // that key, which no error may show
-	Sealed   []string          // "host:port" places that the guest must not reach, or nil
+	Rejected provider.Provider
+	Sent     func() int
+	Secret   string
+	Sealed   []string
 }
 
-// TestKeyring returns a keyring with one fixed key.
 func TestKeyring(t testing.TB) *provider.Keyring {
 	t.Helper()
 	k, err := provider.NewKeyring("k1", map[string][]byte{"k1": bytes.Repeat([]byte{7}, 32)})
@@ -49,25 +46,20 @@ func TestKeyring(t testing.TB) *provider.Keyring {
 	return k
 }
 
-// claim is the sandbox that one run of the suite pays for. It knows every ID that
-// the cloud ever named, so that a broken step can't leave a machine behind.
 type claim struct {
-	h      Harness
-	owner  provider.Owner
-	ref    provider.Ref
-	extra  []provider.Ref // machines that only a replay or a list has named
-	unsure bool           // a create may have made a machine without telling its ID
-	// everNameless is set once a list has shown one of them without its ID. No later list
-	// and no error takes that back.
+	h            Harness
+	owner        provider.Owner
+	ref          provider.Ref
+	extra        []provider.Ref
+	unsure       bool
 	everNameless bool
-	calls        int // commands so far, for a new call ID each time
+	calls        int
 }
 
 func (c *claim) spec() provider.Spec {
 	return provider.Spec{Owner: c.owner, Attempt: 1, Size: provider.SizeSmall, TTL: c.h.TTL}
 }
 
-// create asks twice with one key, which must give one sandbox.
 func (c *claim) create(ctx context.Context) error {
 	c.unsure = true
 	obs, err := c.h.Provider.Create(ctx, c.spec())
@@ -91,7 +83,6 @@ func (c *claim) create(ctx context.Context) error {
 	return nil
 }
 
-// lostID reports whether a create may have made a machine that nobody named.
 func lostID(obs provider.Observation, err error) bool {
 	return err != nil && obs.Ref.ID == "" && provider.AsFault(err).Effect != provider.EffectRejected
 }
@@ -107,8 +98,6 @@ func pause(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// boot waits until the sandbox is ready, and proves that it is the right one
-// before anything runs in it.
 func (c *claim) boot(ctx context.Context) error {
 	for {
 		obs, err := c.h.Provider.Inspect(ctx, c.ref)
@@ -133,8 +122,6 @@ func (c *claim) boot(ctx context.Context) error {
 	}
 }
 
-// scan lists the machines of this lease and counts them. All must carry the exact proof.
-// It remembers each one at once, because the list can still break after that row.
 func (c *claim) scan(ctx context.Context) (rows int, err error) {
 	for sb, err := range c.h.Provider.List(ctx, c.h.Pool) {
 		switch {
@@ -154,8 +141,6 @@ func (c *claim) scan(ctx context.Context) (rows int, err error) {
 	return rows, nil
 }
 
-// reconcile finds the machine of a create whose reply got lost. A list can lag,
-// so an empty one is asked for again, and proves nothing in the end.
 func (c *claim) reconcile(ctx context.Context) error {
 	for try := range lookups {
 		if err := pause(ctx, time.Duration(try)*c.h.Poll); err != nil {
@@ -178,8 +163,6 @@ func (c *claim) reconcile(ctx context.Context) error {
 	return fmt.Errorf("lease %s may still get a sandbox, %d lists don't show it", c.owner.Lease, lookups)
 }
 
-// remove deletes everything that this run made, and touches nothing without the
-// exact proof of this run. It stays an error while a machine may be unknown.
 func (c *claim) remove(ctx context.Context) error {
 	var errs []error
 	if c.unsure {
@@ -198,8 +181,6 @@ func (c *claim) remove(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// vet asks the cloud whose a machine is, with some patience for an outage. It gives no
-// error only for one that is gone, or that carries the exact proof of this run.
 func (c *claim) vet(ctx context.Context, id string) (gone bool, err error) {
 	for try := range lookups {
 		if err := pause(ctx, time.Duration(try)*c.h.Poll); err != nil {
@@ -219,7 +200,6 @@ func (c *claim) vet(ctx context.Context, id string) (gone bool, err error) {
 	return false, fmt.Errorf("whose is sandbox %s: %w", id, err)
 }
 
-// wipe deletes a machine and waits for the proof.
 func (c *claim) wipe(ctx context.Context, ref provider.Ref, key string) error {
 	obs, err := c.h.Provider.Delete(ctx, ref, key)
 	for err == nil && obs.Phase == provider.PhaseRemoving && obs.Ref.ID == ref.ID && ctx.Err() == nil {
@@ -232,14 +212,12 @@ func (c *claim) wipe(ctx context.Context, ref provider.Ref, key string) error {
 	return nil
 }
 
-// exec sends one command as a new call.
 func (c *claim) exec(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
 	c.calls++
 	return c.h.Provider.Exec(ctx, c.ref, provider.Command{CallID: fmt.Sprintf("%s-%d", c.owner.Lease, c.calls), Script: script, Timeout: limit})
 }
 
-// overflow wants the whole output of a command at the cap. One byte more must be an error,
-// because a part of the output would pass for all of it.
+// One byte over the cap must be an error, because a part of the output would pass for all of it.
 func (c *claim) overflow(ctx context.Context) error {
 	say := func(n int) (provider.ExecResult, error) {
 		return c.exec(ctx, fmt.Sprintf("head -c %d /dev/zero | tr '\\0' x", n), time.Minute)
@@ -255,8 +233,6 @@ func (c *claim) overflow(ctx context.Context) error {
 	return nil
 }
 
-// deadline wants a command that is over its time to end with all its children, and an honest word
-// about that. Only a command that had no child yet, in a busy guest, gets a second try.
 func (c *claim) deadline(ctx context.Context) error {
 	tested, err := c.overdue(ctx, 1)
 	if err == nil && !tested {
@@ -268,10 +244,8 @@ func (c *claim) deadline(ctx context.Context) error {
 	return err
 }
 
-const killGrace = 3 // seconds after the limit in which a busy cloud may still end a command
+const killGrace = 3
 
-// overdue runs a command whose child would write a file after the limit and the grace. tested
-// says that the child was there in time, so that the answer counts.
 func (c *claim) overdue(ctx context.Context, limit int) (tested bool, err error) {
 	started, late := fmt.Sprintf("%s/dl-started-%d", c.ref.WorkDir, limit), fmt.Sprintf("%s/dl-late-%d", c.ref.WorkDir, limit)
 	res, err := c.exec(ctx, fmt.Sprintf(`bash -c 'sleep %d && echo late > "$1"' _ '%s' >/dev/null 2>&1 & echo started > '%s'; wait "$!"`, limit+killGrace, late, started), time.Duration(limit)*time.Second)
@@ -297,8 +271,6 @@ func (c *claim) overdue(ctx context.Context, limit int) (tested bool, err error)
 	}
 }
 
-// exact wants the output of a command byte for byte. All of it is valid UTF-8 and valid in JSON,
-// so no way home has an excuse to change it.
 func (c *claim) exact(ctx context.Context) error {
 	const want = "a\x00b\r\nc\rd\te\x1b[0m\x7f\x01\x1f \u00e9 \u20ac \U0001f600.\n"
 	res, err := c.exec(ctx, `printf 'a\000b\r\nc\rd\te\033[0m\177\001\037 \303\251 \342\202\254 \360\237\230\200.\n'`, time.Minute)
@@ -308,8 +280,6 @@ func (c *claim) exact(ctx context.Context) error {
 	return nil
 }
 
-// everyWord joins the texts and codes of err and of all its causes, also of those that a wrapper
-// doesn't show.
 func everyWord(err error) string {
 	if err == nil {
 		return ""
@@ -329,10 +299,8 @@ func everyWord(err error) string {
 	return text
 }
 
-// rejects wants a wrong key to fail as just that in each kind of call, after one request and
-// without a word of the key. Above all it is no proof that the sandbox is gone.
 func (c *claim) rejects(ctx context.Context) error {
-	const telling = 12 // so many characters of a key are too many
+	const telling = 12
 	if len(c.h.Secret) < telling || c.h.Sent == nil {
 		return errors.New("the harness has no key to look for, or doesn't count the requests")
 	}
@@ -359,7 +327,7 @@ func (c *claim) rejects(ctx context.Context) error {
 	} {
 		before := c.h.Sent()
 		err := call.run()
-		if n := c.h.Sent() - before; n != 1 { // asking again only brings an account closer to a ban
+		if n := c.h.Sent() - before; n != 1 {
 			bad = append(bad, fmt.Errorf("%s with a wrong key made %d requests, want 1", call.op, n))
 		}
 		if f, ok := errors.AsType[*provider.Fault](err); !ok || f.Kind != provider.FaultAuth {
@@ -375,8 +343,8 @@ func (c *claim) rejects(ctx context.Context) error {
 	return errors.Join(bad...)
 }
 
-// probe tries to open a connection to each argument, and sends nothing through it. First comes a
-// port of the guest itself that nobody listens on: a bash that can't even see that is blind.
+// First comes a port of the guest itself that nobody listens on: a bash that can't even see that is
+// blind.
 const probe = `LC_ALL=C; export LC_ALL
 try() {
   if command -v timeout >/dev/null 2>&1; then
@@ -392,7 +360,6 @@ for t in "$@"; do
   if try "${t%:*}" "${t##*:}" >/dev/null; then echo "open $t"; else echo "closed $t"; fi
 done`
 
-// sealed wants a guest that surely can open connections to reach none of the sealed places.
 func (c *claim) sealed(ctx context.Context) error {
 	place := regexp.MustCompile(`^[0-9a-z.-]+:[0-9]{1,5}$`)
 	for _, p := range c.h.Sealed {
@@ -420,7 +387,6 @@ func (c *claim) sealed(ctx context.Context) error {
 	return errors.Join(bad...)
 }
 
-// Conformance checks the contract of the provider Seam.
 func Conformance(t *testing.T, h Harness) {
 	p, ctx := h.Provider, t.Context()
 	tr := p.Traits()
@@ -491,7 +457,6 @@ func Conformance(t *testing.T, h Harness) {
 		if res := run("echo out; echo err >&2; exit 7"); res.Exit != 7 || string(res.Stdout) != "out\n" || !strings.Contains(string(res.Stderr), "err") {
 			t.Errorf("%+v", res)
 		}
-		// The same script with a new call ID must run again.
 		count := "echo x >> '" + ref.WorkDir + "/count'; wc -l < '" + ref.WorkDir + "/count' | tr -d ' '"
 		if a, b := run(count), run(count); string(a.Stdout) != "1\n" || string(b.Stdout) != "2\n" {
 			t.Errorf("counts %q %q", a.Stdout, b.Stdout)
@@ -582,9 +547,9 @@ nohup $s sh -c "sleep 1; echo alive > $1" </dev/null >/dev/null 2>&1 &' x '` + f
 	})
 	t.Run("Delete", func(t *testing.T) {
 		if !remove() {
-			return // it may not be ours, so no other request may touch it
+			return
 		}
-		if err := c.wipe(ctx, ref, owner.Lease+"-again"); err != nil { // idempotent
+		if err := c.wipe(ctx, ref, owner.Lease+"-again"); err != nil {
 			t.Errorf("a repeated delete: %v", err)
 		}
 		remove()
@@ -597,8 +562,6 @@ nohup $s sh -c "sleep 1; echo alive > $1" </dev/null >/dev/null 2>&1 &' x '` + f
 	})
 }
 
-// UnclearErrors are bodies of error replies in which no code counts. code is one that
-// the cloud uses for a sandbox that still exists, gone one for a deleted sandbox.
 func UnclearErrors(code, gone string) []string {
 	return []string{
 		`{"code":"` + code + `","Code":"` + gone + `"}`,
@@ -609,12 +572,10 @@ func UnclearErrors(code, gone string) []string {
 		`{"error":{"code":"` + gone + `"}} {}`,
 		`<html>` + gone + `</html>`,
 		``,
-		`{}` + strings.Repeat(" ", 64<<10-2) + `{}`, // the first 64 KiB alone look clear
+		`{}` + strings.Repeat(" ", 64<<10-2) + `{}`,
 	}
 }
 
-// ProvesNothing wants no gone, no refusal and a fault that may pass, from a Create, an
-// Inspect and a Delete that got one of these bodies. answer sends it with any status.
 func ProvesNothing(t *testing.T, p provider.Provider, ref provider.Ref, code, gone string, answer func(status int, body string)) {
 	t.Helper()
 	k := p.Traits().Account
@@ -643,8 +604,6 @@ func ProvesNothing(t *testing.T, p provider.Provider, ref provider.Ref, code, go
 	}
 }
 
-// RefusesLongOutput wants an error for one byte over the cap that the cloud itself doesn't
-// call cut. answer sends a reply with that output.
 func RefusesLongOutput(t *testing.T, p provider.Provider, ref provider.Ref, answer func(stdout string)) {
 	t.Helper()
 	answer(strings.Repeat("x", provider.MaxExecOutput+1))
@@ -654,8 +613,6 @@ func RefusesLongOutput(t *testing.T, p provider.Provider, ref provider.Ref, answ
 	}
 }
 
-// RefusesReply wants an error for a reply about a deletion that names another sandbox, or
-// none. named is the ID in the reply, and the Adapter must hand on just that.
 func RefusesReply(t *testing.T, about, named string, obs provider.Observation, err error) {
 	t.Helper()
 	f := provider.AsFault(err)
@@ -664,8 +621,6 @@ func RefusesReply(t *testing.T, about, named string, obs provider.Observation, e
 	}
 }
 
-// ProvesDeletion checks a reply about the right sandbox. When it is a proof, it wants phase.
-// Else it wants an error that is no outage, leaves all open and never says gone.
 func ProvesDeletion(t *testing.T, about string, proof bool, phase provider.Phase, obs provider.Observation, err error) {
 	t.Helper()
 	if proof {
@@ -680,26 +635,18 @@ func ProvesDeletion(t *testing.T, about string, proof bool, phase provider.Phase
 	}
 }
 
-// FaultyTransport breaks chosen requests on their way to a real or simulated
-// cloud.
 type FaultyTransport struct {
-	Base http.RoundTripper
-	// Before can answer request n (from 1) without sending it.
+	Base   http.RoundTripper
 	Before func(n int, r *http.Request) (*http.Response, error)
-	// After can drop the reply of request n, although it had its effect.
-	After func(n int, r *http.Request) error
+	After  func(n int, r *http.Request) error
 
 	n atomic.Int64
 }
 
-// Sent returns how many requests have come so far.
 func (f *FaultyTransport) Sent() int { return int(f.n.Load()) }
 
-// BadKey is a credential that every cloud refuses.
 const BadKey = Key + "_bad"
 
-// Refusing answers each request itself with a 401, and repeats BadKey wherever a cloud could.
-// header returns the name of the one header that must carry the key to that host.
 func Refusing(t *testing.T, header func(r *http.Request) string) *FaultyTransport {
 	return &FaultyTransport{Before: func(_ int, r *http.Request) (*http.Response, error) {
 		name, sent := header(r), []string{}
@@ -716,7 +663,7 @@ func Refusing(t *testing.T, header func(r *http.Request) string) *FaultyTranspor
 			t.Errorf("%s %s carries the credentials %q, want %q", r.Method, r.URL.Path, sent, want)
 		}
 		body := node{"ok": false, "code": BadKey, "message": BadKey, "error": node{"code": BadKey, "message": BadKey}}
-		if name == "X-Agent37-Key" { // this plane has a flat error
+		if name == "X-Agent37-Key" {
 			body = node{"error": BadKey, "message": BadKey}
 		}
 		w := httptest.NewRecorder()
@@ -726,7 +673,6 @@ func Refusing(t *testing.T, header func(r *http.Request) string) *FaultyTranspor
 	}}
 }
 
-// RoundTrip implements http.RoundTripper.
 func (f *FaultyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	n := int(f.n.Add(1))
 	if f.Before != nil {

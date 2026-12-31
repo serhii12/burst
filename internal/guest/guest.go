@@ -1,13 +1,3 @@
-// Package guest is the Module that runs one job inside one sandbox.
-//
-// Its Interface is seven steps: Probe, Unpack, JobFiles, Start, Poll, Stop and
-// Export. Its Implementation is a set of short POSIX scripts that go through
-// the Exec method of the provider Seam, plus strict parsers for their replies.
-// Every cloud therefore gets the same job, log and patch behavior. A user
-// command never becomes part of a control script: it travels as base64 or as a
-// NUL-delimited list.
-//
-// The guest is hostile. A reply is parsed, bounded and never trusted.
 package guest
 
 import (
@@ -25,58 +15,46 @@ import (
 )
 
 const (
-	// PollChunk is the most log bytes that one Poll returns.
-	PollChunk = 256 << 10
-	// SourceFile, ScriptFile and EnvFile are the names that the caller uploads.
+	PollChunk  = 256 << 10
 	SourceFile = "source.tar.gz"
 	ScriptFile = "job.sh"
 	EnvFile    = "job.env"
-	// PatchFile and ReportFile are what Export leaves behind.
 	PatchFile  = "out/patch"
 	ReportFile = "out/report.tar"
 
-	startAcks = 100 // looks for the wrapper, a tenth of a second apart
+	startAcks = 100
 )
 
-// ExecFunc runs one short script. The engine wraps Provider.Exec with it, so
-// that call IDs and the expiry guard stay in one place.
 type ExecFunc func(ctx context.Context, script string, timeout time.Duration) (provider.ExecResult, error)
 
-// Guest talks to one sandbox.
 type Guest struct {
 	exec ExecFunc
-	work string // absolute work directory, known after Probe
-	user string // unprivileged user, or "" when the shell isn't root
+	work string
+	user string
 }
 
-// New returns a Guest. work may be empty until Probe has found it.
 func New(exec ExecFunc, work, user string) *Guest {
 	return &Guest{exec: exec, work: work, user: user}
 }
 
-// WorkDir returns the work directory.
 func (g *Guest) WorkDir() string { return g.work }
 
-// ProbeOptions says what the job needs.
 type ProbeOptions struct {
-	User       string   // account for the job when the shell is root
-	Tools      []string // extra programs that must exist
+	User       string
+	Tools      []string
 	WaitDocker bool
 	MinFreeKiB int64
 }
 
-// ProbeResult is what the machine offers.
 type ProbeResult struct {
 	WorkDir    string
-	User       string // "" when no privilege drop is needed
+	User       string
 	Arch       string
 	FreeKiB    int64
 	HasSetsid  bool
 	HasTimeout bool
 }
 
-// Probe checks the tools, creates the private work directory, looks for leaked
-// credentials, and picks the unprivileged account.
 func (g *Guest) Probe(ctx context.Context, o ProbeOptions) (ProbeResult, error) {
 	var r ProbeResult
 	for _, name := range append([]string{o.User}, o.Tools...) {
@@ -115,8 +93,6 @@ func (g *Guest) Probe(ctx context.Context, o ProbeOptions) (ProbeResult, error) 
 	return r, nil
 }
 
-// Unpack verifies the uploaded source, extracts it, and builds the baseline
-// commit. The tree of that commit must equal baseTree.
 func (g *Guest) Unpack(ctx context.Context, sha256, baseTree, objectFormat string) error {
 	if !hexID(sha256, 64) || !hexID(baseTree, 40) && !hexID(baseTree, 64) || objectFormat != "sha1" && objectFormat != "sha256" {
 		return provider.Reject(provider.FaultTerminal, "", "exec", "unpack: manifest is not valid")
@@ -135,8 +111,6 @@ func (g *Guest) Unpack(ctx context.Context, sha256, baseTree, objectFormat strin
 	return badReply("unpack")
 }
 
-// Start launches the job once and waits until its wrapper runs. A second call
-// changes nothing.
 func (g *Guest) Start(ctx context.Context) error {
 	out, err := g.run(ctx, "start", 30*time.Second, vars{"W": g.work, "U": g.user, "LAUNCH": launchScript, "ACK": strconv.Itoa(startAcks)}, startScript)
 	if err != nil {
@@ -151,18 +125,17 @@ func (g *Guest) Start(ctx context.Context) error {
 	return badReply("start")
 }
 
-// PollResult is one look at a running job.
 type PollResult struct {
-	Size    int64  // bytes in the guest log now, never above the limit
-	Dropped int64  // bytes that the limit cut off
-	Done    bool   // the job has ended
-	Exit    int    // valid with Done
-	Lost    bool   // the job wrapper died without an exit code
-	Output  []byte // log bytes from the requested offset
+	Size    int64
+	Dropped int64
+	Done    bool
+	Exit    int
+	Lost    bool
+	Output  []byte
 }
 
-// Poll reads the exit code first, then the log from offset. That order can't
-// lose the last output of a job that ends between the two reads.
+// The exit code is read before the log. That order can't lose the last output of a job that ends
+// between the two reads.
 func (g *Guest) Poll(ctx context.Context, offset int64) (PollResult, error) {
 	var r PollResult
 	out, err := g.run(ctx, "poll", 30*time.Second, vars{"W": g.work, "O": strconv.FormatInt(offset, 10), "MAX": strconv.Itoa(PollChunk)}, pollScript)
@@ -199,7 +172,6 @@ func (g *Guest) Poll(ctx context.Context, offset int64) (PollResult, error) {
 	return r, nil
 }
 
-// Stop ends the job: TERM first, KILL after five seconds.
 func (g *Guest) Stop(ctx context.Context) error {
 	out, err := g.run(ctx, "stop", 30*time.Second, vars{"W": g.work}, stopScript)
 	if err != nil {
@@ -211,27 +183,23 @@ func (g *Guest) Stop(ctx context.Context) error {
 	return nil
 }
 
-// ExportOptions says what to bring home.
 type ExportOptions struct {
 	BaseTree    string
 	Patch       bool
 	AllowBinary bool
-	Reports     []string // relative paths inside the source tree
+	Reports     []string
 	MaxPatch    int64
 	MaxReport   int64
 }
 
-// ExportResult describes the files that Export made. The digest proves the
-// transport, never the content.
 type ExportResult struct {
-	SHA256     string // "" when no patch was asked for
+	SHA256     string
 	PatchBytes int64
 	Overflow   bool
-	ReportSize int64    // 0 when there is none, -1 when it is over the limit
-	Skipped    []string // "nested:path", "binary:path" or "unreadable:"
+	ReportSize int64
+	Skipped    []string
 }
 
-// Export writes the patch and the report archive.
 func (g *Guest) Export(ctx context.Context, o ExportOptions) (ExportResult, error) {
 	var r ExportResult
 	for _, p := range o.Reports {
@@ -283,7 +251,6 @@ func (g *Guest) Export(ctx context.Context, o ExportOptions) (ExportResult, erro
 	return r, nil
 }
 
-// ValidReport accepts a clean relative path that stays in the source tree.
 func ValidReport(p string) error {
 	if p == "" || p == "." || path.IsAbs(p) || path.Clean(p) != p || p == ".." || strings.HasPrefix(p, "../") ||
 		strings.ContainsAny(p, "\x00\n\r") || p == ".git" || strings.HasPrefix(p, ".git/") {
@@ -294,8 +261,7 @@ func ValidReport(p string) error {
 
 type vars map[string]string
 
-// prelude starts a script. The marker comment names the step for a person who
-// reads the process list, and for the scripted test guest.
+// The marker comment also names the step for the scripted test guest.
 func prelude(step string, v vars) string {
 	var b strings.Builder
 	b.WriteString("# burst:" + step + "\nLC_ALL=C; export LC_ALL\n")
@@ -332,7 +298,6 @@ func badReply(step string) *provider.Fault {
 	return &provider.Fault{Kind: provider.FaultTerminal, Op: "exec", Code: step + "_bad_reply", Err: errors.New("the guest gave a malformed reply")}
 }
 
-// quote makes s one shell word.
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func flag(b bool) string {
@@ -372,7 +337,6 @@ func validWork(s string) bool {
 	return len(s) > 1 && s[0] == '/' && path.Clean(s) == s && plain(s[1:], "._/-")
 }
 
-// printable drops control characters from guest text and caps it.
 func printable(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r < 0x20 || r >= 0x7f && r < 0xa0 || r == 0xfffd {

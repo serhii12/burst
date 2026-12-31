@@ -79,7 +79,6 @@ to=0; ! timeout -k 1 5 true >/dev/null 2>&1 || to=1
 printf 'P1 %s %s %s %s %s %s\n' "$W" "$U" "$(uname -m)" "$free" "$ss" "$to"
 `
 
-// asUser runs $BODY as $U, or as the current user when $U is empty.
 const asUser = `if [ -z "$U" ]; then sh -c "$BODY"
 elif command -v runuser >/dev/null 2>&1; then runuser -u "$U" -- sh -c "$BODY"
 else su -s /bin/sh "$U" -c "$BODY"; fi
@@ -167,9 +166,15 @@ fi
 // it: exactly after the end of the job, and at least one while it still runs.
 const pollScript = `set -u
 cd "$W" || exit 1
+alive() {
+  kill -0 "$1" 2>/dev/null || return 1
+  # Without an init that reaps, a dead wrapper stays a zombie, and kill -0 still finds it.
+  st=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+  case ${st##*) } in Z*) return 1 ;; esac
+}
 ex=-
 if [ -f exit ]; then ex=$(cat exit)
-elif [ -s pid ] && ! kill -0 "$(cat pid)" 2>/dev/null; then
+elif [ -s pid ] && ! alive "$(cat pid)"; then
   # The wrapper is gone. Look again, because it may just have finished.
   if [ -f exit ]; then ex=$(cat exit); else ex=lost; fi
 fi
