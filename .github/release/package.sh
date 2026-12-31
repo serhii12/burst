@@ -31,13 +31,31 @@ sha256_of() {
 	printf '%s\n' "${sum%% *}"
 }
 
-# GNU tar and bsdtar name the same options in different ways.
-pack() {
-	if tar --version 2>/dev/null | grep -q 'GNU tar'; then
-		tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 -C "$1" -cf "$2" burst LICENSE README.md
-	else
-		COPYFILE_DISABLE=1 tar --format ustar --uid 0 --gid 0 --numeric-owner -C "$1" -cf "$2" burst LICENSE README.md
-	fi
+zeros() { head -c "$1" /dev/zero; }
+
+# entry <file> <name> <mode> prints one USTAR member of root from 1970. GNU tar and bsdtar end
+# the numbers in a header differently, and burst upgrade takes only the strict form.
+entry() {
+	size=$(size_of "$1")
+	{
+		printf '%s' "$2"
+		zeros $((100 - ${#2}))
+		printf '%07o\0%07o\0%07o\0%011o\0%011o\0' "$3" 0 0 "$size" 0
+	} >"$tmp/before"
+	{
+		printf '0'
+		zeros 100
+		printf 'ustar\00000'
+		zeros 64
+		printf '%07o\0%07o\0' 0 0
+		zeros 167
+	} >"$tmp/after"
+	# The checksum counts its own 8 bytes as spaces.
+	sum=$(cat "$tmp/before" "$tmp/after" | od -An -v -tu1 | awk '{ for (i = 1; i <= NF; i++) n += $i } END { print n + 256 }')
+	cat "$tmp/before"
+	printf '%06o\0 ' "$sum"
+	cat "$tmp/after" "$1"
+	zeros $(((512 - size % 512) % 512))
 }
 
 [ $# -eq 2 ] || die "want: package.sh <tag> <out-dir>"
@@ -67,6 +85,9 @@ case $repo$tmp in
 esac
 printf '{"Replace":{"%s":"%s"}}\n' "$repo/internal/app/release_tag.go" "$tmp/release_tag.go" >"$tmp/overlay.json"
 
+for doc in LICENSE README.md; do
+	[ "$(size_of "$repo/$doc")" -le 1048576 ] || die "$doc is larger than 1 MiB"
+done
 mkdir -p "$out/bin"
 : >"$tmp/SHA256SUMS"
 for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
@@ -77,20 +98,15 @@ for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
 	(cd "$repo" && GOFLAGS='' GOWORK=off CGO_ENABLED=0 GOOS=$os GOARCH=$arch \
 		go build -overlay "$tmp/overlay.json" -trimpath -ldflags '-s -w' -o "$bin" ./cmd/burst) || die "build of $target failed"
 
-	stage=$tmp/$os-$arch
-	mkdir "$stage"
-	cp "$bin" "$stage/burst"
-	cp "$repo/LICENSE" "$repo/README.md" "$stage/"
-	chmod 0755 "$stage/burst"
-	chmod 0644 "$stage/LICENSE" "$stage/README.md"
-	TZ=UTC0 touch -t 197001010000.00 "$stage/burst" "$stage/LICENSE" "$stage/README.md"
-	for doc in LICENSE README.md; do
-		[ "$(size_of "$stage/$doc")" -le 1048576 ] || die "$doc is larger than 1 MiB"
-	done
-	size=$(size_of "$stage/burst")
+	size=$(size_of "$bin")
 	{ [ "$size" -ge 1 ] && [ "$size" -le 67108864 ]; } || die "the binary for $target has $size bytes, want 1 to 64 MiB"
-
-	pack "$stage" "$tmp/archive.tar"
+	{
+		entry "$bin" burst 0755
+		entry "$repo/LICENSE" LICENSE 0644
+		entry "$repo/README.md" README.md 0644
+		zeros 1024
+	} >"$tmp/archive.tar"
+	[ "$(tar -tf "$tmp/archive.tar" | tr '\n' ' ')" = "burst LICENSE README.md " ] || die "tar can't read the archive for $target"
 	[ "$(size_of "$tmp/archive.tar")" -le 70254592 ] || die "the tar for $target is larger than 67 MiB"
 	gzip -n -9 <"$tmp/archive.tar" >"$tmp/$name"
 	[ "$(size_of "$tmp/$name")" -le 33554432 ] || die "$name is larger than 32 MiB"
