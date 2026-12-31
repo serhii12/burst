@@ -68,38 +68,33 @@ func TestSignalsAreTheRealOnes(t *testing.T) {
 	}
 }
 
-// signalState is how far the process is on its way out.
 type signalState uint8
 
 const (
-	sigRunning  signalState = iota
-	sigStopping             // jobs are being stopped, sandboxes are being deleted
-	sigAborting             // the cleanup has been given up
+	sigRunning signalState = iota
+	sigStopping
+	sigAborting
 )
 
-// signalEvent is what a signal means for a run.
 type signalEvent uint8
 
 const (
-	evInterrupt signalEvent = iota // SIGINT or SIGTERM
-	evPipe                         // SIGPIPE: nobody reads the output any more
+	evInterrupt signalEvent = iota
+	evPipe
 )
 
-// signalAction is what the process does about it.
 type signalAction uint8
 
 const (
 	actNone signalAction = iota
 	actStop
-	actStopNotice // stop, and say how to give up
+	actStopNotice
 	actAbort
 )
 
-// doubled is the time in which two interrupts count as one. A terminal signals the whole
-// process group, and a wrapper such as npx then passes on its own copy.
+// A terminal signals the whole process group, and a wrapper such as npx then passes on its own copy.
 const doubled = time.Second
 
-// stepSignal is the whole table. stoppingAt is when the clean stop began.
 func stepSignal(state signalState, stoppingAt, now time.Time, ev signalEvent) (next signalState, nextAt time.Time, action signalAction) {
 	switch {
 	case state == sigRunning && ev == evPipe:
@@ -112,7 +107,6 @@ func stepSignal(state signalState, stoppingAt, now time.Time, ev signalEvent) (n
 	return state, stoppingAt, actNone
 }
 
-// watch acts on each signal until done is closed.
 func watch(signals <-chan os.Signal, done <-chan struct{}, stop func(), abort chan<- struct{}, stderr io.Writer) {
 	state, stoppingAt, action := sigRunning, time.Time{}, actNone
 	for {
