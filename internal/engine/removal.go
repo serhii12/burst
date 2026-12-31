@@ -14,10 +14,10 @@ import (
 )
 
 const (
-	callLimit  = 12 * time.Second        // for one request, so a hanging one can't eat the sweep
-	scoutLimit = 2500 * time.Millisecond // for all short looks before a request together
-	scouts     = 16                      // of them at once
-	maxAsks    = 3                       // delete requests for one sandbox in one sweep
+	callLimit   = 12 * time.Second        // for one request, so a hanging one can't eat the sweep
+	glanceLimit = 2500 * time.Millisecond // for all short looks before a request together
+	glances     = 16                      // of them at once
+	maxAsks     = 3                       // delete requests for one sandbox in one sweep
 )
 
 // removal is one sandbox on its way out. Its lease or a receipt has it on the
@@ -26,7 +26,7 @@ type removal struct {
 	ref    provider.Ref // with the operation, once the cloud has named one
 	lease  string
 	reason string
-	done   string      // the word for its end, delete or close
+	done   reapAction  // the word for its end, delete or close
 	held   *lease.Held // nil without a lease here
 	slip   bool        // a receipt is on the disk
 
@@ -67,16 +67,22 @@ func latest(a, b time.Time) time.Time {
 	return a
 }
 
-// remove works through the queue in three steps, and no step takes the time of the
-// one before it: requests for what the scan has proven, hidden sandboxes, proofs.
-func (s *sweep) remove(ctx context.Context) {
+// arrange puts first what no sweep has tried for the longest time.
+func (s *sweep) arrange() {
 	rand.Shuffle(len(s.queue), func(i, j int) { s.queue[i], s.queue[j] = s.queue[j], s.queue[i] })
 	slices.SortStableFunc(s.queue, func(a, b *removal) int { return a.last.Compare(b.last) })
-	s.scout(ctx, s.queue) // a hidden copy must show up before the first request, not after it
-	open := slices.DeleteFunc(s.queue, func(r *removal) bool {
+}
+
+// request asks for each deletion that is due.
+func (s *sweep) request(ctx context.Context) {
+	s.queue = slices.DeleteFunc(s.queue, func(r *removal) bool {
 		return ctx.Err() == nil && r.state == delDue && s.ask(ctx, r)
 	})
-	open = s.search(ctx, open)
+}
+
+// prove waits for the ends, and hands over what has none in this sweep.
+func (s *sweep) prove(ctx context.Context) {
+	open := s.queue
 	// A look can be slow too, so the order must not favor the same ones each time.
 	rand.Shuffle(len(open), func(i, j int) { open[i], open[j] = open[j], open[i] })
 	end := time.Now().Add(reapConfirm)
@@ -92,28 +98,28 @@ func (s *sweep) remove(ctx context.Context) {
 	}
 }
 
-// scout looks at all hidden sandboxes that nobody has asked about yet, if a request is about
+// glance looks at all hidden sandboxes that nobody has asked about yet, if a request is about
 // to leave. They share one short time, so those without an answer hold up nothing.
-func (s *sweep) scout(ctx context.Context, open []*removal) {
-	if !slices.ContainsFunc(open, func(r *removal) bool { return r.state == delDue }) {
+func (s *sweep) glance(ctx context.Context) {
+	if !slices.ContainsFunc(s.queue, func(r *removal) bool { return r.state == delDue }) {
 		return
 	}
 	ids := s.leased
 	s.leased = nil
-	for _, r := range open {
+	for _, r := range s.queue {
 		if r.unlisted && !r.seen {
 			r.seen = true
 			ids = append(ids, r.ref.ID)
 		}
 	}
-	limit := scoutLimit
+	limit := glanceLimit
 	if end, ok := ctx.Deadline(); ok {
 		limit = min(limit, time.Until(end)/4)
 	}
 	short, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	answers := make([]provider.Observation, len(ids))
-	turns := make(chan struct{}, scouts)
+	turns := make(chan struct{}, glances)
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Go(func() {
@@ -135,15 +141,14 @@ func (s *sweep) scout(ctx context.Context, open []*removal) {
 // answer of a sweep comes by here before the next request leaves.
 func (s *sweep) learn(id string, obs provider.Observation) {
 	if s.e.prove(s.key, obs.Owner) == nil {
-		s.witness(obs.Owner.Lease, id)
+		s.seen.witness(obs.Owner.Lease, id)
 	}
 }
 
-// search looks for the hidden sandboxes, the longest untried first. Then it asks for the
-// deletion of those that are due, when each look had its chance to find a copy.
-func (s *sweep) search(ctx context.Context, open []*removal) []*removal {
+// search looks for the hidden sandboxes, the longest untried first.
+func (s *sweep) search(ctx context.Context) {
 	first := true
-	open = slices.DeleteFunc(open, func(r *removal) bool {
+	s.queue = slices.DeleteFunc(s.queue, func(r *removal) bool {
 		if r.state != delHidden || ctx.Err() != nil {
 			return false
 		}
@@ -156,10 +161,6 @@ func (s *sweep) search(ctx context.Context, open []*removal) []*removal {
 		}
 		first = false
 		return s.vet(ctx, r, limit)
-	})
-	s.scout(ctx, open) // some had no turn, or only their operation is known
-	return slices.DeleteFunc(open, func(r *removal) bool {
-		return ctx.Err() == nil && r.state == delDue && s.ask(ctx, r)
 	})
 }
 
@@ -185,7 +186,7 @@ func (s *sweep) vet(ctx context.Context, r *removal, limit time.Duration) bool {
 	switch {
 	case ev == evAbsent:
 		if r.held != nil {
-			r.done, r.reason = "close", "gone"
+			r.done, r.reason = actClose, "gone"
 		}
 		return s.settle(ctx, r, ev, nil)
 	case ev == evForeign, err != nil && obs.Owner == (provider.Owner{}):
@@ -202,12 +203,13 @@ func (s *sweep) vet(ctx context.Context, r *removal, limit time.Duration) bool {
 	case r.held == nil:
 		return s.settle(ctx, r, evProven, nil)
 	}
-	r.reason = s.fate(r.held.Lease(), time.Now().After(obs.Owner.Expires.Add(s.o.Skew)))
+	l := r.held.Lease()
+	r.reason = fate(l.Phase, time.Now().After(obs.Owner.Expires.Add(s.o.Skew)), s.idle(l))
 	if r.reason == "" && obs.Unhealthy {
 		r.reason = "unhealthy"
 	}
 	if r.reason == "" {
-		s.note("keep", "collect_grace", r.ref.ID, r.lease)
+		s.note(actKeep, "collect_grace", r.ref.ID, r.lease)
 		s.release(ctx, r.held)
 		return true
 	}
@@ -219,11 +221,11 @@ func (s *sweep) vet(ctx context.Context, r *removal, limit time.Duration) bool {
 func (s *sweep) foreign(r *removal, o provider.Owner) bool {
 	switch {
 	case s.e.prove(s.key, o) != nil || r.held != nil && o.Lease == r.lease && s.e.owns(r.held.Lease(), o) != nil:
-		s.note("alert", "unverified", r.ref.ID, r.lease)
+		s.note(actAlert, "unverified", r.ref.ID, r.lease)
 	case s.twin(o.Lease, r.ref.ID):
-		s.distrust(r.ref.ID, o.Lease, "duplicate_lease")
+		s.distrust(r.ref.ID, o.Lease, "duplicate_lease", copyKnown)
 	case o.Lease != r.lease:
-		s.note("alert", "other_lease", r.ref.ID, o.Lease)
+		s.note(actAlert, "other_lease", r.ref.ID, o.Lease)
 	default:
 		return false
 	}
@@ -241,7 +243,7 @@ func (s *sweep) settle(ctx context.Context, r *removal, ev deletionEvent, err er
 		s.finish(ctx, r, at)
 		return true
 	case delUntried:
-		s.note("pending", "out_of_time", r.ref.ID, r.lease)
+		s.note(actPending, "out_of_time", r.ref.ID, r.lease)
 		s.release(ctx, r.held)
 		return true
 	case delForgotten:
@@ -259,7 +261,7 @@ func (s *sweep) settle(ctx context.Context, r *removal, ev deletionEvent, err er
 	switch {
 	case at.next == delDisputed: // it says nothing about this sandbox, so nobody touches either of them
 		s.error(err)
-		s.note("alert", "unverified", r.ref.ID, r.lease)
+		s.note(actAlert, "unverified", r.ref.ID, r.lease)
 		s.out.Debt++
 	case at.next == delPending || ev == evTimeUp && at.next == delForgotten:
 		s.judge(ctx, errRemoving, r.done, r.reason, r.ref.ID, r.lease)
@@ -274,8 +276,7 @@ func (s *sweep) settle(ctx context.Context, r *removal, ev deletionEvent, err er
 // leaves, because a lost reply would make the sandbox invisible for good.
 func (s *sweep) ask(ctx context.Context, r *removal) bool {
 	if s.twin(r.lease, r.ref.ID) { // a copy may have shown up since the decision or the last request
-		s.distrust(r.ref.ID, r.lease, "duplicate_lease")
-		s.out.Debt++
+		s.copied(r.ref.ID, r.lease)
 		s.release(ctx, r.held)
 		return true
 	}
@@ -390,7 +391,7 @@ func (s *sweep) finish(ctx context.Context, r *removal, at deletionStep) {
 	var err error
 	if r.held == nil {
 		if why := s.owed(r); why != "" {
-			s.note("pending", why, r.ref.ID, r.lease)
+			s.note(actPending, why, r.ref.ID, r.lease)
 			return
 		}
 	} else {

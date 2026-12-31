@@ -150,7 +150,7 @@ Files follow XDG directories (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HO
 `burst reap` lists each account once and reconciles machines against your pool's HMAC key:
 
 - Deletes machines that are past their deadline, unhealthy, or whose owning process died.
-- Never deletes a machine with missing or invalid `burst.sig` labels, or a lease seen twice — those raise alerts instead. Every signed row counts, even one that is unhealthy, already gone, or has no ID. So do receipts, local leases and `Inspect` answers, also under `--stateless`.
+- Never deletes a machine with missing or invalid `burst.sig` labels, or a lease seen twice — those raise alerts instead. Every signed row counts, even one that is unhealthy, already gone, or has no ID. An unsigned row that names the same lease counts too. So do receipts, local leases and `Inspect` answers, also under `--stateless`.
 - Never believes an answer that names another machine ID or none, or an error reply that is cut, over 64 KiB, or ambiguous JSON. None of them proves that a machine is gone. Neither does a finished operation, unless it is the very deletion that was asked for.
 - Never treats a broken or duplicate-key paginated list as complete (deletes nothing and exits `3`).
 - Never deletes or closes a missing-from-list lease without calling `Inspect` first to verify current ownership or confirm `gone`.
