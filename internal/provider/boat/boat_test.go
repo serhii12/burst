@@ -57,8 +57,7 @@ func TestConformance(t *testing.T) {
 			}
 			wire := providertest.Refusing(t, func(*http.Request) string { return "Authorization" })
 			refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
-			providertest.Conformance(t, providertest.Harness{Provider: a, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes, Rejected: refused, Secret: providertest.BadKey})
-			providertest.RefusedOnce(t, wire)
+			providertest.Conformance(t, providertest.Harness{Provider: a, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes, Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
 			links, signed := len(c.Requests("POST", "-url")), len(c.Requests("", "/signed/"))
 			switch mode {
 			case "signed links":

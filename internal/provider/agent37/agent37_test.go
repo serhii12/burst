@@ -57,8 +57,7 @@ func TestConformance(t *testing.T) {
 				return "Authorization"
 			})
 			refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
-			providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: []int{0, 1, 73729, 1<<20 + 1}, Rejected: refused, Secret: providertest.BadKey})
-			providertest.RefusedOnce(t, wire)
+			providertest.Conformance(t, providertest.Harness{Provider: adapter(t, c, nil), Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: []int{0, 1, 73729, 1<<20 + 1}, Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
 			for _, r := range c.Requests("", "") {
 				if strings.HasSuffix(r.Path, "/stop") || strings.Contains(r.Path, "/v1/files") {
 					t.Errorf("called %s", r.Path)

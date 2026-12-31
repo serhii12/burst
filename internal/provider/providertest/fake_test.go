@@ -128,14 +128,28 @@ func TestADishonestCloudFailsTheSuite(t *testing.T) {
 			cmd.Timeout = 10 * time.Second // the command goes on behind the answer
 			f.Exec(ctx, ref, cmd)
 			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "timed_out"}
-		}), "never started or went on"},
+		}), "went on"},
+		"deadline, deaf to one second": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+			if cmd.Timeout > time.Second {
+				return f.Exec(ctx, ref, cmd)
+			}
+			cmd.Timeout = 10 * time.Second
+			f.Exec(ctx, ref, cmd)
+			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "timed_out"}
+		}), "went on"},
+		"deadline, busy at first": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+			if cmd.Timeout > time.Second {
+				return f.Exec(ctx, ref, cmd)
+			}
+			return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Code: "timed_out"} // before the start
+		}), ""},
 		"deadline, patient and proud of it": {deadline, overdue(func(ctx context.Context, f *Fake, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
 			cmd.Timeout = 10 * time.Second
 			return f.Exec(ctx, ref, cmd)
 		}), "as if nothing was wrong"},
 		"deadline, never ran": {deadline, overdue(func(context.Context, *Fake, provider.Ref, provider.Command) (provider.ExecResult, error) {
 			return provider.ExecResult{Completed: true, Exit: 1}, nil
-		}), "never started or went on"},
+		}), "never started"},
 		"deadline, no such shell": {deadline, overdue(func(context.Context, *Fake, provider.Ref, provider.Command) (provider.ExecResult, error) {
 			return provider.ExecResult{Completed: true, Exit: 127}, nil
 		}), "as if nothing was wrong"},
@@ -161,9 +175,16 @@ type locked struct {
 	*Fake
 	phase provider.Phase
 	word  func(op string, f *provider.Fault) error
+	tries map[string]int // requests per call, when not 1
+	sent  int
 }
 
 func (l *locked) refuse(op string) error {
+	if n, odd := l.tries[op]; odd {
+		l.sent += n
+	} else {
+		l.sent++
+	}
 	f := &provider.Fault{Kind: provider.FaultAuth, Effect: provider.EffectRejected, Provider: "fake", Op: op, Status: 401, Code: "unauthenticated"}
 	if l.word == nil {
 		return f
@@ -191,6 +212,12 @@ func (l *locked) Exec(context.Context, provider.Ref, provider.Command) (provider
 	return provider.ExecResult{}, l.refuse("exec")
 }
 
+// discreet has causes that its own text doesn't show.
+type discreet struct{ causes []error }
+
+func (discreet) Error() string     { return "refused" }
+func (d discreet) Unwrap() []error { return d.causes }
+
 // TestAWrongKeyFailsAsJustThat: the claim about a refused key finds each cloud that leaks it, takes
 // the refusal for something else, or takes no notice of it.
 func TestAWrongKeyFailsAsJustThat(t *testing.T) {
@@ -207,21 +234,31 @@ func TestAWrongKeyFailsAsJustThat(t *testing.T) {
 		phase provider.Phase
 		word  words
 		want  string
+		tries map[string]int
 	}{
-		"honest":                {0, nil, ""},
-		"forgetting":            {provider.PhaseGone, nil, "look gone"},
-		"forgetting in silence": {provider.PhaseGone, at("inspect", func(*provider.Fault) error { return nil }), "look gone"},
-		"leaking in the code":   {0, at("preflight", func(f *provider.Fault) error { f.Code = BadKey; return f }), "preflight with a wrong key shows it"},
-		"leaking a part":        {0, at("list", func(f *provider.Fault) error { f.Code = BadKey[:14]; return f }), "list with a wrong key shows it"},
-		"leaking in the cause":  {0, at("exec", func(f *provider.Fault) error { f.Err = errors.New("no " + BadKey); return f }), "exec with a wrong key shows it"},
-		"leaking around it":     {0, at("inspect", func(f *provider.Fault) error { return fmt.Errorf("%s: %w", BadKey, f) }), "inspect with a wrong key shows it"},
-		"an outage":             {0, at("list", func(f *provider.Fault) error { f.Kind = provider.FaultRetryable; return f }), "list with a wrong key is no fault"},
-		"gone":                  {0, at("inspect", func(f *provider.Fault) error { f.Kind = provider.FaultGone; return f }), "inspect with a wrong key is no fault"},
-		"an empty list":         {0, at("list", func(*provider.Fault) error { return nil }), "list with a wrong key is no fault"},
-		"no Fault":              {0, at("exec", func(*provider.Fault) error { return errors.New("no") }), "exec with a wrong key is no fault"},
+		"honest":                         {},
+		"forgetting":                     {phase: provider.PhaseGone, want: "look gone"},
+		"retrying, and silent elsewhere": {want: "preflight with a wrong key made 2 requests", tries: map[string]int{"preflight": 2, "inspect": 0}},
+		"answering by itself":            {want: "inspect with a wrong key made 0 requests", tries: map[string]int{"preflight": 2, "inspect": 0}},
+		"leaking in a hidden cause": {word: at("list", func(f *provider.Fault) error {
+			return errors.Join(f, discreet{[]error{errors.New("no"), fmt.Errorf("x: %w", errors.New(BadKey))}})
+		}), want: "list with a wrong key shows it"},
+		"leaking in a hidden code": {word: at("exec", func(f *provider.Fault) error {
+			return errors.Join(f, discreet{[]error{&provider.Fault{Kind: provider.FaultAuth, Code: BadKey}}})
+		}), want: "exec with a wrong key shows it"},
+		"forgetting in silence": {provider.PhaseGone, at("inspect", func(*provider.Fault) error { return nil }), "look gone", nil},
+		"leaking in the code":   {0, at("preflight", func(f *provider.Fault) error { f.Code = BadKey; return f }), "preflight with a wrong key shows it", nil},
+		"leaking a part":        {0, at("list", func(f *provider.Fault) error { f.Code = BadKey[:14]; return f }), "list with a wrong key shows it", nil},
+		"leaking in the cause":  {0, at("exec", func(f *provider.Fault) error { f.Err = errors.New("no " + BadKey); return f }), "exec with a wrong key shows it", nil},
+		"leaking around it":     {0, at("inspect", func(f *provider.Fault) error { return fmt.Errorf("%s: %w", BadKey, f) }), "inspect with a wrong key shows it", nil},
+		"an outage":             {0, at("list", func(f *provider.Fault) error { f.Kind = provider.FaultRetryable; return f }), "list with a wrong key is no fault", nil},
+		"gone":                  {0, at("inspect", func(f *provider.Fault) error { f.Kind = provider.FaultGone; return f }), "inspect with a wrong key is no fault", nil},
+		"an empty list":         {0, at("list", func(*provider.Fault) error { return nil }), "list with a wrong key is no fault", nil},
+		"no Fault":              {0, at("exec", func(*provider.Fault) error { return errors.New("no") }), "exec with a wrong key is no fault", nil},
 	} {
 		c := newClaim(t, NewFake("a"))
-		c.h.Rejected, c.h.Secret = &locked{NewFake("a"), tt.phase, tt.word}, BadKey
+		l := &locked{Fake: NewFake("a"), phase: tt.phase, word: tt.word, tries: tt.tries}
+		c.h.Rejected, c.h.Sent, c.h.Secret = l, func() int { return l.sent }, BadKey
 		if err := c.rejects(t.Context()); (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: %v, want %q", name, err, tt.want)
 		}
@@ -230,6 +267,9 @@ func TestAWrongKeyFailsAsJustThat(t *testing.T) {
 	c.h.Rejected = &locked{Fake: NewFake("a")}
 	if err := c.rejects(t.Context()); err == nil {
 		t.Error("nobody said which key to look for")
+	}
+	if c.h.Secret = BadKey; c.rejects(t.Context()) == nil {
+		t.Error("nobody counts the requests")
 	}
 }
 

@@ -34,6 +34,7 @@ type Harness struct {
 	Sizes    []int         // file sizes to move
 
 	Rejected provider.Provider // the same cloud with a key that it refuses, or nil
+	Sent     func() int        // the requests of Rejected so far
 	Secret   string            // that key, which no error may show
 	Sealed   []string          // "host:port" places that the guest must not reach, or nil
 }
@@ -255,22 +256,25 @@ func (c *claim) overflow(ctx context.Context) error {
 }
 
 // deadline wants a command that is over its time to end with all its children, and an honest word
-// about that. A cloud that breaks this breaks it in both tries.
+// about that. Only a command that had no child yet, in a busy guest, gets a second try.
 func (c *claim) deadline(ctx context.Context) error {
-	// In a busy guest the first try can end before the command has started, or in the very moment
-	// in which it makes its child. Some systems then miss the child.
-	again, err := c.overdue(ctx, 1)
-	if again {
-		_, err = c.overdue(ctx, 3)
+	tested, err := c.overdue(ctx, 1)
+	if err == nil && !tested {
+		tested, err = c.overdue(ctx, 3)
+	}
+	if err == nil && !tested {
+		err = errors.New("an overdue command never started")
 	}
 	return err
 }
 
-// overdue runs a command whose child would write a file two seconds after the limit. again says
-// that more time could change the verdict.
-func (c *claim) overdue(ctx context.Context, limit int) (again bool, err error) {
+const killGrace = 3 // seconds after the limit in which a busy cloud may still end a command
+
+// overdue runs a command whose child would write a file after the limit and the grace. tested
+// says that the child was there in time, so that the answer counts.
+func (c *claim) overdue(ctx context.Context, limit int) (tested bool, err error) {
 	started, late := fmt.Sprintf("%s/dl-started-%d", c.ref.WorkDir, limit), fmt.Sprintf("%s/dl-late-%d", c.ref.WorkDir, limit)
-	res, err := c.exec(ctx, fmt.Sprintf(`echo started > '%s' && bash -c 'sleep %d && echo late > "$1"' _ '%s' >/dev/null 2>&1`, started, limit+2, late), time.Duration(limit)*time.Second)
+	res, err := c.exec(ctx, fmt.Sprintf(`bash -c 'sleep %d && echo late > "$1"' _ '%s' >/dev/null 2>&1 & echo started > '%s'; wait "$!"`, limit+killGrace, late, started), time.Duration(limit)*time.Second)
 	if err != nil {
 		f, ok := errors.AsType[*provider.Fault](err)
 		if !ok || f.Effect == provider.EffectRejected || f.Kind != provider.FaultRetryable && (f.Kind != provider.FaultCanceled || ctx.Err() != nil) ||
@@ -280,11 +284,17 @@ func (c *claim) overdue(ctx context.Context, limit int) (again bool, err error) 
 	} else if !res.Completed || res.Exit == 0 || res.Exit == 127 {
 		return false, fmt.Errorf("an overdue command ended as if nothing was wrong: completed=%v, exit %d", res.Completed, res.Exit)
 	}
-	res, err = c.exec(ctx, fmt.Sprintf("sleep 3; [ -f '%s' ] && [ ! -e '%s' ] && echo stopped", started, late), 15*time.Second)
-	if err != nil || !res.Completed || res.Exit != 0 || string(res.Stdout) != "stopped\n" {
-		return err == nil, errors.Join(fmt.Errorf("an overdue command never started or went on: exit %d, %q", res.Exit, res.Stdout), err)
+	res, err = c.exec(ctx, fmt.Sprintf("sleep %d; if [ -e '%s' ]; then echo late; elif [ -e '%s' ]; then echo stopped; else echo unborn; fi", limit+killGrace+1, late, started), 15*time.Second)
+	switch said := string(res.Stdout); {
+	case err != nil || !res.Completed || res.Exit != 0:
+		return false, errors.Join(fmt.Errorf("the look after an overdue command: exit %d, %q", res.Exit, res.Stdout), err)
+	case said == "late\n":
+		return true, errors.New("a child of an overdue command went on")
+	case said != "stopped\n" && said != "unborn\n":
+		return false, fmt.Errorf("the look after an overdue command says %q", said)
+	default:
+		return said == "stopped\n", nil
 	}
-	return false, nil
 }
 
 // exact wants the output of a command byte for byte. All of it is valid UTF-8 and valid in JSON,
@@ -298,44 +308,69 @@ func (c *claim) exact(ctx context.Context) error {
 	return nil
 }
 
-// rejects wants a wrong key to fail as just that in each kind of call, without a word of the key.
-// Above all it is no proof that the sandbox is gone.
+// everyWord joins the texts and codes of err and of all its causes, also of those that a wrapper
+// doesn't show.
+func everyWord(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := "\n" + err.Error()
+	if f, ok := err.(*provider.Fault); ok {
+		text += "\n" + f.Code
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		text += everyWord(e.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, cause := range e.Unwrap() {
+			text += everyWord(cause)
+		}
+	}
+	return text
+}
+
+// rejects wants a wrong key to fail as just that in each kind of call, after one request and
+// without a word of the key. Above all it is no proof that the sandbox is gone.
 func (c *claim) rejects(ctx context.Context) error {
 	const telling = 12 // so many characters of a key are too many
-	if len(c.h.Secret) < telling {
-		return errors.New("the harness has no key to look for")
+	if len(c.h.Secret) < telling || c.h.Sent == nil {
+		return errors.New("the harness has no key to look for, or doesn't count the requests")
 	}
 	p, ref := c.h.Rejected, c.ref
-	var list error
-	_, preflight := p.Preflight(ctx)
-	obs, inspect := p.Inspect(ctx, ref)
-	for _, list = range p.List(ctx, c.h.Pool) {
-		break
-	}
+	var obs provider.Observation
 	c.calls++
-	_, exec := p.Exec(ctx, ref, provider.Command{CallID: fmt.Sprintf("%s-%d", c.owner.Lease, c.calls), Script: "true", Timeout: 5 * time.Second})
 	var bad []error
-	if obs.Phase == provider.PhaseGone {
-		bad = append(bad, errors.New("a wrong key makes the sandbox look gone"))
-	}
 	for _, call := range []struct {
 		op  string
-		err error
-	}{{"preflight", preflight}, {"inspect", inspect}, {"list", list}, {"exec", exec}} {
-		f, ok := errors.AsType[*provider.Fault](call.err)
-		if !ok || f.Kind != provider.FaultAuth {
+		run func() error
+	}{
+		{"preflight", func() error { _, err := p.Preflight(ctx); return err }},
+		{"inspect", func() (err error) { obs, err = p.Inspect(ctx, ref); return err }},
+		{"list", func() error {
+			for _, err := range p.List(ctx, c.h.Pool) {
+				return err
+			}
+			return nil
+		}},
+		{"exec", func() error {
+			_, err := p.Exec(ctx, ref, provider.Command{CallID: fmt.Sprintf("%s-%d", c.owner.Lease, c.calls), Script: "true", Timeout: 5 * time.Second})
+			return err
+		}},
+	} {
+		before := c.h.Sent()
+		err := call.run()
+		if n := c.h.Sent() - before; n != 1 { // asking again only brings an account closer to a ban
+			bad = append(bad, fmt.Errorf("%s with a wrong key made %d requests, want 1", call.op, n))
+		}
+		if f, ok := errors.AsType[*provider.Fault](err); !ok || f.Kind != provider.FaultAuth {
 			bad = append(bad, fmt.Errorf("%s with a wrong key is no fault of the key", call.op))
 		}
-		text := ""
-		if ok {
-			text = f.Code
-		}
-		for e := call.err; e != nil; e = errors.Unwrap(e) {
-			text += "\n" + e.Error()
-		}
-		if strings.Contains(text, c.h.Secret[:telling]) {
+		if strings.Contains(everyWord(err), c.h.Secret[:telling]) {
 			bad = append(bad, fmt.Errorf("%s with a wrong key shows it", call.op))
 		}
+	}
+	if obs.Phase == provider.PhaseGone {
+		bad = append(bad, errors.New("a wrong key makes the sandbox look gone"))
 	}
 	return errors.Join(bad...)
 }
@@ -689,15 +724,6 @@ func Refusing(t *testing.T, header func(r *http.Request) string) *FaultyTranspor
 		WriteJSON(w, http.StatusUnauthorized, body)
 		return w.Result(), nil
 	}}
-}
-
-// RefusedOnce wants one request for each of the four calls with a wrong key: asking again only
-// brings an account closer to a ban.
-func RefusedOnce(t *testing.T, wire *FaultyTransport) {
-	t.Helper()
-	if n := wire.Sent(); n != 4 {
-		t.Errorf("%d requests for four calls with a wrong key", n)
-	}
 }
 
 // RoundTrip implements http.RoundTripper.
