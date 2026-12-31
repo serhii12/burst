@@ -529,6 +529,17 @@ func TestProbe(t *testing.T) {
 				t.Errorf("%s: %v", f, err)
 			}
 		}
+		vm := providertest.NewShellGuest(t)
+		p := filepath.Join(vm.Root, "home", ".config/ascii/boat/config.json")
+		os.MkdirAll(filepath.Dir(p), 0o700)
+		os.WriteFile(p, []byte(`{"api_url":"https://boat.dev","channel":"prod","token":"boat_secret"}`), 0o600)
+		if _, err := New(execOn(vm), "", "").Probe(t.Context(), ProbeOptions{}); provider.AsFault(err) == nil || provider.AsFault(err).Kind != provider.FaultIsolation {
+			t.Errorf("boat config with token accepted: %v", err)
+		}
+		os.WriteFile(p, []byte(`{"api_url":"https://boat.dev","channel":"prod"}`), 0o644)
+		if _, err := New(execOn(vm), "", "").Probe(t.Context(), ProbeOptions{}); err != nil {
+			t.Errorf("tokenless boat config rejected: %v", err)
+		}
 	})
 	t.Run("missing tool", func(t *testing.T) {
 		_, err := New(execOn(providertest.NewShellGuest(t)), "", "").Probe(t.Context(), ProbeOptions{Tools: []string{"no-such-tool"}})

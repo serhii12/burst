@@ -37,9 +37,17 @@ as() {
 }
 for h in "${HOME:-/nonexistent}" "$h2"; do
   [ -n "$h" ] || continue
-  for f in .config/ascii/boat/config.json .aws/credentials .netrc .git-credentials; do
+  for f in .aws/credentials .netrc .git-credentials; do
     [ ! -e "$h/$f" ] || { printf 'TAINT %s\n' "$f"; exit 0; }
   done
+  b="$h/.config/ascii/boat/config.json"
+  if [ -e "$b" ] || [ -L "$b" ]; then
+    # Boat leaves a tokenless api_url/channel file even with noEnv:true; anything else fails closed.
+    if [ ! -f "$b" ] || [ -L "$b" ] || [ "$(wc -c < "$b" | tr -d ' ')" -gt 256 ] || \
+       ! tr -d ' \t\r\n' < "$b" 2>/dev/null | grep -Eq '^\{("api_url":"https://boat\.dev","channel":"[a-z0-9_-]+"|"channel":"[a-z0-9_-]+","api_url":"https://boat\.dev")\}$'; then
+      printf 'TAINT .config/ascii/boat/config.json\n'; exit 0
+    fi
+  fi
   for f in "$h"/.ssh/id_*; do
     [ ! -e "$f" ] || { printf 'TAINT .ssh/id\n'; exit 0; }
   done
