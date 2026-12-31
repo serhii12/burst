@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"slices"
 	"strconv"
@@ -111,6 +112,37 @@ func statusOf(l lease.Lease) statusLine {
 		Outcome: l.Outcome, Exit: l.Exit, Cleanup: l.Cleanup, Evidence: l.Evidence, Detail: l.Detail,
 		Patch: l.PatchSHA, PatchBytes: l.PatchBytes, Verdict: l.Verdict, Report: reportDir(l), Skipped: l.Skipped, Debt: l.Debt(),
 	}
+}
+
+// recordable refuses a lease from the disk with a value that no record may have. Only what
+// prints a lease asks, because the reaper must still find the sandbox of a damaged one.
+func recordable(l lease.Lease) error {
+	wrong := func(field, value string) error {
+		return fmt.Errorf("lease %s is damaged: the %s can't be %q", l.ID, field, value)
+	}
+	switch l.Outcome {
+	case lease.OutcomeNone, lease.OutcomeOK, lease.OutcomeJobFailed, lease.OutcomeInfraFailed, lease.OutcomeCanceled,
+		lease.OutcomeExpired, lease.OutcomeLost, lease.OutcomeLogOverflow, lease.OutcomePatchRejected:
+	default:
+		return wrong("outcome", string(l.Outcome))
+	}
+	switch l.Evidence {
+	case "", lease.EvidenceProvider, lease.EvidenceOperation, lease.EvidenceNotFound, lease.EvidenceNeverExists:
+	default:
+		return wrong("evidence", string(l.Evidence))
+	}
+	switch l.Verdict {
+	case "", patch.Clean, patch.Warn, patch.Reject:
+	default:
+		return wrong("verdict", l.Verdict)
+	}
+	switch {
+	case l.Attempt < 0:
+		return wrong("attempt", strconv.Itoa(l.Attempt))
+	case l.PatchBytes < 0:
+		return wrong("size of the patch", strconv.FormatInt(l.PatchBytes, 10))
+	}
+	return nil
 }
 
 func reportDir(l lease.Lease) string {
@@ -331,7 +363,8 @@ func takesValue(f *flag.Flag) bool {
 // parse is the way into every command with flags. The host policy comes first, also before
 // the help. Then the flags may stand before and after the arguments.
 func (a *app) parse(ctx context.Context, f *flag.FlagSet, args []string) (pos, tail []string, err error) {
-	a.json = wantsJSON(f, args)
+	wanted := wantsJSON(f, args)
+	a.json = wanted
 	if a.policy, err = loadPolicy(ctx, a.policyPath, a.policyUID); err == nil {
 		err = a.policy.checkUser(os.Geteuid())
 	}
@@ -340,7 +373,9 @@ func (a *app) parse(ctx context.Context, f *flag.FlagSet, args []string) (pos, t
 	}
 	var said bytes.Buffer // package flag prints by itself, and a program has the record
 	f.SetOutput(&said)
-	pos, tail, err = parse(f, args)
+	if pos, tail, err = parse(f, args); err != nil {
+		a.json = wanted // package flag has stopped halfway, maybe before the last --json
+	}
 	if !a.json || errors.Is(err, flag.ErrHelp) {
 		a.mu.Lock()
 		defer a.mu.Unlock()

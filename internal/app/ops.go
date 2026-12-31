@@ -74,6 +74,10 @@ func (a *app) status(ctx context.Context, args []string) (int, error) {
 	}
 	if a.json {
 		for _, l := range leases {
+			if damage := recordable(l); damage != nil {
+				err = errors.Join(err, damage)
+				continue
+			}
 			line(a, statusOf(l))
 		}
 		return engine.ExitOK, err
@@ -175,6 +179,12 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	}
 	l, err := find(rd.store, pos[0])
 	if err != nil {
+		return 0, err
+	}
+	if err := recordable(l); a.json && err != nil {
+		if l.Debt() {
+			return engine.ExitDebt, err
+		}
 		return 0, err
 	}
 	// Without its export no patch can come home, but the machine must still go.
@@ -323,6 +333,7 @@ func (a *app) reap(ctx context.Context, args []string) (int, error) {
 	} else if len(pos) > 0 {
 		return 0, badUsage("reap takes no argument")
 	}
+	a.mute = a.json // the report has every deletion
 	u := runsJobs
 	if *stateless {
 		u = reaperOnly

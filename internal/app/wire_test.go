@@ -65,6 +65,26 @@ type member struct {
 
 type members []member
 
+// UnmarshalJSON implements json.Unmarshaler, because package json takes a keyword in any case
+// and a JSON Schema validator ignores one that isn't spelled right.
+func (s *schema) UnmarshalJSON(raw []byte) error {
+	list, err := pairs(raw)
+	if err != nil {
+		return err
+	}
+	for _, p := range list {
+		known := false
+		for f := range reflect.TypeFor[schema]().Fields() {
+			known = known || f.Tag.Get("json") == p.name
+		}
+		if !known {
+			return fmt.Errorf("unknown keyword %q", p.name)
+		}
+	}
+	type plain schema
+	return strict(raw, (*plain)(s))
+}
+
 // UnmarshalJSON implements json.Unmarshaler, because package json forgets the order and drops
 // its strictness inside of a type like this one.
 func (m *members) UnmarshalJSON(raw []byte) error {
@@ -91,8 +111,8 @@ type pair struct {
 	raw  json.RawMessage
 }
 
-// pairs reads one object in order and refuses a name that comes twice. The values stay text,
-// so no number loses a digit.
+// pairs reads one object in order and refuses a name that comes twice, and text after the
+// object. The values stay text, so no number loses a digit.
 func pairs(raw []byte) ([]pair, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -113,6 +133,12 @@ func pairs(raw []byte) ([]pair, error) {
 			return nil, fmt.Errorf("%q comes twice", p.name)
 		}
 		out = append(out, p)
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return nil, err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("there is text after the object")
 	}
 	return out, nil
 }
@@ -467,6 +493,9 @@ func TestSchemaRefuses(t *testing.T) {
 		"null for a list":          {"VerdictRecord", `"findings":[`, `"findings":null,"x":[`},
 		"no time":                  {"EventRecord", `"time":"2026-12-31T`, `"time":"yesterday `},
 		"the same field twice":     {"DoneRecord", `"exit":3`, `"exit":3,"exit":3`},
+		"a letter after it":        {"DoneRecord", `"exit":3}`, `"exit":3}x`},
+		"an object after it":       {"DoneRecord", `"exit":3}`, `"exit":3}{}`},
+		"no end":                   {"DoneRecord", `"exit":3}`, `"exit":3`},
 	} {
 		text := strings.Replace(full[tt.def], tt.old, tt.new, 1)
 		if text == full[tt.def] {
@@ -481,7 +510,7 @@ func TestSchemaRefuses(t *testing.T) {
 	if _, bad := twice.recordOf([]byte(full["EventRecord"])); len(bad) == 0 {
 		t.Error("a record that fits two forms passes")
 	}
-	for _, text := range []string{`{"type":"string","pattern":"^l"}`, `{"properties":{"a":{"minLength":1}}}`, `{"$defs":{"A":{"anyOf":[]}}}`} {
+	for _, text := range []string{`{"type":"string","pattern":"^l"}`, `{"properties":{"a":{"minLength":1}}}`, `{"$defs":{"A":{"anyOf":[]}}}`, `{"TYPE":"string"}`, `{"items":{"Type":"string"}}`, `{"oneOf":[{"Const":1}]}`} {
 		if strict([]byte(text), &schema{}) == nil {
 			t.Errorf("the keyword in %s would be ignored", text)
 		}
@@ -618,6 +647,20 @@ func TestWireEnums(t *testing.T) {
 			t.Errorf("%s: the schema has %q, the source %q", name, got, want)
 		}
 	}
+	// A lease with a word of the schema can be printed, and one with any other can't.
+	for name, set := range map[string]func(*lease.Lease, string){
+		"Outcome":      func(l *lease.Lease, word string) { l.Outcome = lease.Outcome(word) },
+		"Evidence":     func(l *lease.Lease, word string) { l.Evidence = lease.Evidence(word) },
+		"VerdictLevel": func(l *lease.Lease, word string) { l.Verdict = word },
+	} {
+		for _, raw := range append(slices.Clone(d.Defs.get(name).Enum), json.RawMessage(`"oops"`)) {
+			var l lease.Lease
+			word, _ := strconv.Unquote(string(raw))
+			if set(&l, word); (recordable(l) == nil) != (word != "oops") {
+				t.Errorf("%s %q: %v", name, word, recordable(l))
+			}
+		}
+	}
 	var fields []string
 	for f := range reflect.TypeFor[jobLine]().Fields() {
 		fields = append(fields, f.Tag.Get("json"))
@@ -667,7 +710,7 @@ func (h *host) checkWire(args []string, code int, out string) {
 	}
 	grammar, known := map[string]string{
 		"run": `^E*R*(X?D|X)$`, "wave": `^E*R*(X?D|X)$`, "collect": `^E*R*(X?D|X)$`, "status": `^S*X?$`, "apply": `^V?X?$`,
-		"reap": `^E*P?X?$`, "doctor": `^C*X?$`, "cancel": `^X?$`, "prune": `^X?$`, "init": `^X?$`,
+		"reap": `^P?X?$`, "doctor": `^C*X?$`, "cancel": `^X?$`, "prune": `^X?$`, "init": `^X?$`,
 	}[args[0]]
 	if !known {
 		grammar = `^X$`
@@ -802,6 +845,74 @@ func TestWireStreams(t *testing.T) {
 			t.Errorf("%d %s", code, out)
 		}
 	})
+	t.Run("a sweep that deletes", func(t *testing.T) {
+		t.Parallel()
+		h := newHost(t, "fake")
+		h.fake.Fail = refuseDeletes
+		h.run("run", "--repo", h.repo, "--no-patch", "--", "true")
+		h.fake.Fail = nil
+		if code, out, _ := h.run("reap", "--json"); code != 0 || strings.Count(out, "\n") != 1 || len(h.fake.IDs()) != 0 {
+			t.Errorf("%d %s", code, out)
+		}
+	})
+	t.Run("a lease with impossible values", func(t *testing.T) {
+		t.Parallel()
+		h := newHost(t, "fake")
+		h.run("run", "--repo", h.repo, "--no-patch", "--name", "good", "--", "true")
+		h.run("run", "--repo", h.repo, "--no-patch", "--name", "bad", "--", "true")
+		id := h.leases()[1].ID
+		file := h.store().Path(id, "lease.json")
+		whole, _ := os.ReadFile(file)
+		for old, damage := range map[string]string{`"outcome": "ok"`: `"outcome": "oops"`, `"attempt": 1`: `"attempt": -5`, `"evidence": "`: `"evidence": "un`} {
+			broken := bytes.Replace(whole, []byte(old), []byte(damage), 1)
+			if bytes.Equal(broken, whole) {
+				t.Fatalf("%s is not in %s", old, whole)
+			}
+			os.WriteFile(file, broken, 0o600)
+			code, out, _ := h.run("status", "--json")
+			if e := lastError(out); code != 1 || !strings.Contains(out, `"task":"good"`) || strings.Contains(out, `"task":"bad"`) || e.Code != codeFailed || !strings.Contains(e.Message, id) {
+				t.Errorf("%s: %d %s", damage, code, out)
+			}
+			for _, cmd := range []string{"status", "collect"} {
+				if code, out, _ := h.run(cmd, "--json", id); code != 1 || strings.Count(out, "\n") != 1 || lastError(out).Code != codeFailed {
+					t.Errorf("%s with %s: %d %s", cmd, damage, code, out)
+				}
+			}
+		}
+	})
+	t.Run("a key in the place of a name", func(t *testing.T) {
+		t.Parallel()
+		h := newHost(t, "fake")
+		half := len(providertest.Key) / 2
+		split := providertest.Key[:half] + "\x01" + providertest.Key[half:] // a terminal shows it whole
+		silent := func(code int, args ...string) {
+			t.Helper()
+			got, out, errs := h.run(args...)
+			for _, text := range []string{out, errs, strings.ReplaceAll(out, `\u0001`, "")} {
+				if strings.Contains(text, providertest.Key) {
+					t.Errorf("%q printed the key: %s", args[0], text)
+				}
+			}
+			if got != code {
+				t.Errorf("%q: exit %d, want %d\n%s%s", args[0], got, code, out, errs)
+			}
+		}
+		for _, name := range []string{providertest.Key, "x-" + providertest.Key + "-y", split} {
+			silent(4, "run", "--json", "--repo", h.repo, "--name", name, "--", "true")
+			silent(4, "run", "--repo", h.repo, "--name", name, "--", "true")
+			raw, _ := json.Marshal(name)
+			h.stdin = `{"name":` + string(raw) + `,"argv":["true"]}` + "\n"
+			silent(4, "wave", "--json", "--repo", h.repo, "--jobs", "-")
+		}
+		silent(4, "run", "--json", "--repo", h.repo, "--report", providertest.Key, "--", "true")
+		silent(4, "cancel", "--json", "--wave", providertest.Key)
+		silent(4, "status", "--json", providertest.Key)
+		silent(0, "status", "--json", "--wave", providertest.Key)
+		silent(0, "status", "--json")
+		if h.fake.Calls("create") != 0 || len(h.leases()) != 0 {
+			t.Errorf("%d sandboxes, leases %v", h.fake.Calls("create"), h.leases())
+		}
+	})
 	t.Run("a damaged lease", func(t *testing.T) {
 		t.Parallel()
 		h := newHost(t, "fake")
@@ -865,6 +976,8 @@ func TestJSONRefusals(t *testing.T) {
 		{[]string{"apply", "--json", id}, codeNotFound, "burst status"},
 		{[]string{"prune", "--json", "--older", "soon"}, codeUsage, "burst prune -h"},
 		{[]string{"init", "--json", "--pool", "x"}, codeUsage, "burst init -h"},
+		{[]string{"status", "--json=false", "--bad", "--json"}, codeUsage, "burst status -h"},
+		{[]string{"status", "--json", "--json=invalid"}, codeUsage, "burst status -h"},
 	} {
 		code, out, errs := h.run(tt.args...)
 		if e := lastError(out); code != 4 || strings.Count(out, "\n") != 1 || e.Code != tt.code || e.Next != tt.next || e.Message == "" || strings.Count(errs, "\n") != 1 {
@@ -875,7 +988,7 @@ func TestJSONRefusals(t *testing.T) {
 		t.Errorf("print: %d %s", code, out)
 	}
 	// Here --json is the name of a job, a part of its command, or turned off again.
-	for _, args := range [][]string{{"run", "--name", "--json", "--size", "xl", "--", "true"}, {"run", "--size", "xl", "--", "true", "--json"}, {"run", "--json", "--json=false", "--size", "xl", "--", "true"}} {
+	for _, args := range [][]string{{"run", "--name", "--json", "--size", "xl", "--", "true"}, {"run", "--size", "xl", "--", "true", "--json"}, {"run", "--json", "--json=false", "--size", "xl", "--", "true"}, {"status", "--json", "--bad", "--json=false"}} {
 		if code, out, errs := h.run(args...); code != 4 || out != "" || errs == "" {
 			t.Errorf("%v: exit %d, out %q", args, code, out)
 		}

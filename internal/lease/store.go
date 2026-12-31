@@ -70,7 +70,7 @@ func validWave(wave string) bool {
 // lease yet.
 func (s *Store) CancelWave(wave string) error {
 	if !validWave(wave) || !s.disk.Exists(s.WaveDir(wave)) {
-		return fmt.Errorf("%w: wave %q", ErrNotFound, wave)
+		return fmt.Errorf("%w: there is no such wave", ErrNotFound) // it may be a key in the wrong place
 	}
 	return s.mark(s.waveMark(wave))
 }
@@ -231,7 +231,7 @@ func (s *Store) TryAcquire(id string) (*Held, bool, error) {
 func (s *Store) Get(id string) (Lease, error) {
 	var l Lease
 	if !provider.ValidLease(id) {
-		return l, fmt.Errorf("%w: %q", ErrNotFound, id)
+		return l, fmt.Errorf("%w: that is no lease ID", ErrNotFound) // it may be a key in the wrong place
 	}
 	raw, err := s.disk.ReadFile(s.Path(id, "lease.json"))
 	if errors.Is(err, fs.ErrNotExist) {

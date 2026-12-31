@@ -49,6 +49,7 @@ type app struct {
 	policy hostPolicy
 	config string // --config
 	json   bool
+	mute   bool // print no events
 
 	summed bool // a summary with the exit code is out
 
@@ -281,6 +282,9 @@ func (a *app) assemble(c config, store *lease.Store, size provider.Size, u use) 
 // event prints one event of the engine. Job output goes to stdout, everything
 // else to stderr, so that "burst run" can stand in a pipe.
 func (a *app) event(e engine.Event) {
+	if a.mute {
+		return
+	}
 	if a.json {
 		line(a, e)
 		return

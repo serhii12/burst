@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -250,8 +251,12 @@ func (a *app) plan(ctx context.Context, j jobFlags, rd ready, tasks func(engine.
 	if err != nil {
 		return nil, 0, err
 	}
-	for _, t := range all {
-		if err := a.checkTask(t, ttl, rd.keys); err != nil {
+	for i, t := range all {
+		// First, because every later message and record has the name in it.
+		if rule, hit := source.HoldsToken(told(t), rd.keys.all()); hit {
+			return nil, 0, fmt.Errorf("the name, the command line or a report of job %d holds a secret (%s), use --env-file for one that the job needs", i+1, rule)
+		}
+		if err := checkTask(t, ttl); err != nil {
 			return nil, 0, fmt.Errorf("job %q: %w", t.Name, err)
 		}
 	}
@@ -306,8 +311,15 @@ func (a *app) baseTask(ctx context.Context, j jobFlags, rd ready) (engine.Task, 
 	return t, ttl, nil
 }
 
+// told is all of a job that others may read. The name is there twice, because a key with a
+// control character in it is whole again on a terminal.
+func told(t engine.Task) string {
+	parts := []string{t.Name, engine.Printable(t.Name), t.Job.Command, t.Job.Setup}
+	return strings.Join(slices.Concat(parts, t.Job.Argv, t.Reports), "\n")
+}
+
 // checkTask finds every problem that would otherwise cost a sandbox.
-func (a *app) checkTask(t engine.Task, ttl time.Duration, keys secrets) error {
+func checkTask(t engine.Task, ttl time.Duration) error {
 	if err := t.Job.Validate(); err != nil {
 		return err
 	}
@@ -318,10 +330,6 @@ func (a *app) checkTask(t engine.Task, ttl time.Duration, keys secrets) error {
 		if err := guest.ValidReport(p); err != nil {
 			return err
 		}
-	}
-	text := strings.Join(append([]string{t.Job.Command, t.Job.Setup}, t.Job.Argv...), "\n")
-	if rule, hit := source.HoldsToken(text, keys.all()); hit {
-		return fmt.Errorf("the command line holds a secret (%s), use --env-file", rule)
 	}
 	return nil
 }
