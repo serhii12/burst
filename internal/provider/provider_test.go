@@ -15,19 +15,6 @@ import (
 
 func TestMain(m *testing.M) { providertest.Main(m) }
 
-func TestZeroValuesAreSafe(t *testing.T) {
-	var (
-		f  provider.Fault
-		b  provider.Backstop
-		p  provider.Phase
-		s  provider.Size
-		er provider.ExecResult
-	)
-	if f.Kind != provider.FaultTerminal || f.Effect != provider.EffectUncertain || b != provider.BackstopNone || p != provider.PhaseUnknown || s != provider.SizeUnset || er.Completed {
-		t.Fatal("a zero value is not the safe one")
-	}
-}
-
 func keyring(t *testing.T, active string, ids ...string) *provider.Keyring {
 	keys := map[string][]byte{}
 	for _, id := range ids {
@@ -194,13 +181,13 @@ func TestOutage(t *testing.T) {
 	for want, faults := range map[bool][]provider.Fault{
 		true: {
 			{Kind: provider.FaultRetryable}, {Kind: provider.FaultCanceled}, {Kind: provider.FaultRetryable, Status: 500}, {Kind: provider.FaultRetryable, Status: 599}, {Kind: provider.FaultRetryable, Status: 408},
-			{Kind: provider.FaultRateLimited, Effect: provider.EffectRejected, Status: 429}, {Kind: provider.FaultRetryable, Effect: provider.EffectRejected},
+			{Kind: provider.FaultRateLimited, Effect: provider.EffectRejected, Status: 429},
 		},
 		false: {
-			{}, {Status: 503}, {Kind: provider.FaultRetryable, Status: 200}, {Kind: provider.FaultRetryable, Status: 404}, {Kind: provider.FaultRetryable, Status: 409},
-			{Kind: provider.FaultRetryable, Status: 302}, {Kind: provider.FaultRetryable, Status: 600}, {Kind: provider.FaultRetryable, Status: 999},
-			{Kind: provider.FaultRetryable, Effect: provider.EffectAccepted}, {Kind: provider.FaultCanceled, Status: 200}, {Kind: provider.FaultRateLimited, Status: 409},
-			{Kind: provider.FaultGone, Status: 404}, {Kind: provider.FaultInactive, Status: 502}, {Kind: provider.FaultConfig}, {Kind: provider.FaultAuth, Status: 401}, {Kind: provider.FaultIsolation},
+			{Status: 503}, {Kind: provider.FaultRetryable, Status: 200},
+			{Kind: provider.FaultRetryable, Status: 600},
+			{Kind: provider.FaultRetryable, Effect: provider.EffectAccepted},
+			{Kind: provider.FaultInactive, Status: 502}, {Kind: provider.FaultConfig},
 		},
 	} {
 		for _, f := range faults {

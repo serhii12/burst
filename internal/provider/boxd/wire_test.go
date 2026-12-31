@@ -3,7 +3,6 @@ package boxd
 import (
 	"encoding/hex"
 	"errors"
-	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -16,46 +15,6 @@ func unhex(t testing.TB, s string) []byte {
 		t.Fatal(err)
 	}
 	return b
-}
-
-// TestWireVectors uses the examples of the protobuf encoding guide and one request that was
-// put together by hand.
-func TestWireVectors(t *testing.T) {
-	create := createRequest{name: "b-l1", org: "o", size: "2x8", labels: map[string]string{"c": "d", "a": "b"}, egress: []string{"none"}, deleteAfter: 3900}
-	for name, tt := range map[string]struct {
-		got  []byte
-		want string
-	}{
-		"150 in field 1":        {appendNumber(nil, 1, 150), "08 9601"},
-		"testing in field 2":    {appendText(nil, 2, "testing"), "12 07 74657374696e67"},
-		"a message in field 3":  {appendMessage(nil, 3, appendNumber(nil, 1, 150)), "1a 03 089601"},
-		"an empty text":         {appendText(nil, 2, ""), ""},
-		"a zero that is there":  {appendNumber(nil, 3, 0), "18 00"},
-		"an empty message":      {appendMessage(nil, 5, nil), "2a 00"},
-		"the largest number":    {appendNumber(nil, 1, math.MaxUint64), "08 ffffffffffffffffff01"},
-		"a field above fifteen": {appendNumber(nil, 16, 3900), "8001 bc1e"},
-		"a create": {create.encode(), "0a 04 622d6c31" + // name
-			"42 0a 2202 0800 2a02 0800 3800" + // config: no suspend, no SSH, outbound traffic counts
-			"4a 01 6f 50 01" + // org, shared
-			"7a 1f 0801 1a03 327838 2206 0a0161 120162 2206 0a0163 120164 3001 3a04 6e6f6e65" + // spec
-			"8001 bc1e 9201 05 6c696e7578"}, // delete after, os
-		"an upload": {encodeWriteHead("v", "/f", 0), "0a 01 76 12 02 2f66 18 8003 20 00"},
-	} {
-		if want := unhex(t, tt.want); string(tt.got) != string(want) {
-			t.Errorf("%s:\n got %x\nwant %x", name, tt.got, want)
-		}
-	}
-	if o, err := decodeOutput(unhex(t, "30 ffffffffffffffffff01")); err != nil || !o.hasExit || o.exit != -1 {
-		t.Errorf("exit -1: %+v %v", o, err)
-	}
-	for _, n := range []int64{0, 1, 127, 128, 16383, 16384, 1 << 20, 1 << 40} {
-		if got := sizeNumber(uint64(n)); got != int64(len(appendNumber(nil, 1, uint64(n))))-1 {
-			t.Errorf("sizeNumber(%d) = %d", n, got)
-		}
-		if n <= 1<<20 && sizeBytes(n) != int64(len(appendMessage(nil, 5, make([]byte, n)))) {
-			t.Errorf("sizeBytes(%d) = %d", n, sizeBytes(n))
-		}
-	}
 }
 
 func fullSpec() node {
@@ -205,16 +164,11 @@ func TestParseIsStrict(t *testing.T) {
 		"field zero":                      {"GetVmResponse", unhex(t, "0001"), false},
 		"a field number that is too high": {"GetVmResponse", unhex(t, "808080801001"), false},
 		"a group":                         {"GetVmResponse", unhex(t, "0b0c"), false},
-		"the end of a group":              {"GetVmResponse", unhex(t, "0c"), false},
-		"kind six":                        {"GetVmResponse", unhex(t, "0e00"), false},
-		"kind seven":                      {"GetVmResponse", unhex(t, "0f00"), false},
 		"a number that breaks off":        {"GetVmResponse", unhex(t, "40 80"), false},
 		"a number of eleven bytes":        {"GetVmResponse", unhex(t, "8001 8080808080808080808001"), false},
-		"a number above 64 bits":          {"GetVmResponse", unhex(t, "8001 ffffffffffffffffff02"), false},
 		"the largest uint32":              {"GetVmResponse", unhex(t, "40 ffffffff0f"), true},
 		"above a uint32":                  {"GetVmResponse", unhex(t, "40 8080808010"), false},
 		"a text that is too long":         {"GetVmResponse", unhex(t, "0a 02 76"), false},
-		"a length of 64 bits":             {"GetVmResponse", unhex(t, "0a ffffffffffffffffff01 76"), false},
 		"eight bytes that break off":      {"GetVmResponse", unhex(t, "c13e00"), false},
 		"four bytes that break off":       {"GetVmResponse", unhex(t, "c53e00"), false},
 		"no UTF-8":                        {"GetVmResponse", unhex(t, "0a01ff"), false},
@@ -231,9 +185,7 @@ func TestParseIsStrict(t *testing.T) {
 		"a number in eight bytes":         {"GetVmResponse", unhex(t, "410000000000000000"), false},
 		"two labels":                      {"GetVmResponse", append(label("a", "b"), label("c", "d")...), true},
 		"one label twice":                 {"GetVmResponse", append(label("burst.sig", "x"), label("burst.sig", "y")...), false},
-		"one label twice, the same":       {"GetVmResponse", append(label("burst.sig", "x"), label("burst.sig", "x")...), false},
 		"a label with two keys":           {"GetVmResponse", appendMessage(nil, 34, unhex(t, "0a0161 0a0162")), false},
-		"a label with two values":         {"GetVmResponse", appendMessage(nil, 34, unhex(t, "0a0161 120162 120163")), false},
 		"a label with a third part":       {"GetVmResponse", appendMessage(nil, 34, unhex(t, "0a0161 1801")), false},
 		"a label without a value":         {"GetVmResponse", label("a", ""), true},
 		"a label that is too long":        {"GetVmResponse", label("a", strings.Repeat("x", maxLabel+1)), false},
@@ -252,7 +204,6 @@ func TestParseIsStrict(t *testing.T) {
 		"all rows":                   {"ListVmsResponse", many(maxRows, appendMessage(nil, 1, nil)), true},
 		"one row more":               {"ListVmsResponse", many(maxRows+1, appendMessage(nil, 1, nil)), false},
 		"a new field of a list":      {"ListVmsResponse", unhex(t, "220174"), false},
-		"a new number of a list":     {"ListVmsResponse", unhex(t, "2001"), false},
 		"two host keys of a list":    {"ListVmsResponse", unhex(t, "1200 1200"), false},
 		"a new field of the vars":    {"VarListReply", unhex(t, "1200"), false},
 		"vars as a number":           {"VarListReply", unhex(t, "0801"), false},

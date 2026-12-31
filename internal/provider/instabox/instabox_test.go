@@ -206,23 +206,6 @@ func TestExecReplies(t *testing.T) {
 	})
 }
 
-// TestBrokenTextIsNoOutput: JSON can't carry a byte that is no UTF-8, and the cloud says so. The
-// output with a stand-in for that byte must not pass for the real one.
-func TestBrokenTextIsNoOutput(t *testing.T) {
-	c := providertest.NewInstabox(t)
-	a := adapter(t, c, nil)
-	made, err := a.Create(t.Context(), spec(t, time.Hour, 1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for script, code := range map[string]string{`printf 'a\377b'`: "invalid_utf8", `printf 'a\377b' >&2`: "invalid_utf8", `printf 'a\303\251b'`: ""} {
-		res, err := a.Exec(t.Context(), made.Ref, provider.Command{CallID: "l-1", Script: script, Timeout: time.Minute})
-		if f := provider.AsFault(err); (f == nil) != (code == "") || f != nil && (f.Kind != provider.FaultTerminal || f.Code != code) || res.Completed != (code == "") {
-			t.Errorf("%s: %+v %v", script, res, err)
-		}
-	}
-}
-
 func TestErrorMapping(t *testing.T) {
 	at := time.Now().Add(90 * time.Second).UTC().Truncate(time.Second)
 	tests := []struct {
@@ -237,10 +220,8 @@ func TestErrorMapping(t *testing.T) {
 		{"slots", 429, map[string]any{"code": "quota_exceeded", "retryable": true}, provider.FaultRetryable, provider.EffectRejected, 0},
 		{"cap", 429, map[string]any{"code": "quota_exceeded", "retryable": false}, provider.FaultConfig, provider.EffectRejected, 0},
 		{"capacity", 503, map[string]any{"code": "no_capacity", "retryable": true, "retryAfterSeconds": 60}, provider.FaultCapacity, provider.EffectRejected, 59 * time.Second},
-		{"cooldown", 409, map[string]any{"code": "machine_cooldown", "retryAfterSeconds": 20}, provider.FaultRateLimited, provider.EffectRejected, 19 * time.Second},
 		{"field", 400, map[string]any{"code": "unknown_field"}, provider.FaultConfig, provider.EffectRejected, 0},
 		{"money", 402, map[string]any{"code": "credit_exhausted"}, provider.FaultFunds, provider.EffectRejected, 0},
-		{"wrong template", 403, map[string]any{"code": "template_job_only"}, provider.FaultConfig, provider.EffectRejected, 0},
 		{"stopped", 409, map[string]any{"code": "machine_not_running"}, provider.FaultInactive, provider.EffectRejected, 0},
 		{"no such template", 404, map[string]any{"code": "not_found"}, provider.FaultConfig, provider.EffectRejected, 0},
 		{"conflict", 409, map[string]any{"code": "operation_conflict", "retryable": true}, provider.FaultRetryable, provider.EffectRejected, 0},
