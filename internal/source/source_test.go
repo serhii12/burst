@@ -339,6 +339,8 @@ func TestSecretsStopTheExport(t *testing.T) {
 		{"instabox access", "a.txt", "iba_" + strings.Repeat("a1", 12), "instabox_key", 1},
 		{"instabox ssh", "a.txt", "ibssh_" + strings.Repeat("a1", 12), "instabox_key", 1},
 		{"heaven cli", "a.txt", "hcli_" + strings.Repeat("a1", 12), "heaven_key", 1},
+		{"boxd key", "a.txt", "key: bxd_" + strings.Repeat("Ab", 16), "boxd_key", 1}, // a real one may have no digit
+		{"boxd token", "a.txt", "\nbxdm_" + strings.Repeat("Ab", 16), "boxd_token", 2},
 		{"own key in text", "a.txt", "provider-key-0123456789", ownKeyRule, 1},
 		{"own key in a binary", "a.bin", "\x00\x01provider-key-0123456789\x00", ownKeyRule, 1},
 	}
@@ -375,7 +377,7 @@ func TestScannerIsPrecise(t *testing.T) {
 	for _, clean := range []string{
 		"integrity sha512-" + strings.Repeat("AKIAabc123+/", 20), "box_sizing: border_box_model_with_a_long_name", "boat_nameoftheverylongvariablewithoutdigits",
 		"ghp_short", "xAKIAABCDEFGH12345678", "AKIAABCDEFGH123456789", "-----BEGIN CERTIFICATE-----", "npm_config_registry_and_other_long_variable_names_here", "sk_live_",
-		"-----BEGIN PUBLIC KEY-----\nPRIVATE KEY-----",
+		"-----BEGIN PUBLIC KEY-----\nPRIVATE KEY-----", "bxd_" + strings.Repeat("a", 31), "abxd_" + strings.Repeat("a", 40), "bxd_a_long_name_with_many_words_in_it", "bxdx_" + strings.Repeat("a", 40),
 	} {
 		if n, _ := s.scan("f", strings.NewReader(clean)); n != 0 {
 			t.Errorf("false positive in %q: %v", clean, s.found)
@@ -387,9 +389,9 @@ func TestScannerIsPrecise(t *testing.T) {
 func TestScannerAcrossWindows(t *testing.T) {
 	key := strings.Repeat("k", 600) + "END" // longer than the default overlap
 	s := newScanner([]fsx.Secret{fsx.NewSecret(key)}, nil)
-	token := "ghp_" + strings.Repeat("Ab1", 12)
+	token, boxd := "ghp_"+strings.Repeat("Ab1", 12), "bxdm_"+strings.Repeat("Ab", 16)
 	for _, at := range []int{0, windowSize - 300, windowSize - 20, windowSize - 1, windowSize, windowSize + 1, windowSize + 590, 2*windowSize - 7} {
-		for _, secret := range []string{token, key} {
+		for _, secret := range []string{token, boxd, key} {
 			s.found = nil
 			data := strings.Repeat("\n", at) + secret + strings.Repeat("\n", 100)
 			for _, r := range []io.Reader{strings.NewReader(data), iotest.HalfReader(strings.NewReader(data))} {
@@ -427,6 +429,26 @@ func TestCacheDiesWithAKeyRotation(t *testing.T) {
 	}
 	if rule, ok := HoldsToken("x the-new-key-abcdef", o.OwnKeys); !ok || rule != ownKeyRule {
 		t.Error("HoldsToken")
+	}
+}
+
+// TestCacheDiesWithTheRuleset: an older burst has called this file clean, because it didn't
+// know the keys of boxd.
+func TestCacheDiesWithTheRuleset(t *testing.T) {
+	r := newRepo(t)
+	r.write("a.txt", "bxd_"+strings.Repeat("Ab", 16))
+	r.commit()
+	o := options(t, r)
+	o.CacheDir = filepath.Join(t.TempDir(), "scan")
+	old := loadCache(t.Context(), o.CacheDir, newScanner(nil, nil))
+	old.salt = []byte("2||")
+	old.add(r.git("rev-parse", "HEAD:a.txt"))
+	old.save(t.Context())
+	if info, err := os.Stat(filepath.Join(o.CacheDir, "clean.bin")); err != nil || info.Size() != 32 {
+		t.Fatalf("no old cache: %v", err)
+	}
+	if _, err := Export(t.Context(), o); err == nil {
+		t.Error("the old cache hides a key")
 	}
 }
 

@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	rulesetVersion = "2"
+	rulesetVersion = "3"
 	ownKeyRule     = "own_provider_key"
 	windowSize     = 1 << 20
 	minOverlap     = 256
@@ -63,6 +63,8 @@ func ruleset() []rule {
 		{id: "instabox_key", prefix: "iba_", min: 16, mixed: true},
 		{id: "instabox_key", prefix: "ibssh_", min: 16, mixed: true},
 		{id: "heaven_key", prefix: "hcli_", min: 16, mixed: true},
+		{id: "boxd_key", prefix: "bxd_", min: 32},
+		{id: "boxd_token", prefix: "bxdm_", min: 32},
 		{id: "google_key", prefix: "AIza", min: 35, extra: "_-"},
 		{id: "gitlab_token", prefix: "glpat-", min: 20, extra: "_-"},
 		{id: "gitlab_token", prefix: "glpat_", min: 20, extra: "_-"},
