@@ -1254,6 +1254,7 @@ func (u unread) Read([]byte) (int, error) {
 // may be anything.
 func TestHeadersThatDisagree(t *testing.T) {
 	const page, squeezed, inside = "Content-Type", "Content-Encoding", "Connect-Content-Encoding"
+	const ackType = "application/json"
 	for name, tt := range map[string]struct {
 		op     string
 		header string
@@ -1269,6 +1270,15 @@ func TestHeadersThatDisagree(t *testing.T) {
 		"exec, identity twice":            {"exec", squeezed, []string{"identity", "identity"}, "foreign_reply"},
 		"exec, messages with gzip second": {"exec", inside, []string{"identity", "gzip"}, "foreign_reply"},
 		"exec, messages identity twice":   {"exec", inside, []string{"identity", "identity"}, "foreign_reply"},
+		"put, two types":                  {"put", page, []string{ackType, "text/html"}, "foreign_reply"},
+		"put, two types in one":           {"put", page, []string{ackType + ", text/html"}, "foreign_reply"},
+		"put, a type after nothing":       {"put", page, []string{"", ackType}, "foreign_reply"},
+		"put, the same type twice":        {"put", page, []string{ackType, ackType}, "foreign_reply"},
+		"put, gzip":                       {"put", squeezed, []string{"gzip"}, "foreign_reply"},
+		"put, gzip comes second":          {"put", squeezed, []string{"identity", "gzip"}, "foreign_reply"},
+		"put, two encodings in one":       {"put", squeezed, []string{"identity, gzip"}, "foreign_reply"},
+		"put, identity twice":             {"put", squeezed, []string{"identity", "identity"}, "foreign_reply"},
+		"put, a transfer with gzip":       {"put", "Transfer-Encoding", []string{"identity", "gzip"}, "foreign_reply"},
 		"get, two types":                  {"get", page, []string{fileType, "text/html"}, "foreign_reply"},
 		"get, a type after nothing":       {"get", page, []string{"", "application/json"}, "foreign_reply"},
 		"get, the same type twice":        {"get", page, []string{fileType, fileType}, "foreign_reply"},
@@ -1281,13 +1291,15 @@ func TestHeadersThatDisagree(t *testing.T) {
 				if r.URL.Host == "api.e2b.app" {
 					return ready(), nil
 				}
-				resp := good(200, map[string]string{"exec": streamType, "get": fileType}[tt.op], unread{t}, -1)
+				resp := good(200, map[string]string{"exec": streamType, "put": ackType, "get": fileType}[tt.op], unread{t}, -1)
 				resp.Header[tt.header] = tt.values
 				return resp, nil
 			})
 			err := guestCalls(t, a, provider.Ref{ID: "i", WorkDir: workDir})[tt.op]()
 			if f := provider.AsFault(err); f == nil || f.Code != tt.code {
 				t.Errorf("%+v, want code %q", f, tt.code)
+			} else if tt.op != "get" && f.Effect != provider.EffectUncertain {
+				t.Errorf("%+v, want an open effect", f)
 			}
 		})
 	}
@@ -1342,6 +1354,28 @@ func TestFileReplies(t *testing.T) {
 			}
 		} else if f := provider.AsFault(calls["put"]()); f == nil || f.Code != code || f.Effect != provider.EffectUncertain {
 			t.Errorf("%s: %+v", body, f)
+		}
+	}
+	for name, tt := range map[string]struct {
+		header http.Header
+		ok     bool
+	}{
+		"JSON":              {http.Header{"Content-Type": {"application/json; charset=utf-8"}, "Content-Encoding": {"Identity"}}, true},
+		"text":              {http.Header{"Content-Type": {"text/plain; charset=utf-8"}}, true},
+		"no type":           {http.Header{"Content-Type": nil}, true},
+		"in pieces":         {http.Header{"Transfer-Encoding": {"chunked"}}, true},
+		"an error page":     {http.Header{"Content-Type": {"text/html"}}, false},
+		"broken type":       {http.Header{"Content-Type": {";"}}, false},
+		"two types":         {http.Header{"Content-Type": {"application/json", "text/html"}}, false},
+		"gzip comes second": {http.Header{"Content-Encoding": {"identity", "gzip"}}, false},
+		"gzip comes first":  {http.Header{"Content-Encoding": {"gzip", "identity"}}, false},
+	} {
+		if answer(200, tt.header, "["+good+"]"); tt.ok {
+			if err := calls["put"](); err != nil {
+				t.Errorf("put, %s: %v", name, err)
+			}
+		} else {
+			want(t, "put, "+name, calls["put"](), provider.FaultRetryable, provider.EffectUncertain, "foreign_reply")
 		}
 	}
 	for name, tt := range map[string]struct {

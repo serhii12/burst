@@ -65,6 +65,16 @@ func TestExecTable(t *testing.T) {
 			t.Errorf("stage %d after an event that nobody knows: %d", s, got)
 		}
 	}
+	for _, s := range []execStage{stBad + 1, 128, 255} {
+		if s.terminal() {
+			t.Errorf("stage %d, which nobody knows, counts as an end", s)
+		}
+		for ev := evStart; ev <= evMalformed+1; ev++ {
+			if got := s.after(ev); got != stBad {
+				t.Errorf("stage %d, which nobody knows, after event %d: %d, want %d", s, ev, got, stBad)
+			}
+		}
+	}
 }
 
 func TestExecStreams(t *testing.T) {

@@ -289,15 +289,40 @@ func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.R
 	}
 	h := guestHeader(ref, token)
 	h.Set("Content-Type", fileType)
-	var files []entryInfo
-	meta, err := a.envd.JSON(ctx, httpx.Req{Method: "POST", Path: "/files", Query: fileQuery(path), Header: h, Body: body, Size: size, Strict: true, NotAfter: ref.NotAfter}, &files, ackMax)
+	h.Set("Accept-Encoding", "identity") // else net/http unpacks gzip and hides the header
+	files, status, err := a.upload(ctx, httpx.Req{Method: "POST", Path: "/files", Query: fileQuery(path), Header: h, Body: body, Size: size, NotAfter: ref.NotAfter})
 	if err != nil {
 		return a.classifyEnvd(ctx, "put", ref, err)
 	}
-	if meta.Status != http.StatusOK || len(files) != 1 || files[0].Path != path || files[0].Type != "file" || files[0].Name == "" {
-		return &provider.Fault{Kind: provider.FaultRetryable, Effect: provider.EffectUncertain, Provider: name, Op: "put", Status: meta.Status, Code: "wrong_file", Err: errors.New("the reply is about another file")}
+	if status != http.StatusOK || len(files) != 1 || files[0].Path != path || files[0].Type != "file" || files[0].Name == "" {
+		return &provider.Fault{Kind: provider.FaultRetryable, Effect: provider.EffectUncertain, Provider: name, Op: "put", Status: status, Code: "wrong_file", Err: errors.New("the reply is about another file")}
 	}
 	return nil
+}
+
+// upload sends one file and reads what envd says about it. The turn at the Pacer ends with it.
+func (a *Adapter) upload(ctx context.Context, r httpx.Req) (files []entryInfo, status int, err error) {
+	resp, err := a.envd.Stream(ctx, r)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if !carriesAck(resp.Header) {
+		return nil, 0, notEnvd("put", resp.StatusCode)
+	}
+	var ack bytes.Buffer
+	if _, err := httpx.CopyBody(&ack, resp, ackMax, name); err != nil {
+		f := provider.AsFault(err)
+		f.Status = resp.StatusCode // the cloud did answer, so this is no outage
+		return nil, 0, f
+	}
+	if httpx.Unambiguous(ack.Bytes()) != nil {
+		return nil, 0, &provider.Fault{Kind: provider.FaultTerminal, Status: resp.StatusCode, Code: "ambiguous_reply", Err: errors.New("the reply is not JSON with one value per name")}
+	}
+	if json.Unmarshal(ack.Bytes(), &files) != nil { // its error can quote the reply
+		return nil, 0, &provider.Fault{Kind: provider.FaultTerminal, Status: resp.StatusCode, Err: errors.New("the reply is not the expected JSON")}
+	}
+	return files, resp.StatusCode, nil
 }
 
 func fileQuery(path string) url.Values {
@@ -332,16 +357,29 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 	return httpx.CopyBody(w, resp, limit, name)
 }
 
-// carriesFile refuses the types that an error page or an error reply has, and more than one
-// type. A reply without any is fine.
-func carriesFile(h http.Header) bool {
+// soleType returns the one type of a reply, or "" for a reply without any. It is not ok when
+// there are more, or when the type is broken.
+func soleType(h http.Header) (kind string, ok bool) {
 	switch kinds := h.Values("Content-Type"); {
 	case len(kinds) == 0, len(kinds) == 1 && kinds[0] == "":
-		return true
+		return "", true
 	case len(kinds) > 1:
-		return false
+		return "", false
 	default:
 		kind, _, err := mime.ParseMediaType(kinds[0])
-		return err == nil && kind != "application/json" && kind != "text/html"
+		return kind, err == nil
 	}
+}
+
+// carriesFile refuses the types that an error page or an error reply has.
+func carriesFile(h http.Header) bool {
+	kind, ok := soleType(h)
+	return ok && kind != "application/json" && kind != "text/html"
+}
+
+// carriesAck refuses an error page and each encoding. net/http has taken "chunked" out of the
+// headers, so a Transfer-Encoding that is still there is a strange one.
+func carriesAck(h http.Header) bool {
+	kind, ok := soleType(h)
+	return ok && kind != "text/html" && plain(h, "Content-Encoding") && plain(h, "Transfer-Encoding")
 }

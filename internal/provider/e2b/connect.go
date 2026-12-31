@@ -46,7 +46,8 @@ const (
 	stBad                       // the reply breaks the protocol
 )
 
-func (s execStage) terminal() bool { return s >= stDone }
+// terminal is false for a number that is no stage, so that after can turn it into stBad.
+func (s execStage) terminal() bool { return s >= stDone && s <= stBad }
 
 // execEvent is what one frame, or the end of the reply, says.
 type execEvent uint8
