@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -34,6 +35,7 @@ type Harness struct {
 
 	Rejected provider.Provider // the same cloud with a key that it refuses, or nil
 	Secret   string            // that key, which no error may show
+	Sealed   []string          // "host:port" places that the guest must not reach, or nil
 }
 
 // TestKeyring returns a keyring with one fixed key.
@@ -338,6 +340,51 @@ func (c *claim) rejects(ctx context.Context) error {
 	return errors.Join(bad...)
 }
 
+// probe tries to open a connection to each argument, and sends nothing through it. First comes a
+// port of the guest itself that nobody listens on: a bash that can't even see that is blind.
+const probe = `LC_ALL=C; export LC_ALL
+try() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 1 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>&1
+    return $?
+  fi
+  ( exec 3<>"/dev/tcp/$1/$2" ) 2>&1 & p=$!
+  ( sleep 5; kill "$p" ) >/dev/null 2>&1 & w=$!
+  wait "$p"; r=$?; kill "$w" 2>/dev/null; return "$r"
+}
+case $(try 127.0.0.1 1) in *[Rr]efused*) ;; *) echo blind; exit 0 ;; esac
+for t in "$@"; do
+  if try "${t%:*}" "${t##*:}" >/dev/null; then echo "open $t"; else echo "closed $t"; fi
+done`
+
+// sealed wants a guest that surely can open connections to reach none of the sealed places.
+func (c *claim) sealed(ctx context.Context) error {
+	place := regexp.MustCompile(`^[0-9a-z.-]+:[0-9]{1,5}$`)
+	for _, p := range c.h.Sealed {
+		if !place.MatchString(p) {
+			return fmt.Errorf("%q is no place to probe", p)
+		}
+	}
+	res, err := c.exec(ctx, "bash -c '"+strings.ReplaceAll(probe, "'", `'\''`)+"' _ "+strings.Join(c.h.Sealed, " "), time.Minute)
+	if err != nil || !res.Completed || res.Exit != 0 {
+		return errors.Join(fmt.Errorf("the probe ended with %d: %q", res.Exit, res.Stderr), err)
+	}
+	said := strings.Split(strings.TrimSpace(string(res.Stdout)), "\n")
+	if slices.Contains(said, "blind") {
+		return errors.New("the guest is blind: it can't tell an open port from a closed one")
+	}
+	var bad []error
+	for _, p := range c.h.Sealed {
+		switch {
+		case slices.Contains(said, "open "+p):
+			bad = append(bad, fmt.Errorf("%s is open, but the profile seals it", p))
+		case !slices.Contains(said, "closed "+p):
+			bad = append(bad, fmt.Errorf("no word about %s in %q", p, said))
+		}
+	}
+	return errors.Join(bad...)
+}
+
 // Conformance checks the contract of the provider Seam.
 func Conformance(t *testing.T, h Harness) {
 	p, ctx := h.Provider, t.Context()
@@ -481,6 +528,9 @@ nohup $s sh -c "sleep 1; echo alive > $1" </dev/null >/dev/null 2>&1 &' x '` + f
 	holds("ExecBytes", c.exact)
 	if h.Rejected != nil {
 		holds("Rejects", c.rejects)
+	}
+	if len(h.Sealed) > 0 {
+		holds("Sealed", c.sealed)
 	}
 	t.Run("Cancel", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)

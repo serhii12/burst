@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -228,6 +230,76 @@ func TestAWrongKeyFailsAsJustThat(t *testing.T) {
 	c.h.Rejected = &locked{Fake: NewFake("a")}
 	if err := c.rejects(t.Context()); err == nil {
 		t.Error("nobody said which key to look for")
+	}
+}
+
+// TestTheProbeTellsOpenFromClosed uses real ports of this machine. No packet leaves it.
+func TestTheProbeTellsOpenFromClosed(t *testing.T) {
+	listen := func() (string, net.Listener) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l.Addr().String(), l
+	}
+	open, server := listen()
+	t.Cleanup(func() { server.Close() })
+	closed, gone := listen()
+	gone.Close()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each script stands in for the bash that the probe calls.
+	const silent = "#!/bin/sh\nexit 1\n"
+	deaf := "#!/bin/sh\ncase $2 in *'try()'*) exec " + bash + " \"$@\" ;; esac\nexit 1\n"
+	for name, tt := range map[string]struct {
+		sealed []string
+		stub   string // instead of bash
+		plain  bool   // no timeout command
+		want   string
+	}{
+		"closed":                     {[]string{closed}, "", false, ""},
+		"closed, no timeout command": {[]string{closed}, "", true, ""},
+		"open":                       {[]string{open}, "", false, open + " is open"},
+		"open, no timeout command":   {[]string{open}, "", true, open + " is open"},
+		"open after a closed one":    {[]string{closed, open}, "", false, open + " is open"},
+		"no way to open a port":      {[]string{closed}, deaf, false, "the guest is blind"},
+		"a silent bash":              {[]string{closed}, silent, false, "the probe ended with 1"},
+		"a bash that says yes":       {[]string{closed}, "#!/bin/sh\nexit 0\n", false, "no word about " + closed},
+		"a script as a place":        {[]string{"a:1; echo closed"}, "", false, "no place to probe"},
+		"no port":                    {[]string{closed, "a.com"}, "", false, "no place to probe"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bin := ""
+			if tt.stub != "" {
+				bin = t.TempDir()
+				if err := os.WriteFile(filepath.Join(bin, "bash"), []byte(tt.stub), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f := NewFake("a")
+			f.NewGuest = func(string) Guest {
+				g := NewShellGuest(t)
+				g.Bin = bin
+				return g
+			}
+			c := newClaim(t, f)
+			if err := errors.Join(c.create(t.Context()), c.boot(t.Context())); err != nil {
+				t.Fatal(err)
+			}
+			if tt.plain {
+				c.h.Provider = &dishonest{f, func(ctx context.Context, ref provider.Ref, cmd provider.Command) (provider.ExecResult, error) {
+					cmd.Script = strings.ReplaceAll(cmd.Script, "command -v timeout", "command -v no-such-tool")
+					return f.Exec(ctx, ref, cmd)
+				}}
+			}
+			c.h.Sealed = tt.sealed
+			if err := c.sealed(t.Context()); (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("%v, want %q", err, tt.want)
+			}
+		})
 	}
 }
 

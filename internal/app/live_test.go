@@ -33,7 +33,11 @@ func TestLiveConformance(t *testing.T) {
 	for _, p := range profiles {
 		t.Run(p.Name, func(t *testing.T) {
 			t.Parallel()
-			providertest.Conformance(t, providertest.Harness{Provider: p.Provider, Keys: ring, Pool: c.Pool, TTL: 15 * time.Minute, Poll: 2 * time.Second})
+			options := c.Profiles[p.Name]
+			providertest.Conformance(t, providertest.Harness{
+				Provider: p.Provider, Keys: ring, Pool: c.Pool, TTL: 15 * time.Minute, Poll: 2 * time.Second,
+				Sealed: sealedTargets(c.Accounts[options.Account].Provider, options.Options),
+			})
 		})
 	}
 }

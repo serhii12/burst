@@ -30,4 +30,4 @@ dist:
 # Costs money: runs the Conformance suite on every cloud of the config.
 live:
 	@test -n "$(BURST_LIVE_CONFIG)" || { echo "set BURST_LIVE_CONFIG"; exit 1; }
-	go test -tags live -run Live -v -timeout 30m ./internal/app
+	go test -tags live -count=1 -run Live -v -timeout 30m ./internal/app
