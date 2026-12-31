@@ -47,6 +47,7 @@ func TestRulesOnFixtures(t *testing.T) {
 	const code = "package lease\n"
 	const user = code + "type User struct{ id int }\nfunc pair() (User, int) { return User{}, 1 }\n"
 	const weak, bare = "a value without a type, decode it into a named one", "type assertion without ok and without a SAFETY comment"
+	const asks = "asks the parameter v for its type at run time, take a named type instead"
 	const copied = "acc is copied on every pass of the loop, append to it instead"
 	groups := map[string][]fixture{
 		"no-shape-in-symbol-names": {
@@ -327,6 +328,33 @@ func TestRulesOnFixtures(t *testing.T) {
 			{name: "into a type parameter", file: "a_test.go", src: code + "func f[K any](n int) (K, bool) { k, ok := any(n).(K); return k, ok }"},
 			{name: "a case with a type parameter", file: "a_test.go", src: code + "func f[K any](n int) { switch any(n).(type) { case string: case []K: } }"},
 			{name: "one interface to another", src: code + "import \"fmt\"\nfunc f(s fmt.Stringer) { _, _ = any(s).(error) }", all: []string{weak}},
+		},
+		"no guessing of parameters": {
+			{name: "a switch", file: "a_test.go", src: code + "func f(v any) { switch v.(type) { case int: } }", all: []string{asks}},
+			{name: "a switch with a name", file: "a_test.go", src: code + "func f(v any) { switch v := (v).(type) { case int: _ = v } }", all: []string{asks}},
+			{name: "v, ok doesn't help", file: "a_test.go", src: code + "func f(v any) { x, ok := v.(int); _, _ = x, ok }", all: []string{asks}},
+			{name: "a reason doesn't help", file: "a_test.go", src: code + "func f(v any) {\n\t// SAFETY: every caller passes a number.\n\t_ = v.(int)\n}", all: []string{asks}},
+			{name: "in a closure", file: "a_test.go", src: code + "func f(v any) func() { return func() { _, _ = v.(int) } }", all: []string{asks}},
+			{name: "old spelling", file: "a_test.go", src: code + "func f(v interface{}) { _, _ = v.(int) }", all: []string{asks}},
+			{name: "a defined empty interface", file: "a_test.go", src: code + "import \"encoding/json\"\nfunc f(v json.Token) { _, _ = v.(string) }", all: []string{asks}},
+			{name: "in code", src: code + "func f(v any) { _, _ = v.(int) }", all: []string{weak, asks}},
+			{name: "a parameter of a method", file: "a_test.go", src: code + "type a struct{}\nfunc (a) f(n int, v any) { _, _ = v.(int) }", all: []string{asks}},
+			{name: "Scan with one more", file: "a_test.go", src: code + "type a struct{}\nfunc (a) Scan(v any, n int) error { _, _ = v.(int); return nil }", all: []string{asks}},
+			{name: "Scan without a receiver", file: "a_test.go", src: code + "func Scan(v any) error { _, _ = v.(int); return nil }", all: []string{asks}},
+			{name: "As with another result", file: "a_test.go", src: code + "type a struct{}\nfunc (a) As(v any) error { _, _ = v.(int); return nil }", all: []string{asks}},
+			{name: "Scan with an error of its own", file: "a_test.go", src: code + "type a struct{}\ntype error string\nfunc (a) Scan(v any) error { _, _ = v.(int); return \"\" }", all: []string{asks}},
+			{name: "Push with a result", file: "a_test.go", src: code + "type a struct{}\nfunc (a) Push(v any) bool { _, ok := v.(int); return ok }", all: []string{asks}},
+			{name: "another file of the support", pkg: testSupport, file: "cloud.go", src: "package providertest\nfunc f(v any) { _, _ = v.(int) }", all: []string{asks}},
+			{name: "the same file name elsewhere", file: "openapi.go", src: code + "func f(v any) { _, _ = v.(int) }", all: []string{weak, asks}},
+			{name: "vendor documents", pkg: testSupport, file: "openapi.go", src: "package providertest\nfunc f(v any) { _, _ = v.(int) }"},
+			{name: "not a parameter", file: "a_test.go", src: code + "import \"context\"\nfunc f(ctx context.Context, c map[string]any) { _, _ = ctx.Value(1).(string); _, _ = c[\"k\"].(string); _, _ = recover().(error) }"},
+			{name: "a result", file: "a_test.go", src: code + "func g() any { return nil }\nfunc f() (v any) { v = g(); _, _ = v.(int); return v }"},
+			{name: "many of them", file: "a_test.go", src: code + "func f(v ...any) { _, _ = v[0].(int) }"},
+			{name: "an interface with methods", src: code + "import \"fmt\"\nfunc f(v fmt.Stringer) { _, _ = v.(error) }"},
+			{name: "a parameter of a closure", file: "a_test.go", src: code + "import \"sync\"\nfunc f(m *sync.Map) { m.Range(func(k, v any) bool { _, ok := k.(string); return ok }) }"},
+			{name: "into a type parameter", file: "a_test.go", src: code + "func f[T any](v any) (T, bool) { t, ok := v.(T); return t, ok }"},
+			{name: "a case with a type parameter", file: "a_test.go", src: code + "func f[T any](v any) { switch v.(type) { case nil: case []T: } }"},
+			{name: "forms that others demand", file: "a_test.go", src: code + "type a struct{}\nfunc (a) Scan(v any) error { _, _ = v.(int); return nil }\nfunc (a) As(v any) (ok bool) { _, ok = v.(*int); return ok }\nfunc (a) Push(v any) { switch v.(type) { case int: } }"},
 		},
 	}
 	l := newTree("../..").loader(t, targets()[0])

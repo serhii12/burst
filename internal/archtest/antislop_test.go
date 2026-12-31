@@ -303,3 +303,57 @@ func (u *unit) assigned(values []ast.Expr, i, n int) types.Type {
 	}
 	return nil
 }
+
+// narrows finds a function that takes a value without a type and then asks what it is.
+// The caller knew, so the parameter should say it.
+func (u *unit) narrows() {
+	if u.pkg == testSupport && u.name == "openapi.go" {
+		return // it walks the documents of the vendors, where any JSON can be anywhere
+	}
+	ast.Inspect(u.file, func(n ast.Node) bool {
+		ta, ok := n.(*ast.TypeAssertExpr)
+		if !ok {
+			return true
+		}
+		v := u.variable(ta.X)
+		if v == nil || !emptyInterface(v.Type()) || u.toTypeParam(ta) {
+			return true
+		}
+		if fn := u.taker(ta, v); fn != nil && !u.demandedAny(fn) {
+			u.failf(ta, "asks the parameter %s for its type at run time, take a named type instead", v.Name())
+		}
+		return true
+	})
+}
+
+// taker returns the declared function around n that has v as a parameter. A closure can't
+// choose its parameters, because the place that it goes to demands them.
+func (u *unit) taker(n ast.Node, v *types.Var) *ast.FuncDecl {
+	for ; n != nil; n = u.parent[n] {
+		fn, ok := n.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		for _, p := range fn.Type.Params.List {
+			if slices.ContainsFunc(p.Names, func(id *ast.Ident) bool { return u.info.Defs[id] == v }) {
+				return fn
+			}
+		}
+	}
+	return nil
+}
+
+// demandedAny reports whether fn is a method with exactly the form that database/sql,
+// errors or container/heap demand. The name alone is not enough.
+func (u *unit) demandedAny(fn *ast.FuncDecl) bool {
+	want, known := map[string]string{"Scan": "error", "As": "bool", "Push": ""}[fn.Name.Name]
+	method, ok := u.info.Defs[fn.Name].(*types.Func)
+	if !known || !ok || fn.Recv == nil {
+		return false
+	}
+	in, out := method.Signature().Params(), ""
+	for v := range method.Signature().Results().Variables() {
+		out += types.TypeString(v.Type(), nil)
+	}
+	return in.Len() == 1 && emptyInterface(in.At(0).Type()) && out == want
+}
