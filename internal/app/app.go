@@ -44,6 +44,7 @@ type Env struct {
 	release    func() *release.Client                                     // called only by version --check and upgrade
 	exe        func() (string, error)
 	releaseTag string // instead of the stamp of a release
+	demoRoot   string // instead of the temporary directory
 }
 
 type app struct {
@@ -58,6 +59,7 @@ type app struct {
 
 const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up.
 
+  burst demo                               see the guards at work, for $0 and offline
   burst run     [flags] -- CMD...          one job
   burst wave    [flags] --jobs FILE        many jobs, one JSON object per line
   burst wave    [flags] --shards M -- CMD  the same job M times, with {i} and {n}
@@ -121,7 +123,7 @@ func Main(ctx context.Context, env Env) int {
 	name, args := env.Args[0], env.Args[1:]
 	commands := map[string]func(context.Context, []string) (int, error){
 		"run": a.run, "wave": a.wave, "status": a.status, "cancel": a.cancel, "collect": a.collect, "apply": a.apply,
-		"reap": a.reap, "doctor": a.doctor, "init": a.init, "prune": a.prune, "print": a.print, "version": a.version, "upgrade": a.upgrade,
+		"reap": a.reap, "doctor": a.doctor, "init": a.init, "prune": a.prune, "print": a.print, "version": a.version, "upgrade": a.upgrade, "demo": a.demo,
 	}
 	cmd, ok := commands[name]
 	if !ok {
@@ -152,7 +154,7 @@ func (a *app) printf(format string, args ...any) {
 
 // record is everything that --json can print.
 type record interface {
-	check | doneLine | resultLine | errorLine | versionLine | engine.Event | engine.ReapReport | lease.Lease | patch.Verdict
+	check | doneLine | resultLine | errorLine | versionLine | demoLine | engine.Event | engine.ReapReport | lease.Lease | patch.Verdict
 }
 
 // line writes one NDJSON record.

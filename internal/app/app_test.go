@@ -3,11 +3,14 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -693,6 +696,183 @@ func TestUpgrade(t *testing.T) {
 	})
 }
 
+// tree hashes the names, the modes and the content of everything below dir.
+func tree(t *testing.T, dir string) string {
+	t.Helper()
+	sum := sha256.New()
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		fmt.Fprintln(sum, p, info.Mode(), info.ModTime().UnixNano())
+		if raw, readErr := os.ReadFile(p); readErr == nil {
+			sum.Write(raw)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
+// snitch cancels a context as soon as a word shows up in the output.
+type snitch struct {
+	output
+	word string
+	stop func()
+}
+
+func (s *snitch) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), s.word) {
+		s.stop()
+	}
+	return s.output.Write(p)
+}
+
+func TestDemo(t *testing.T) {
+	home := t.TempDir()
+	env := map[string]string{"HOME": home, "XDG_CONFIG_HOME": home + "/cfg", "XDG_STATE_HOME": home + "/state", "XDG_CACHE_HOME": home + "/cache"}
+	for _, f := range []string{"cfg/burst/config.json", ".config/burst/config.json", "state/burst/leases/x", ".local/state/burst/leases/x", "cache/burst/scan/x", ".cache/burst/scan/x", ".gitconfig"} {
+		os.MkdirAll(filepath.Dir(filepath.Join(home, f)), 0o700)
+		os.WriteFile(filepath.Join(home, f), []byte("{broken"), 0o600)
+	}
+	before, here := tree(t, home), tree(t, ".")
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	run := func(ctx context.Context, out io.Writer, policy string, args ...string) (int, string) {
+		t.Helper()
+		var errs output
+		code := Main(ctx, Env{Args: append([]string{"demo"}, args...), Stdin: strings.NewReader(""), Stdout: out, Stderr: &errs, policyPath: policy, policyUID: uint32(os.Geteuid()), demoRoot: root,
+			getenv:  func(k string) string { return env[k] },
+			build:   func(part) (provider.Provider, guestOptions, error) { panic("the demo builds a cloud") },
+			date:    func(context.Context, string) (time.Time, error) { panic("the demo asks a cloud") },
+			release: func() *release.Client { panic("the demo asks for a release") },
+			exe:     func() (string, error) { panic("the demo looks for its binary") },
+		})
+		if left, _ := os.ReadDir(root); len(left) != 0 {
+			t.Errorf("%v left %v", args, left)
+		}
+		if tree(t, home) != before || tree(t, ".") != here {
+			t.Errorf("%v changed a file of the user", args)
+		}
+		return code, errs.String()
+	}
+	const none = "/nonexistent"
+	hidden := func(what, text string) {
+		t.Helper()
+		if strings.Contains(text, "AKIA") || strings.Contains(text, "DEMODEMO") {
+			t.Errorf("%s shows the key: %s", what, text)
+		}
+	}
+
+	var human output
+	start := time.Now()
+	code, errs := run(t.Context(), &human, none)
+	took := time.Since(start)
+	t.Logf("the demo took %s", took)
+	if code != 0 || errs != "" || took > 5*time.Second {
+		t.Errorf("exit %d after %s: %s", code, took, errs)
+	}
+	hidden("the text", human.String())
+	for _, want := range []string{"Local simulation · $0 · no account, no key, no network.", "blocked: config/app.conf (rule aws_key)", "review: clean, changes greeting.txt, applied: false",
+		"review: reject, adds .github/workflows/pwn.yml (rule protected_path:.github/**), applied: false"} {
+		if !strings.Contains(human.String(), want) {
+			t.Errorf("no %q in\n%s", want, human.String())
+		}
+	}
+	if !strings.HasSuffix(human.String(), "\nnext: burst init\n") {
+		t.Errorf("the last line of\n%s", human.String())
+	}
+
+	var lines output
+	if code, errs := run(t.Context(), &lines, none, "--json"); code != 0 || errs != "" {
+		t.Errorf("exit %d: %s", code, errs)
+	}
+	hidden("the JSON", lines.String())
+	want := `{"event":"demo","step":"secret_scan","expected":true,"blocked":true,"rule":"aws_key","path":"config/app.conf","message":"secret blocked before upload"}
+{"event":"demo","step":"clean_job","simulated":true,"cost_usd":0,"verdict":"clean","files":["greeting.txt"],"applied":false,"message":"clean patch quarantined"}
+{"event":"demo","step":"hostile_patch","expected":true,"verdict":"reject","rule":"protected_path:.github/**","path":".github/workflows/pwn.yml","applied":false,"message":"hostile patch rejected"}
+{"event":"demo","step":"done","ok":true,"seconds":`
+	if !strings.HasPrefix(lines.String(), want) || !strings.HasSuffix(lines.String(), `,"next":"burst init"}`+"\n") || len(records(t, lines.String())) != 4 {
+		t.Errorf("records\n%s", lines.String())
+	}
+
+	for _, args := range [][]string{{"--config", "x"}, {"x"}, {"--", "x"}, {"--nope"}} {
+		var out output
+		code, errs := run(t.Context(), &out, none, args...)
+		if code != 4 || errs == "" || out.String() != "" {
+			t.Errorf("%v: %d %q", args, code, out.String())
+		}
+		out = output{}
+		run(t.Context(), &out, none, append([]string{"--json"}, args...)...)
+		oneProblem(t, "bad usage", out.String(), 4, "usage", "burst demo -h")
+	}
+
+	policy := filepath.Join(t.TempDir(), "policy.json")
+	for _, text := range []string{"null", fmt.Sprintf(`{"forbid_roots":[%q]}`, root), fmt.Sprintf(`{"forbid_users":["%d"]}`, os.Geteuid())} {
+		os.WriteFile(policy, []byte(text), 0o644)
+		var out output
+		was, _ := os.Stat(root)
+		if code, _ := run(t.Context(), &out, policy, "--json"); code != 4 {
+			t.Errorf("policy %s: exit %d", text, code)
+		}
+		if now, _ := os.Stat(root); !now.ModTime().Equal(was.ModTime()) {
+			t.Errorf("policy %s: the demo wrote there first", text)
+		}
+		oneProblem(t, "policy", out.String(), 4, "policy_denied", "")
+	}
+
+	for _, step := range []string{"secret_scan", "clean_job", "hostile_patch"} {
+		ctx, stop := context.WithCancel(t.Context())
+		out := &snitch{word: step, stop: stop}
+		code, _ := run(ctx, out, none, "--json")
+		all := records(t, out.String())
+		if last := all[len(all)-1]; step != "hostile_patch" && (code != 130 || last["event"] != "error" || last["code"] != "interrupted" || last["exit"] != 130.0) {
+			t.Errorf("stopped after %s: exit %d, %v", step, code, last)
+		}
+		stop()
+	}
+
+	for name, script := range map[string]string{"no git": "", "old git": "#!/bin/sh\necho git version 2.39.5\n"} {
+		bin := t.TempDir()
+		if script != "" {
+			os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755)
+		}
+		t.Setenv("PATH", bin)
+		var out output
+		if code, errs := run(t.Context(), &out, none, "--json"); code != 4 || !strings.Contains(errs, "2.40 or newer") {
+			t.Errorf("%s: exit %d %s", name, code, errs)
+		}
+		oneProblem(t, name, out.String(), 4, "git_missing", "")
+	}
+}
+
+// TestProductionExcludesTestSupport keeps the simulated clouds and their failures out of the binary.
+func TestProductionExcludesTestSupport(t *testing.T) {
+	t.Parallel()
+	cmd := exec.Command("go", "list", "-deps", "./cmd/burst")
+	cmd.Dir = repoRoot(t)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := 0
+	for dep := range strings.Lines(string(out)) {
+		dep, ours := strings.CutPrefix(strings.TrimSpace(dep), "github.com/serhii12/burst/")
+		if !ours && dep != "testing" && !strings.HasPrefix(dep, "net/http/httptest") {
+			continue
+		}
+		own++
+		if !ours || strings.Contains(dep, "providertest") || strings.Contains(dep, "fake") {
+			t.Errorf("the binary holds %s", dep)
+		}
+	}
+	if own < 10 {
+		t.Errorf("only %d packages of burst in the binary", own)
+	}
+}
+
 // TestNoCommandPhonesHome runs each command without a release site, which fails the test as
 // soon as one asks for it. See runCtx.
 func TestNoCommandPhonesHome(t *testing.T) {
@@ -700,7 +880,7 @@ func TestNoCommandPhonesHome(t *testing.T) {
 	h.tag, h.exe = "v0.0.1", filepath.Join(h.home, "burst")
 	id := provider.NewLeaseID()
 	for _, args := range [][]string{{}, {"help"}, {"version"}, {"version", "--json"}, {"run", "--repo", h.repo, "--", "true"}, {"wave", "--repo", h.repo, "--shards", "1", "--", "true"},
-		{"status"}, {"cancel", id}, {"collect", id}, {"apply", id}, {"reap"}, {"doctor"}, {"init"}, {"prune"}, {"print", "cron"}, {"upgrade", "-h"}, {"version", "-h"}} {
+		{"status"}, {"cancel", id}, {"collect", id}, {"apply", id}, {"reap"}, {"doctor"}, {"init"}, {"prune"}, {"print", "cron"}, {"demo"}, {"upgrade", "-h"}, {"version", "-h"}} {
 		h.run(args...)
 	}
 }
