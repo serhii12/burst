@@ -101,7 +101,7 @@ func problem(name string, exit int, err error) errorLine {
 	return p
 }
 
-// short also hides each URL, because one can carry a password or a signature.
+// short also hides each URL, because one can carry a password or an access key.
 func short(text string) string {
 	words := strings.Fields(engine.Printable(text))
 	for i, w := range words {

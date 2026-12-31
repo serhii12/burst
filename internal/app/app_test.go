@@ -820,16 +820,30 @@ func tree(t *testing.T, dir string) string {
 
 // fuse is a context that looks at each check whether it is time to end.
 type fuse struct {
-	context.Context
-	stop func()
-	due  func() bool
+	ended chan struct{}
+	end   func()
+	due   func() bool
 }
+
+func newFuse(due func() bool) fuse {
+	ended := make(chan struct{})
+	return fuse{ended, sync.OnceFunc(func() { close(ended) }), due}
+}
+
+func (f fuse) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (f fuse) Done() <-chan struct{}       { return f.ended }
+func (f fuse) Value(any) any               { return nil }
 
 func (f fuse) Err() error {
 	if f.due() {
-		f.stop()
+		f.end()
 	}
-	return f.Context.Err()
+	select {
+	case <-f.ended:
+		return context.Canceled
+	default:
+		return nil
+	}
 }
 
 // snitch cancels a context as soon as a word shows up in the output.
@@ -958,19 +972,22 @@ func TestDemo(t *testing.T) {
 		"hostile_patch": func() bool { started = started || there("patch3"); return started && !there(".") },
 	} {
 		started = false
-		ctx, stop := context.WithCancel(t.Context())
 		var out output
-		if code, _ := run(fuse{ctx, stop, due}, &out, none, "--json"); code != 130 {
+		if code, _ := run(newFuse(due), &out, none, "--json"); code != 130 {
 			t.Errorf("stopped after %s: exit %d", step, code)
 		}
 		oneProblem(t, "stopped after "+step, out.String(), 130, "interrupted", "")
-		stop()
 	}
 
 	if os.Geteuid() != 0 { // root may delete everywhere
 		clean := root
 		root = t.TempDir()
-		ctx := fuse{t.Context(), func() { os.Chmod(root, 0o500) }, func() bool { return there("patch3") }}
+		ctx := newFuse(func() bool {
+			if there("patch3") {
+				os.Chmod(root, 0o500)
+			}
+			return false
+		})
 		var out output
 		code := Main(ctx, Env{Args: []string{"demo", "--json"}, Stdin: strings.NewReader(""), Stdout: &out, Stderr: io.Discard, policyPath: none, demoRoot: root, getenv: func(k string) string { return env[k] }})
 		os.Chmod(root, 0o700)
