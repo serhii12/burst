@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"time"
@@ -132,8 +133,8 @@ func (l lane) hopeless(b lease.Backlog) bool {
 	return l.state != laneUnchecked && (b.Blocked || b.Debt && l.tired())
 }
 
-// tenancy is one account with the lanes that share it. A dead one has no lanes, so none of
-// them can be open.
+// tenancy is one account with the lanes that share it. A dead one keeps only the lanes that a
+// debt has closed, so none of them can be open.
 type tenancy struct {
 	state   accountState
 	err     error // why it is dead
@@ -142,9 +143,10 @@ type tenancy struct {
 	lanes   map[string]lane
 }
 
-// lane returns the state of a profile. A dead account answers for all of its profiles.
+// lane returns the state of a profile. A dead account answers for all of its profiles, but it
+// doesn't hide that an old sandbox may still exist.
 func (t tenancy) lane(profile string) lane {
-	if t.state == accountDead {
+	if _, owes := t.lanes[profile]; t.state == accountDead && !owes {
 		return lane{state: laneDead, err: t.err}
 	}
 	return t.lanes[profile]
@@ -167,7 +169,7 @@ func (t tenancy) after(profile string, ev gateEvent) (next tenancy, cool time.Ti
 			t.strikes++
 		case provider.FaultAuth, provider.FaultFunds:
 			if t.state == accountAlive {
-				t.state, t.err, t.lanes = accountDead, ev.err, nil
+				t.state, t.err, t.lanes = accountDead, ev.err, owing(t.lanes)
 			}
 		}
 	}
@@ -180,6 +182,18 @@ func (t tenancy) after(profile string, ev gateEvent) (next tenancy, cool time.Ti
 		t.lanes = lanes
 	}
 	return t, cool
+}
+
+// owing returns the lanes that an old debt has closed for good, or is about to. Those close
+// with their own refusal, so that the gate can still tell the debt behind it.
+func owing(lanes map[string]lane) map[string]lane {
+	out := map[string]lane{}
+	for profile, l := range lanes {
+		if l.tired() || l.state == laneDead && errors.Is(l.err, errStuck) {
+			out[profile] = lane{state: laneDead, err: l.err}
+		}
+	}
+	return out
 }
 
 // admission is all that this process knows, by account.

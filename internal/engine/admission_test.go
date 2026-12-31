@@ -216,3 +216,37 @@ func TestAGivenUpLaneKeepsItsDebt(t *testing.T) {
 		}
 	})
 }
+
+// TestADeadAccountKeepsTheDebtOfALane: old sandboxes have closed one profile for good. Then
+// the cloud refuses the key of its sibling, which must not hide them from the exit code.
+func TestADeadAccountKeepsTheDebtOfALane(t *testing.T) {
+	for _, kind := range []provider.FaultKind{provider.FaultAuth, provider.FaultFunds} {
+		for _, looked := range []bool{true, false} { // the gate has seen the debt before the key is refused
+			t.Run(fmt.Sprintf("%s/looked=%v", kind, looked), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := providertest.NewFake("a")
+					one, two := profile("one", f), profile("two", f)
+					l := newLab(t, one, two)
+					l.halt(lease.Deleting)
+					l.restart(one, two)
+					g := l.engine.gate
+					for range maxRechecks {
+						g.refuse(t.Context(), one, refusal(provider.FaultCapacity, time.Minute))
+					}
+					if looked {
+						if _, _, err := g.place(t.Context(), []Profile{one}, lease.Lease{Pool: l.pool}, time.Hour); !errors.Is(err, errStuck) {
+							t.Fatalf("%v", err)
+						}
+					}
+					g.report(t.Context(), two, refusal(kind, 0))
+					if res := l.wave(t.Context(), 1, nil); ExitCode(res, false) != ExitDebt || !errors.Is(res[0].Err, errStuck) || f.Calls("create") != 1 {
+						t.Errorf("exit %d: %v", ExitCode(res, false), res[0].Err)
+					}
+					if _, _, err := g.place(t.Context(), []Profile{two}, lease.Lease{Pool: l.pool}, time.Hour); err == nil || errors.Is(err, errStuck) || provider.AsFault(err).Kind != kind {
+						t.Errorf("no debt has closed the sibling: %v", err)
+					}
+				})
+			})
+		}
+	}
+}
