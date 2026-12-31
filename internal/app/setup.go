@@ -219,7 +219,7 @@ type visit struct {
 
 func (v *visit) say(level, name, format string, args ...any) {
 	v.bad = v.bad || level == "fail"
-	c := check{name, level, engine.Printable(fmt.Sprintf(format, args...))}
+	c := check{Name: name, Level: level, Detail: engine.Printable(fmt.Sprintf(format, args...))}
 	if v.a.json {
 		line(v.a, c)
 	} else {

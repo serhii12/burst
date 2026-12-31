@@ -453,13 +453,16 @@ func (a *app) summary(wave string, results []engine.Result, code int) {
 		l := r.Lease
 		debt = debt || r.Debt()
 		if a.json {
-			line(a, resultLine{"result", l.ID, l.Name, l.Profile, l.Outcome, l.Cleanup, l.Exit, l.Verdict, l.PatchSHA, reportDir(l), l.Skipped, l.Detail})
+			line(a, resultLine{
+				Event: "result", Lease: l.ID, Task: l.Name, Profile: l.Profile, Outcome: l.Outcome, Cleanup: l.Cleanup, Exit: l.Exit,
+				Verdict: l.Verdict, Patch: l.PatchSHA, Report: reportDir(l), Skipped: l.Skipped, Detail: l.Detail,
+			})
 			continue
 		}
 		a.errorf("%s", describe(l))
 	}
 	if a.json {
-		line(a, doneLine{"done", wave, code})
+		line(a, doneLine{Event: "done", Wave: wave, Exit: code})
 	} else if debt {
 		a.errorf("a sandbox may still exist and cost money. Run: burst reap")
 	}
