@@ -95,7 +95,7 @@ Two kinds of host need keys:
 
 ## boxd (experimental)
 
-**Nobody has run this Adapter against a live cluster yet.** It passes the same Conformance suite as the others, but only against a simulated cluster. An ordinary `burst` doesn't contain it. Build it in on purpose:
+**Verified live (2026-12-31):** passed `burst doctor`, full `TestLiveConformance/boxd`, and end-to-end `burst run → apply → reap` against `boxd.sh`. An ordinary `burst` doesn't contain it yet. Build it in with:
 
 ```bash
 go install -tags experimental_adapters ./cmd/burst
@@ -124,3 +124,38 @@ go install -tags experimental_adapters ./cmd/burst
 - Set `base_url` in the account for a cluster of your own, such as `"base_url": "https://boxd.example.com"`. The port is 9443 unless you name one. The key only goes to that host and to hosts below it, always over HTTPS and never through a proxy. The certificate must be one that this machine trusts. `burst doctor` compares the clock with your cluster then, never with boxd.sh.
 - An older cluster that doesn't take API keys directly answers with `key_not_direct`.
 - A cluster can leave out whose key it is when `burst` asks for its regions. Then `account_id` must be in the list of orgs that the key sees, also for a cleanup. Else "not found" proves nothing, and the sandbox counts as alive.
+
+## E2B (experimental build)
+
+A normal `burst` doesn't know E2B and answers `provider "e2b" is unknown`. Build your own to try it:
+
+```bash
+go build -tags experimental_adapters -o burst ./cmd/burst
+```
+
+Nobody has run it against the real E2B yet. It was built from the public E2B documents at commit `3b5bddd7` and tested against a simulated cloud.
+
+| | |
+|---|---|
+| Keys | <https://console.e2b.dev/?tab=keys> |
+| Bill and limits | <https://console.e2b.dev/?tab=billing> and <https://console.e2b.dev/?tab=limits> |
+| `account_id` | A name that you choose. Use the same one on every host, because it's part of the proof on each sandbox. `burst` can't compare it with E2B |
+| Mode A and B | One kind of key. It can do everything in the team |
+
+```json
+{ "account": "e2b-main", "max_live": 10, "options": { "template": "burst-base", "egress": ["registry.npmjs.org"], "dns": ["8.8.8.8"] } }
+```
+
+- Keys have no scopes, so a Mode B host could also create sandboxes. Give `burst` a team of its own with a spending limit. That limit is the real cap.
+- **Don't swap the key for one of another team.** E2B then answers "not found" for each old sandbox, and `burst` takes that for the proof that it's deleted.
+- `template` is required to run jobs. It takes the ID or the name of a template. A host that only reaps needs none.
+- Use one fixed template per size (resizable templates are private beta). `burst doctor` checks that the template matches the requested `--size`.
+- The template needs envd 0.12.0 or newer, the user `user` with the home `/home/user`, and `/bin/sh`. Build an old template again to get a new envd.
+- The network is open by default. `"deny_egress": true` closes it. `"egress"` takes domains, `*.domains`, IPv4 addresses and IPv4 ranges.
+- A domain in `egress` also needs `dns`, one to ten IPv4 resolvers matching what the guest queries (e.g. `8.8.8.8`). E2B opens **all** traffic to these addresses, not only DNS. Without the list it would quietly open `8.8.8.8`, so `burst` refuses that.
+- Nothing from outside reaches a sandbox. `burst` checks that, the network and the deadline before each command and each file. This costs one more request each time.
+- E2B deletes a sandbox at its deadline by itself. One that somebody paused in the dashboard goes an hour after the pause.
+- **The Hobby plan ends a sandbox after one hour.** Keep `--ttl` at `55m` or less there. A longer one fails at the first create, not in `burst doctor`, because the key can't read the plan.
+- When the credits run out, a sandbox that runs can still cost money until its deadline.
+- E2B counts only the running sandboxes of a list. If a proxy drops the word that more pages follow, `burst` sees missing running ones and deletes nothing. It can't notice a missing paused one.
+- If E2B doesn't answer a create and shows the new sandbox in its list more than two seconds later, `burst` takes it for never made. It then runs until its deadline or until the next `burst reap` after its expiry.

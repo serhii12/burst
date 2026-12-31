@@ -380,6 +380,12 @@ func timing(from http.Header) http.Header {
 	} else if t, err := http.ParseTime(after); err == nil {
 		kept.Set("Retry-After", t.UTC().Format(http.TimeFormat))
 	}
+	switch strings.ToLower(strings.TrimSpace(from.Get("Should-Retry"))) {
+	case "true":
+		kept.Set("Should-Retry", "true")
+	case "false":
+		kept.Set("Should-Retry", "false")
+	}
 	return kept
 }
 

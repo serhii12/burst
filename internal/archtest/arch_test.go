@@ -49,6 +49,7 @@ func allowed() map[string][]string {
 		"internal/provider/instabox": adapter,
 		"internal/provider/boxd":     adapter,
 		"internal/provider/agent37":  append(slices.Clone(adapter), "internal/provider/execfs"),
+		"internal/provider/e2b":      adapter,
 		testSupport:                  {"internal/provider"},
 		"internal/lease":             {"internal/fsx", "internal/provider"},
 		"internal/guest":             {"internal/provider"},
@@ -58,7 +59,7 @@ func allowed() map[string][]string {
 		"internal/archtest":          {},
 		"internal/app": { // the composition root, and the only place that knows a cloud
 			"internal/engine", "internal/provider/heaven", "internal/provider/boat", "internal/provider/instabox",
-			"internal/provider/agent37", "internal/provider/boxd", "internal/fsx", "internal/httpx", "internal/gitx", "internal/provider",
+			"internal/provider/agent37", "internal/provider/boxd", "internal/provider/e2b", "internal/fsx", "internal/httpx", "internal/gitx", "internal/provider",
 			"internal/lease", "internal/guest", "internal/source", "internal/patch",
 		},
 	}
@@ -917,17 +918,17 @@ type listed struct {
 	XTestGoFiles            []string // of the package "x_test" next to x
 }
 
-// target is one way to build the module.
+// target is one way to build the module. Its tags have spaces between them.
 type target struct{ os, arch, tags string }
 
 // targets returns the platform of this run, every other one that gets a release, and all of
 // them again with each set of tags. One that no file needs costs nothing.
 func targets() []target {
-	out := []target{{runtime.GOOS, runtime.GOARCH, ""}, {"darwin", "arm64", ""}, {"darwin", "amd64", ""}, {"linux", "amd64", ""}, {"linux", "arm64", ""}}
-	plain := slices.Clone(out)
-	for _, tags := range []string{"live", "experimental_adapters", "live experimental_adapters"} {
-		for _, t := range plain {
-			out = append(out, target{t.os, t.arch, tags})
+	platforms := []target{{runtime.GOOS, runtime.GOARCH, ""}, {"darwin", "arm64", ""}, {"darwin", "amd64", ""}, {"linux", "amd64", ""}, {"linux", "arm64", ""}}
+	var out []target
+	for _, tags := range []string{"", "live", "experimental_adapters", "live experimental_adapters"} {
+		for _, p := range platforms {
+			out = append(out, target{p.os, p.arch, tags})
 		}
 	}
 	return out

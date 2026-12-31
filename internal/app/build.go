@@ -23,14 +23,15 @@ import (
 
 // part is what every Adapter needs from its account and profile.
 type part struct {
-	account   provider.AccountKey
-	key       fsx.Secret
-	pacer     *httpx.Pacer
-	agent     string
-	size      provider.Size
-	maxSource int64
-	baseURL   string // of a cluster that somebody runs themselves
-	options   json.RawMessage
+	account    provider.AccountKey
+	key        fsx.Secret
+	pacer      *httpx.Pacer
+	agent      string
+	size       provider.Size
+	maxSource  int64
+	baseURL    string // of a cluster that somebody runs themselves
+	options    json.RawMessage
+	reaperOnly bool // the account has no profile, so nothing is ever created there
 
 	// Tests point an Adapter at a simulated cloud. Production leaves these empty.
 	endpoint, endpoint2 string
@@ -258,7 +259,7 @@ func (c config) reapers(s secrets, agent string, build builder) ([]engine.Profil
 		if ac.Provider == "boat" && strings.HasPrefix(ac.AccountID, "team_") {
 			options = fmt.Sprintf(`{"org":%q}`, ac.AccountID)
 		}
-		p, _, err := build(part{account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: ac.pacer(), agent: agent, options: json.RawMessage(options), baseURL: ac.BaseURL})
+		p, _, err := build(part{account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: ac.pacer(), agent: agent, options: json.RawMessage(options), baseURL: ac.BaseURL, reaperOnly: true})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("account %s: %w", name, err))
 			continue

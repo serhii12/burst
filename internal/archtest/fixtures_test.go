@@ -297,6 +297,7 @@ func TestEveryTargetGetsTypes(t *testing.T) {
 	write("internal/lease/lease.go", "// Package lease is a small example.\npackage lease\n")
 	want := map[string]string{
 		"x_darwin.go": "without a type", "x_linux.go": "without a type", "x_live.go": "without a type", "x_linux_live.go": "without a type",
+		"x_new.go": "without a type", "x_linux_new.go": "without a type", "x_live_new.go": "without a type", "x_linux_live_new.go": "without a type",
 		"x_nocgo.go": "without a type", "x_nocgo_linux.go": "without a type",
 		"x_experimental.go": "without a type", "x_linux_experimental.go": "without a type", "x_live_experimental.go": "without a type", "x_linux_live_experimental.go": "without a type",
 		"x_plan9.go": "no target builds this file", "x_cgo.go": "no target builds this file",
@@ -317,6 +318,18 @@ func TestEveryTargetGetsTypes(t *testing.T) {
 		}
 		if strings.HasPrefix(name, "x_linux_") && strings.HasSuffix(name, "_experimental.go") {
 			tag = strings.Replace(tag, "\n", " && linux\n", 1)
+		}
+		if strings.HasSuffix(name, "_new.go") {
+			tag = "//go:build experimental_adapters\n\n"
+		}
+		if name == "x_linux_new.go" {
+			tag = "//go:build experimental_adapters && linux\n\n"
+		}
+		if name == "x_live_new.go" {
+			tag = "//go:build experimental_adapters && live\n\n"
+		}
+		if name == "x_linux_live_new.go" {
+			tag = "//go:build experimental_adapters && live && linux\n\n"
 		}
 		if strings.HasPrefix(name, "x_nocgo") {
 			tag = "//go:build !cgo\n\n"

@@ -45,7 +45,7 @@ func TestExperimentalGate(t *testing.T) {
 	}
 	want := `provider "aws" is unknown, want heaven, boat, instabox or agent37`
 	if experimentalBuilt {
-		want = `provider "aws" is unknown, want heaven, boat, instabox, agent37 or boxd`
+		want = `provider "aws" is unknown, want heaven, boat, instabox, agent37, boxd or e2b`
 	}
 	unknown := boxdPart(`{}`)
 	unknown.account.Provider = "aws"

@@ -1,0 +1,280 @@
+{
+ "components": {
+  "parameters": {
+   "FilePath": {
+    "in": "query",
+    "name": "path",
+    "required": false,
+    "schema": {
+     "type": "string"
+    }
+   },
+   "Signature": {
+    "in": "query",
+    "name": "signature",
+    "required": false,
+    "schema": {
+     "type": "string"
+    }
+   },
+   "SignatureExpiration": {
+    "in": "query",
+    "name": "signature_expiration",
+    "required": false,
+    "schema": {
+     "type": "integer"
+    }
+   },
+   "User": {
+    "in": "query",
+    "name": "username",
+    "required": false,
+    "schema": {
+     "type": "string"
+    }
+   }
+  },
+  "requestBodies": {
+   "File": {
+    "content": {
+     "application/octet-stream": {
+      "schema": {
+       "format": "binary",
+       "type": "string"
+      }
+     },
+     "multipart/form-data": {
+      "schema": {
+       "properties": {
+        "file": {
+         "format": "binary",
+         "type": "string"
+        }
+       },
+       "type": "object"
+      }
+     }
+    },
+    "required": true
+   }
+  },
+  "responses": {
+   "DownloadSuccess": {
+    "content": {
+     "application/octet-stream": {
+      "schema": {
+       "format": "binary",
+       "type": "string"
+      }
+     }
+    }
+   },
+   "FileNotFound": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   },
+   "InternalServerError": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   },
+   "InvalidPath": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   },
+   "InvalidUser": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   },
+   "NotAcceptable": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   },
+   "NotEnoughDiskSpace": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   },
+   "UploadSuccess": {
+    "content": {
+     "application/json": {
+      "schema": {
+       "items": {
+        "$ref": "#/components/schemas/EntryInfo"
+       },
+       "type": "array"
+      }
+     }
+    }
+   }
+  },
+  "schemas": {
+   "EntryInfo": {
+    "properties": {
+     "metadata": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     },
+     "name": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "type": {
+      "enum": [
+       "file"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "path",
+     "name",
+     "type"
+    ]
+   },
+   "Error": {
+    "properties": {
+     "code": {
+      "type": "integer"
+     },
+     "message": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "message",
+     "code"
+    ]
+   }
+  }
+ },
+ "info": {
+  "title": "envd",
+  "version": "0.1.3",
+  "x-slice": "only the operations burst calls; prose stripped; nullable written as a type",
+  "x-source": "github.com/e2b-dev/E2B@3b5bddd7d9c47439c782a8e32d32eaf6b977c5d4 spec/envd/envd.yaml, fetched 2026-12-31"
+ },
+ "openapi": "3.0.0",
+ "paths": {
+  "/files": {
+   "get": {
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/FilePath"
+     },
+     {
+      "$ref": "#/components/parameters/User"
+     },
+     {
+      "$ref": "#/components/parameters/Signature"
+     },
+     {
+      "$ref": "#/components/parameters/SignatureExpiration"
+     }
+    ],
+    "responses": {
+     "200": {
+      "$ref": "#/components/responses/DownloadSuccess"
+     },
+     "400": {
+      "$ref": "#/components/responses/InvalidPath"
+     },
+     "401": {
+      "$ref": "#/components/responses/InvalidUser"
+     },
+     "404": {
+      "$ref": "#/components/responses/FileNotFound"
+     },
+     "406": {
+      "$ref": "#/components/responses/NotAcceptable"
+     },
+     "500": {
+      "$ref": "#/components/responses/InternalServerError"
+     }
+    },
+    "security": [
+     {
+      "AccessTokenAuth": [
+
+      ]
+     }
+    ]
+   },
+   "post": {
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/FilePath"
+     },
+     {
+      "$ref": "#/components/parameters/User"
+     },
+     {
+      "$ref": "#/components/parameters/Signature"
+     },
+     {
+      "$ref": "#/components/parameters/SignatureExpiration"
+     }
+    ],
+    "requestBody": {
+     "$ref": "#/components/requestBodies/File"
+    },
+    "responses": {
+     "200": {
+      "$ref": "#/components/responses/UploadSuccess"
+     },
+     "400": {
+      "$ref": "#/components/responses/InvalidPath"
+     },
+     "401": {
+      "$ref": "#/components/responses/InvalidUser"
+     },
+     "500": {
+      "$ref": "#/components/responses/InternalServerError"
+     },
+     "507": {
+      "$ref": "#/components/responses/NotEnoughDiskSpace"
+     }
+    },
+    "security": [
+     {
+      "AccessTokenAuth": [
+
+      ]
+     }
+    ]
+   }
+  }
+ }
+}
