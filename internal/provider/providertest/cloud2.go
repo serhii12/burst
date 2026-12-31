@@ -36,7 +36,19 @@ func NewBoat(t testing.TB) *Cloud {
 		if c.LoginsUnknown {
 			delete(out, "holdsCreatorLogins")
 		}
+		rules := node{"mode": "open", "allow": []string{}, "status": "none", "updatedAt": nil, "source": "default"}
+		if asked := obj(vm.body["network"]); asked != nil {
+			rules = node{"mode": "open", "allow": []string{}, "httpsAllow": []string{}, "inboundAllow": []string{}, "status": "enforced", "updatedAt": stamp(vm.born), "source": "sandbox"}
+			maps.Copy(rules, asked)
+		}
+		out["network"] = rules
 		return out
+	}
+	drift := func(view node) node {
+		if c.Drift != nil {
+			c.Drift(view)
+		}
+		return view
 	}
 	id := func(n int) string {
 		return "bx_" + strings.NewReplacer("0", "a", "1", "b").Replace(fmt.Sprintf("%08d", n))
@@ -59,14 +71,14 @@ func NewBoat(t testing.TB) *Cloud {
 	mux.HandleFunc("POST /api/v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		vm := c.create(r.Header.Get("Idempotency-Key"), id, "labels", "/home/user/burst", body)
-		c.reply(w, r, 202, node{"ok": true, "type": "sandbox.created", "status": "provisioning", "ttlSeconds": 1, "sandbox": show(vm, false)})
+		c.reply(w, r, 202, node{"ok": true, "type": "sandbox.created", "status": "provisioning", "ttlSeconds": 1, "sandbox": drift(show(vm, false))})
 	})
 	mux.HandleFunc("GET /api/v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		page, next := c.inPool(strings.TrimPrefix(q.Get("label"), provider.LabelPool+"="), q.Get("cursor"), 2)
 		rows := []node{}
 		for _, vm := range page {
-			rows = append(rows, show(vm, true))
+			rows = append(rows, drift(show(vm, true)))
 		}
 		c.reply(w, r, 200, node{"ok": true, "type": "sandbox.list", "sandboxes": rows, "pageInfo": node{"nextCursor": null(next), "hasMore": next != "", "limit": 100}})
 	})
@@ -76,7 +88,12 @@ func NewBoat(t testing.TB) *Cloud {
 			fail(w, r, 404, "not_found")
 			return
 		}
-		c.reply(w, r, 200, node{"ok": true, "type": "sandbox.info", "sandbox": show(vm, c.booted(vm))})
+		up := c.booted(vm)
+		view := show(vm, up)
+		if rules := obj(view["network"]); up && rules["status"] == "enforced" && c.settling(vm) {
+			rules["status"] = "pending"
+		}
+		c.reply(w, r, 200, node{"ok": true, "type": "sandbox.info", "sandbox": drift(view)})
 	})
 	mux.HandleFunc("DELETE /api/v1/sandboxes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Ascii-Confirm-Delete") != r.PathValue("id") {

@@ -74,6 +74,9 @@ func New(c Config) (*Adapter, error) {
 	if len(c.Egress) > 100 {
 		return nil, errors.New("boat: at most 100 egress entries")
 	}
+	if !distinct(c.Egress) {
+		return nil, errors.New("boat: egress contains an empty or duplicate entry")
+	}
 	if c.DenyEgress && len(c.Egress) > 0 {
 		return nil, errors.New("boat: set either deny_egress or egress")
 	}
@@ -389,6 +392,107 @@ func (a *Adapter) network() *network {
 	return &n
 }
 
+// distinct reports whether each entry of an allow list counts and is there only once.
+func distinct(entries []string) bool {
+	seen := map[string]bool{"": true}
+	for _, e := range entries {
+		if seen[e] {
+			return false
+		}
+		seen[e] = true
+	}
+	return true
+}
+
+// sameEntries compares two allow lists in any order. The cloud publishes no rule about
+// equal spellings, so none is guessed.
+func sameEntries(a, b []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
+}
+
+// text reads a JSON string. encoding/json would take a null for an empty one.
+func text(raw json.RawMessage) (string, bool) {
+	var s *string
+	if json.Unmarshal(raw, &s) != nil || s == nil {
+		return "", false
+	}
+	return *s, true
+}
+
+// entries reads an allow list of a reply. A null in it would pass for an empty text.
+func entries(raw json.RawMessage) ([]string, bool) {
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil || items == nil {
+		return nil, false
+	}
+	out := make([]string, len(items))
+	for i, item := range items {
+		s, ok := text(item)
+		if !ok {
+			return nil, false
+		}
+		out[i] = s
+	}
+	return out, distinct(out)
+}
+
+// checkNetwork compares the rules in a reply with the ones of this profile. pending means that
+// the cloud still works on them. Any code but "" keeps the sandbox from running a job.
+func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) {
+	const unproven, mismatch = "network_unproven", "network_mismatch"
+	var got map[string]json.RawMessage
+	if json.Unmarshal(raw, &got) != nil || got == nil {
+		return false, unproven
+	}
+	switch status, ok := text(got["status"]); {
+	case !ok:
+		return false, unproven
+	case status == "pending":
+		return true, ""
+	case status != "enforced":
+		return false, "network_not_enforced"
+	}
+	if _, ok := text(got["updatedAt"]); !ok && string(got["updatedAt"]) != "null" {
+		return false, unproven
+	}
+	mode, okMode := text(got["mode"])
+	allow, okAllow := entries(got["allow"])
+	if !okMode || !okAllow {
+		return false, unproven
+	}
+	for _, name := range []string{"httpsAllow", "inboundAllow"} { // burst asks for neither
+		var extra []json.RawMessage
+		if raw, sent := got[name]; !sent {
+			continue
+		} else if json.Unmarshal(raw, &extra) != nil || extra == nil {
+			return false, unproven
+		}
+		if len(extra) > 0 {
+			return false, mismatch
+		}
+	}
+	inbound := ""
+	if raw, sent := got["inbound"]; sent {
+		if inbound, _ = text(raw); inbound != "open" && inbound != "boat-only" {
+			return false, unproven
+		}
+	}
+	want := a.network()
+	fits := want.Inbound == "" || inbound == want.Inbound
+	switch want.Mode {
+	case "allow":
+		fits = fits && mode == "allow" && sameEntries(allow, want.Allow)
+	case "deny":
+		fits = fits && mode == "deny" && len(allow) == 0
+	default: // only the way in is closed, so the way out is as the cloud likes it
+		fits = fits && (mode == "open" || mode == "deny") && len(allow) == 0
+	}
+	if !fits {
+		return false, mismatch
+	}
+	return false, ""
+}
+
 // createRequest has no field for an environment, a variable, a count, a script
 // or a prompt. The isolation flags have no omitempty, so they are always sent.
 type createRequest struct {
@@ -411,12 +515,25 @@ type sandbox struct {
 	Labels       map[string]string `json:"labels"`
 	Created      time.Time         `json:"createdAt"`
 	ArchiveAfter time.Time         `json:"archiveAfter"`
-	HoldsLogins  *bool             `json:"holdsCreatorLogins"` // nil: the reply didn't say
 	Health       string            `json:"health"`
 }
 
 type single struct {
-	Sandbox sandbox `json:"sandbox"`
+	Sandbox json.RawMessage `json:"sandbox"`
+}
+
+// decode also returns the fields by their exact names. encoding/json ignores the case of a
+// name, and a proof of the isolation must not.
+func (r single) decode(op string) (sandbox, map[string]json.RawMessage, error) {
+	var s sandbox
+	var fields map[string]json.RawMessage
+	if len(r.Sandbox) == 0 {
+		return s, nil, nil
+	}
+	if errors.Join(json.Unmarshal(r.Sandbox, &s), json.Unmarshal(r.Sandbox, &fields)) != nil {
+		return s, fields, &provider.Fault{Provider: name, Op: op, Code: "bad_reply"}
+	}
+	return s, fields, nil
 }
 
 func (s sandbox) phase() provider.Phase {
@@ -433,21 +550,37 @@ func (s sandbox) phase() provider.Phase {
 	return provider.PhaseUnknown
 }
 
-func (a *Adapter) observe(s sandbox, ref provider.Ref) (provider.Observation, error) {
+func (a *Adapter) observe(s sandbox, ref provider.Ref) provider.Observation {
 	ref.ID, ref.WorkDir = s.ID, workDir
 	obs := provider.Observation{Ref: ref, Phase: s.phase(), Owner: provider.OwnerFromLabels(a.c.Account, s.Labels), Created: s.Created, Cutoff: s.ArchiveAfter, Reason: provider.SafeCode(s.State)}
 	if obs.Unhealthy = s.degraded(); obs.Unhealthy {
 		obs.Reason = "degraded"
 	}
-	if obs.Phase != provider.PhaseReady || s.HoldsLogins != nil && !*s.HoldsLogins {
-		return obs, nil
-	}
+	return obs
+}
+
+// refuse keeps a sandbox without its isolation from running a job. It still tells whose it is,
+// so that the caller can delete it.
+func refuse(obs provider.Observation, code, why string) (provider.Observation, error) {
 	obs.Phase = provider.PhaseUnknown
-	f := &provider.Fault{Kind: provider.FaultIsolation, Effect: provider.EffectAccepted, Provider: name, Op: "inspect", Code: "holds_creator_logins", Err: errors.New("the sandbox holds your personal logins")}
-	if s.HoldsLogins == nil {
-		f.Code, f.Err = "isolation_unproven", errors.New("the cloud doesn't say whether the sandbox holds your personal logins")
+	return obs, &provider.Fault{Kind: provider.FaultIsolation, Effect: provider.EffectAccepted, Provider: name, Op: "inspect", Code: code, Err: errors.New(why)}
+}
+
+// withoutLogins wants the word of the cloud that a ready sandbox holds no personal logins.
+func withoutLogins(obs provider.Observation, fields map[string]json.RawMessage) (provider.Observation, error) {
+	switch raw := string(fields["holdsCreatorLogins"]); {
+	case obs.Phase != provider.PhaseReady || raw == "false":
+		return obs, nil
+	case raw == "true":
+		return refuse(obs, "holds_creator_logins", "the sandbox holds your personal logins")
 	}
-	return obs, f
+	return refuse(obs, "isolation_unproven", "the cloud doesn't say whether the sandbox holds your personal logins")
+}
+
+// awaitsNetwork is what a caller does while nothing proves the network rules: ask again.
+func awaitsNetwork(obs provider.Observation) provider.Observation {
+	obs.Phase, obs.Reason = provider.PhasePending, "network_pending"
+	return obs
 }
 
 // degraded means that the agent of the cloud inside the sandbox is dead. No
@@ -472,12 +605,20 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 		Header: http.Header{"Idempotency-Key": {fmt.Sprintf("%s-%d", s.Owner.Lease, s.Attempt)}},
 	}, "sandbox.created")
 	if err != nil {
-		return provider.Observation{Ref: provider.Ref{ID: out.Sandbox.ID}}, err
+		return provider.Observation{}, err
 	}
-	if out.Sandbox.ID == "" {
+	made, fields, err := out.decode("create")
+	if err != nil {
+		return provider.Observation{Ref: provider.Ref{ID: made.ID}}, err
+	}
+	if made.ID == "" {
 		return provider.Observation{}, &provider.Fault{Provider: name, Op: "create", Err: errors.New("the reply has no sandbox ID")}
 	}
-	return a.observe(out.Sandbox, provider.Ref{})
+	obs, err := withoutLogins(a.observe(made, provider.Ref{}), fields)
+	if err == nil && obs.Phase == provider.PhaseReady && a.network() != nil {
+		return awaitsNetwork(obs), nil // this reply may leave the rules out, so only an Inspect proves them
+	}
+	return obs, err
 }
 
 type deletion struct {
@@ -508,11 +649,25 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 		}
 		return provider.Observation{Ref: ref, Phase: provider.PhaseGone}, nil
 	}
+	seen, fields, err := out.decode("inspect")
+	if err != nil {
+		return provider.Observation{Ref: ref}, err
+	}
 	if ref.DeleteOp != "" {
-		ref.ID = out.Sandbox.ID
+		ref.ID = seen.ID
 		return provider.Observation{Ref: ref, Phase: provider.PhaseFailed}, &provider.Fault{Effect: provider.EffectAccepted, Provider: name, Op: "delete", Code: "operation_forgotten", Err: errors.New("the delete operation is gone, but the sandbox isn't")}
 	}
-	return a.observe(out.Sandbox, ref)
+	obs, err := withoutLogins(a.observe(seen, ref), fields)
+	if err != nil || obs.Phase != provider.PhaseReady || a.network() == nil {
+		return obs, err
+	}
+	switch pending, code := a.checkNetwork(fields["network"]); {
+	case pending:
+		return awaitsNetwork(obs), nil
+	case code != "":
+		return refuse(obs, code, "the cloud doesn't confirm the network rules of this profile")
+	}
+	return obs, nil
 }
 
 // observe reads the state of the deletion ref.DeleteOp, and refuses any other operation. A

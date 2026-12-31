@@ -46,6 +46,7 @@ type Cloud struct {
 	InboundClosed bool           // Boat: no signed links
 	HoldsLogins   bool           // Boat: the isolation flag failed
 	LoginsUnknown bool           // Boat: the reply leaves the isolation flag out
+	NetPolls      int            // Boat: so many looks at a ready sandbox find its network rules pending
 	DeleteStatus  string         // Boat: every deletion stays in this state
 	FailCreates   int            // InstaBox: so many create operations fail for lack of capacity
 	Limits        map[string]any // Boat: overrides of GET /limits
@@ -56,6 +57,8 @@ type Cloud struct {
 	Tier          string
 	AutoTopUp     any
 	NoMountPath   bool
+	// Drift changes the view of a Boat sandbox or an InstaBox machine before each reply.
+	Drift func(view map[string]any)
 
 	api  *Spec
 	name string
@@ -77,6 +80,7 @@ type simVM struct {
 	body   node
 	guest  *ShellGuest
 	polls  int
+	looks  int    // at the ready sandbox
 	state  string // vendor state, "" while it follows the polls
 	born   time.Time
 }
@@ -239,6 +243,15 @@ func (c *Cloud) drop(id string) {
 		vm.guest.Destroy()
 		delete(c.vms, id)
 	}
+}
+
+// settling counts one more look at a ready sandbox and reports whether its network rules
+// are still pending.
+func (c *Cloud) settling(vm *simVM) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	vm.looks++
+	return vm.looks <= c.NetPolls
 }
 
 // booted advances the boot of vm and reports whether it is up.
