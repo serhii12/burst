@@ -43,7 +43,7 @@ func TestRoute404IsNoProof(t *testing.T) {
 }
 
 func TestUnproven404StaysRetryable(t *testing.T) {
-	for _, code := range []string{"NOT_FOUND", "SANDBOX_NOT_FOUND", "WORKLOAD_PLANE_ELSEWHERE", "GONE"} {
+	for _, code := range []string{"NOT_FOUND", "SANDBOX_NOT_FOUND", "WORKLOAD_PLANE_ELSEWHERE", "GONE", "IDEMPOTENCY_KEY_REUSED"} {
 		same(t, code, controlFault("inspect", status(404, envelope(code, "DAYTONA_API"))), provider.FaultRetryable, unsure, "unproven_404")
 	}
 	for _, op := range []string{"create", "list", "preflight"} {
@@ -53,7 +53,28 @@ func TestUnproven404StaysRetryable(t *testing.T) {
 
 func TestRetiredRouteIsNoProof(t *testing.T) {
 	for _, op := range []string{"inspect", "delete", "create", "list"} {
-		same(t, op, controlFault(op, status(410, envelope("GONE", "DAYTONA_API"))), provider.FaultConfig, unsure, "route_retired")
+		for _, code := range []string{"GONE", "IDEMPOTENCY_KEY_REUSED"} {
+			same(t, op+" "+code, controlFault(op, status(410, envelope(code, "DAYTONA_API"))), provider.FaultConfig, unsure, "route_retired")
+		}
+	}
+	// The key belongs to an earlier create, so this one may still have made a sandbox.
+	same(t, "a reused key", controlFault("create", status(404, envelope("IDEMPOTENCY_KEY_REUSED", "DAYTONA_API"))), provider.FaultConfig, unsure, "idempotency_key_reused")
+}
+
+// TestOnlyWholeCodesAreKnown: two known codes with a space between them are no known code.
+func TestOnlyWholeCodesAreKnown(t *testing.T) {
+	for _, code := range []string{"UNAUTHORIZED FORBIDDEN", "NOT_FOUND IMAGE_NOT_FOUND", " CONFLICT", "CONFLICT ", "conflict", "CONFLICT\x00", "", " "} {
+		if got := (refusal{code: code}).word(); got != "other_refusal" {
+			t.Errorf("%q passes as %q", code, got)
+		}
+	}
+	same(t, "a pair", controlFault("create", status(400, envelope("BAD_REQUEST CREATE_TTL_OUT_OF_RANGE", "DAYTONA_API"))), provider.FaultConfig, sure, "other_refusal")
+	known := refusal{code: "IDEMPOTENCY_KEY_REUSED"}
+	if got := known.word(); got != "idempotency_key_reused" {
+		t.Errorf("%q", got)
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = known.word() }); n != 0 {
+		t.Errorf("%v allocations for a known code", n)
 	}
 }
 
@@ -150,8 +171,11 @@ func TestToolbox404IsNeverGone(t *testing.T) {
 		{"put", 400, "INVALID_FILE_PATH", daemon, provider.FaultTerminal, unsure, "invalid_file_path"},
 		{"put", 409, "ATOMIC_UPLOAD_UNSUPPORTED", daemon, provider.FaultTerminal, unsure, "atomic_upload_unsupported"},
 		{"exec", 409, "CURSOR_EXPIRED", daemon, provider.FaultTerminal, unsure, "cursor_expired"},
-		{"exec", 410, "SESSION_ENDED", daemon, provider.FaultTerminal, unsure, "other_refusal"},
-		{"exec", 410, "GONE", api, provider.FaultTerminal, unsure, "other_refusal"},
+		{"exec", 410, "SESSION_ENDED", daemon, provider.FaultConfig, unsure, "route_retired"},
+		{"exec", 410, "GONE", api, provider.FaultConfig, unsure, "route_retired"},
+		{"put", 410, "SANDBOX_NOT_RUNNING", proxy, provider.FaultConfig, unsure, "route_retired"},
+		{"get", 410, "FILE_NOT_FOUND", daemon, provider.FaultConfig, sure, "route_retired"},
+		{"exec", 404, "SANDBOX_NOT_RUNNING", proxy, provider.FaultRetryable, unsure, "unproven_404"},
 		{"exec", 409, "SANDBOX_NOT_RUNNING", proxy, provider.FaultInactive, unsure, "sandbox_not_running"},
 		{"get", 409, "SANDBOX_START_FAILED", proxy, provider.FaultInactive, sure, "sandbox_start_failed"},
 		{"exec", 409, "SANDBOX_NOT_RUNNING", daemon, provider.FaultTerminal, unsure, "sandbox_not_running"},

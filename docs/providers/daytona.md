@@ -73,11 +73,11 @@ A Mode B host needs a key with `read:sandboxes` and `delete:sandboxes`, and no p
 
 | Option | Meaning |
 |---|---|
-| `image` | Required to run jobs. The ID or the name of an image with Git |
+| `image` | Required to run jobs. The `img_...` ID of an image with Git, or a name with its digest such as `ghcr.io/you/burst-git@sha256:...`. `burst` refuses a name or a tag alone, because it can mean another image tomorrow |
 | `region` | A region ID such as `us`. Without it, Daytona uses the default of the project |
 | `network` | `"deny-all"` (the default) or `"allow-all"` |
-| `allow_domains` | Hosts that stay open, such as `registry.npmjs.org` or `*.example.com` |
-| `passthrough_domains` | Entries of `allow_domains` whose TLS Daytona does not open |
+| `allow_domains` | Hosts that stay open, such as `registry.npmjs.org`. Name each host, because `burst` refuses `*.example.com` and letters that are not ASCII |
+| `passthrough_domains` | Entries of `allow_domains` whose TLS Daytona does not open. At least one entry of `allow_domains` must stay out of this list |
 | `allow_cidrs` | IPv4 ranges that stay open. Needs `allow_domains`, which can be `[]` |
 | `allow_uncapped_billing` | `true` says that you have checked the wallet yourself. `burst` runs no job without it |
 
@@ -85,7 +85,7 @@ A Mode B host needs a key with `read:sandboxes` and `delete:sandboxes`, and no p
 
 - The network is closed by default, so `pnpm install` fails until you add its registry to `allow_domains`.
 - Daytona opens the TLS of each host in `allow_domains` and signs it with its own certificate. A tool with its own list of certificates fails. Put such a host into `passthrough_domains` too.
-- Keep the clock of your machine right. When it is more than 2 minutes ahead, the deadline of each sandbox looks too early, and no job starts. `burst doctor` compares the clock.
+- Keep the clock of your machine right. When it is more than 2 minutes ahead, the deadline of each sandbox looks too early, and no job starts. When it is behind, even by a second, a token of Daytona looks longer than the 5 minutes that it may have, and no job starts either. `burst doctor` compares the clock.
 - One source can have 32 MiB. A higher `max_source_bytes` has no effect.
 - A budget of the project is no hard cap. Daytona checks it late and has a grace period. `burst doctor` shows it when the key has `read:spending`.
 - `burst` refuses a sandbox that is a fork or an import, or that has an open port. A reaper shows an alert for a copy and does not delete it.
@@ -109,6 +109,8 @@ These points come from documents and a simulator. `burst` stops or keeps the lea
 | How an open network reads back, as `null` or as rules | Accepts both |
 | A closed network reads back with `"allow_domains": []` | Refuses the sandbox when it says `null` |
 | `port_map` is empty for a sandbox without open ports | Refuses the sandbox when it is not empty or is missing |
+| `idle_timeout_at` is `null` for a sandbox without an idle timer | Refuses the sandbox when the field is missing |
+| The network policy always has `desired`, `applied`, `error`, `allow_domains` and `passthrough_domains` | Refuses the sandbox when one is missing |
 | A background process lives on after its command, also for more than 11 minutes | Reports the job as lost when it is gone |
 | Uploads of up to 32 MiB arrive in one piece | Compares the size after each upload |
 | Daytona deletes a sandbox soon after its deadline, in any state | Needs the [reaper](../../README.md#clean-up-with-the-reaper) as for each provider |

@@ -62,7 +62,27 @@ func (r record) at(name string) json.RawMessage {
 	return nil
 }
 
-// A null counts as missing, also where the field may be.
+// A cloud can leave a field out, send a null or send a value, and has takes the last two.
+func (r record) has(name string) bool { return r.at(name) != nil }
+
+func (r record) null(name string) bool { return string(r.at(name)) == "null" }
+
+func (r record) present(names ...string) {
+	for _, name := range names {
+		if !r.has(name) {
+			r.refuse()
+		}
+	}
+}
+
+// filled is for fields that burst reads only to see that the reply is the documented one.
+func filled[T any](r record, names ...string) {
+	for _, name := range names {
+		need[T](r, name)
+	}
+}
+
+// For maybe and either a null counts as missing.
 func maybe[T any](r record, name string) *T {
 	raw := r.at(name)
 	if raw == nil {
@@ -89,6 +109,63 @@ func either[T any](r record, name string) (v T) {
 		return *got
 	}
 	return v
+}
+
+// An instant keeps a date apart from none, because the first second of the year 1 is a date too.
+type instant struct {
+	at  time.Time
+	set bool
+}
+
+func (r record) when(name string) instant {
+	text := maybe[string](r, name)
+	if text == nil {
+		return instant{}
+	}
+	at, ok := rfc3339(*text)
+	if !ok {
+		r.refuse()
+		return instant{}
+	}
+	return instant{at: at, set: true}
+}
+
+func (r record) whenever(name string) instant {
+	at := r.when(name)
+	if !at.set {
+		r.refuse()
+	}
+	return at
+}
+
+// Package time takes "T1:00:00Z", "00,5Z" and "+24:00" for RFC 3339, also in JSON.
+func rfc3339(s string) (time.Time, bool) {
+	const day = "0000-00-00T00:00:00"
+	digit := func(c byte) bool { return c >= '0' && c <= '9' }
+	like := func(s, form string) bool {
+		for i := range len(form) {
+			if form[i] == '0' && !digit(s[i]) || form[i] != '0' && form[i] != s[i] {
+				return false
+			}
+		}
+		return true
+	}
+	if len(s) <= len(day) || !like(s, day) {
+		return time.Time{}, false
+	}
+	zone := s[len(day):]
+	if zone[0] == '.' {
+		rest := strings.TrimLeft(zone[1:], "0123456789")
+		if len(rest) == len(zone)-1 {
+			return time.Time{}, false
+		}
+		zone = rest
+	}
+	if zone != "Z" && (len(zone) != 6 || !like(zone, "+00:00") && !like(zone, "-00:00") || zone[1:3] > "23" || zone[4:] > "59") {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(time.RFC3339, s)
+	return at, err == nil
 }
 
 func (r record) inner(name string) (record, bool) {
@@ -195,31 +272,47 @@ type machine struct {
 	id, status, cause string
 	version           int64 // -1 when the reply has none
 	labels            map[string]string
-	created           time.Time
-	startBy           time.Time
-	deleted           time.Time
+	created           instant
+	startBy           instant
+	deleted           instant
 	ephemeral         bool
 	origin            string // what it is a copy of
-	ports             int    // -1 when the reply has none
+	ports             int
 	toolbox           string
 	life              lifecycle
 }
 
 type lifecycle struct {
 	action string
-	end    time.Time
-	idle   bool
+	end    instant
+	idle   bool // also when the reply doesn't say that no idle timer runs
+}
+
+func (r record) lifecycle(name string) lifecycle {
+	life, ok := r.inner(name)
+	if !ok {
+		return lifecycle{}
+	}
+	filled[bool](life, "wake_on_request")
+	life.when("idle_timeout_at")
+	idle := maybe[int32](life, "idle_expiry_seconds")
+	off := life.null("idle_timeout_at") && (life.null("idle_expiry_seconds") || idle != nil && *idle == -1)
+	return lifecycle{action: either[string](life, "on_timeout"), end: life.when("timeout_at"), idle: !off}
 }
 
 func (r record) machine() machine {
 	m := machine{
 		id: need[string](r, "id"), status: need[string](r, "status"), cause: either[string](r, "error"), version: -1,
-		labels: r.labels(), created: either[time.Time](r, "created_at"), startBy: either[time.Time](r, "create_timeout_at"),
-		deleted: either[time.Time](r, "deleted_at"), toolbox: either[string](r, "toolbox_proxy_url"),
-		ports: -1,
+		labels: r.labels(), created: r.when("created_at"), startBy: r.when("create_timeout_at"), deleted: r.when("deleted_at"),
+		toolbox: either[string](r, "toolbox_proxy_url"), ports: len(r.rows("port_map")), life: r.lifecycle("lifecycle_policy"),
 	}
-	if open := maybe[[]json.RawMessage](r, "port_map"); open != nil {
-		m.ports = len(*open)
+	filled[string](r, "name", "region_id")
+	filled[float64](r, "cpu", "cores_max")
+	filled[int32](r, "memory_mib", "disk_mib")
+	switch need[string](r, "class") {
+	case "linux", "windows", "gpu", "macos":
+	default:
+		r.refuse()
 	}
 	if m.status == "" {
 		r.refuse()
@@ -235,11 +328,6 @@ func (r record) machine() machine {
 		m.origin = "forked_sandbox"
 	} else if _, ok := r.inner("imported_from"); ok {
 		m.origin = "imported_sandbox"
-	}
-	if life, ok := r.inner("lifecycle_policy"); ok {
-		idle := maybe[int64](life, "idle_expiry_seconds")
-		armed := idle != nil && *idle != -1 || !either[time.Time](life, "idle_timeout_at").IsZero()
-		m.life = lifecycle{action: either[string](life, "on_timeout"), end: either[time.Time](life, "timeout_at"), idle: armed}
 	}
 	return m
 }

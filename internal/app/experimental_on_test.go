@@ -392,11 +392,13 @@ func TestDaytonaProfiles(t *testing.T) {
 		return part{account: provider.AccountKey{Provider: "daytona", AccountID: providertest.ProjectID}, options: []byte(options)}
 	}
 	for options, want := range map[string]string{
-		`{"image":"i"}`: "", `{"image":"i","region":"us","network":"deny-all","allow_domains":["a.example"],"passthrough_domains":["a.example"],"allow_cidrs":["10.0.0.0/8"],"allow_uncapped_billing":true,"guest_user":"burst","wait_docker":true}`: "",
-		`{"image":"i","network":"allow-all"}`: "", `{"image":"i","allow_domains":[],"allow_cidrs":["10.0.0.0/8"]}`: "",
-		`{}`: "image is missing", ``: "image is missing", `{"image":"i","network":"allow-all","allow_domains":["a.example"]}`: "takes no allow list", `{"image":"i","allow_cidrs":["10.0.0.0/8"]}`: "DNS stays open",
-		`{"image":"i","network":"deny-all","network":"allow-all"}`: "twice", `{"image":"i","network":"deny-all","Network":"allow-all"}`: "twice", `{"image":"i"} {}`: "follows the JSON",
-		`{"image":"i","env":{}}`: "unknown field", `{"image":"i","secrets":[]}`: "unknown field", `{"image":"i","persistent":true}`: "unknown field", `{"image":"i","ports":[]}`: "unknown field", `{"image":"i","kvm":true}`: "unknown field", `{"image":"i","endpoint":"x"}`: "unknown field",
+		`{"image":"img_1"}`: "", `{"image":"img_1","region":"us","network":"deny-all","allow_domains":["a.example","b.example"],"passthrough_domains":["a.example"],"allow_cidrs":["10.0.0.0/8"],"allow_uncapped_billing":true,"guest_user":"burst","wait_docker":true}`: "",
+		`{"image":"img_1","network":"allow-all"}`: "", `{"image":"img_1","allow_domains":[],"allow_cidrs":["10.0.0.0/8"]}`: "",
+		`{"image":"img_1","allow_domains":["a.example"],"passthrough_domains":["A.example"]}`: "leave out at least one", `{"image":"img_1","allow_domains":["*.a.example"]}`: "no domain", `{"image":"img_1","allow_domains":["\u212a.example"]}`: "no domain",
+		`{"image":"latest"}`: "digest", `{"image":"ubuntu:24.04"}`: "digest", `{"image":"ubuntu@sha256:` + strings.Repeat("0a", 32) + `"}`: "",
+		`{}`: "image is missing", ``: "image is missing", `{"image":"img_1","network":"allow-all","allow_domains":["a.example"]}`: "takes no allow list", `{"image":"img_1","allow_cidrs":["10.0.0.0/8"]}`: "DNS stays open",
+		`{"image":"img_1","network":"deny-all","network":"allow-all"}`: "twice", `{"image":"img_1","network":"deny-all","Network":"allow-all"}`: "twice", `{"image":"img_1"} {}`: "follows the JSON",
+		`{"image":"img_1","env":{}}`: "unknown field", `{"image":"img_1","secrets":[]}`: "unknown field", `{"image":"img_1","persistent":true}`: "unknown field", `{"image":"img_1","ports":[]}`: "unknown field", `{"image":"img_1","kvm":true}`: "unknown field", `{"image":"img_1","endpoint":"x"}`: "unknown field",
 	} {
 		p, guest, err := buildProvider(daytona(options))
 		if want == "" {
@@ -506,7 +508,7 @@ func TestDaytonaDoctor(t *testing.T) {
 	}
 	sim.Hook = nil
 	h.edit(func(c map[string]any) {
-		object(t, c, "profiles", "daytona")["options"] = map[string]any{"image": "i"}
+		object(t, c, "profiles", "daytona")["options"] = map[string]any{"image": "img_1"}
 	})
 	if code, out, _ = h.run("doctor"); code != 1 || !strings.Contains(out, "allow_uncapped_billing") {
 		t.Errorf("no word about the bill: %d\n%s", code, out)
@@ -598,7 +600,7 @@ func TestTheDaytonaGuideGivesAGoodConfig(t *testing.T) {
 		t.Fatalf("%d configs in the guide", len(fences))
 	}
 	h, part := newHost(t), map[string]any{}
-	if err := json.Unmarshal([]byte("{"+strings.Replace(fences[0][1], "YOUR_PROJECT_ID", providertest.ProjectID, 1)+"}"), &part); err != nil {
+	if err := json.Unmarshal([]byte("{"+strings.NewReplacer("YOUR_PROJECT_ID", providertest.ProjectID, "img_...", providertest.DaytonaImage).Replace(fences[0][1])+"}"), &part); err != nil {
 		t.Fatal(err)
 	}
 	h.edit(func(c map[string]any) { maps.Copy(c, part) })
@@ -634,7 +636,7 @@ func (c *smallDaytona) RoundTrip(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body))}, nil
 	}
 	row := func(status string) string {
-		return `{"id":"sbx_1","status":"` + status + `","version":3,"port_map":[],"deleted_at":"2000-01-01T00:00:00Z","cursor":"c","labels":` + c.labels + `}`
+		return `{"id":"sbx_1","name":"n","class":"linux","cpu":1,"cores_max":1,"memory_mib":4096,"disk_mib":10240,"region_id":"us","status":"` + status + `","version":3,"port_map":[],"deleted_at":"2000-01-01T00:00:00Z","cursor":"c","labels":` + c.labels + `}`
 	}
 	status := "deleted"
 	if c.deletes == 0 {
@@ -642,9 +644,10 @@ func (c *smallDaytona) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /api-keys/current":
-		return reply(200, `{"project_id":"`+providertest.ProjectID+`","project_permissions":["read:sandboxes","write:sandboxes","delete:sandboxes","read:limits"],"sync_to_v0":false,"context":{"org_id":"`+providertest.DaytonaOrg+`"}}`)
+		return reply(200, `{"id":"k","name":"n","created_at":"2000-01-01T00:00:00Z","project_id":"`+providertest.ProjectID+`","project_permissions":["read:sandboxes","write:sandboxes","delete:sandboxes","read:limits"],"sync_to_v0":false,"context":{"project_name":"p","org_name":"o","org_id":"`+providertest.DaytonaOrg+`"}}`)
 	case "GET /orgs/" + providertest.DaytonaOrg + "/limits":
-		return reply(200, `{"sandbox_timeout":{"max_seconds":86400},"sandboxes":{"concurrent":{"limit":null,"usage":0}}}`)
+		return reply(200, strings.ReplaceAll(`{"sandbox_timeout":{"max_seconds":86400,"ceiling_seconds":86400},"sandboxes":{"concurrent":NONE,"total":NONE,"windows_concurrent":NONE,"persistent":NONE,"queued":NONE},"gpus":{"concurrent":NONE},"image_builds":{"concurrent":NONE},
+"storage":{"volumes":NONE,"images":NONE,"snapshots":NONE},"secrets_per_project":NONE,"api_keys_per_project":NONE,"api_keys_per_organization":NONE}`, "NONE", `{"limit":null,"usage":0}`))
 	case "POST /sandboxes":
 		var q struct {
 			Labels json.RawMessage `json:"labels"`
@@ -680,7 +683,7 @@ func TestDaytonaCreateWithoutAnAnswer(t *testing.T) {
 		t.Run(about, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c := &smallDaytona{t: t, lag: tt.lag}
-				a, err := daytona.New(daytona.Config{Account: provider.AccountKey{Provider: "daytona", AccountID: providertest.ProjectID}, Key: func() string { return "k" }, Transport: c, Image: "i", AllowUncapped: true})
+				a, err := daytona.New(daytona.Config{Account: provider.AccountKey{Provider: "daytona", AccountID: providertest.ProjectID}, Key: func() string { return "k" }, Transport: c, Image: "img_1", AllowUncapped: true})
 				if err != nil {
 					t.Fatal(err)
 				}

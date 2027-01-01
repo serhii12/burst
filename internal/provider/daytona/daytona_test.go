@@ -96,32 +96,54 @@ func command(script string) provider.Command {
 
 func TestConfig(t *testing.T) {
 	good := Config{Account: account(), Key: func() string { return "k" }, Image: "img_1"}
+	digest := strings.Repeat("0123456789abcdef", 4)
 	for about, tt := range map[string]struct {
 		change func(*Config)
 		want   string
 	}{
-		"plain":               {func(*Config) {}, ""},
-		"no key":              {func(c *Config) { c.Key = nil }, "key is missing"},
-		"another cloud":       {func(c *Config) { c.Account.Provider = "e2b" }, "account"},
-		"a name as account":   {func(c *Config) { c.Account.AccountID = "burst" }, "ID of the project"},
-		"capitals in the ID":  {func(c *Config) { c.Account.AccountID = "0B6C5C43-7A52-4C1F-9A42-3F0C3D7F2A11" }, "lower case"},
-		"no image":            {func(c *Config) { c.Image = "" }, "image is missing"},
-		"no image, a reaper":  {func(c *Config) { c.Image, c.ReaperOnly = "", true }, ""},
-		"two images":          {func(c *Config) { c.Image = "a b" }, "image"},
-		"a path as region":    {func(c *Config) { c.Region = "../us" }, "region"},
-		"a region":            {func(c *Config) { c.Region = "us" }, ""},
-		"open":                {func(c *Config) { c.Network = "allow-all" }, ""},
-		"closed with a list":  {func(c *Config) { c.Network, c.Domains = "deny-all", []string{"a.example"} }, ""},
-		"half open":           {func(c *Config) { c.Network = "allow" }, "network"},
-		"open with a list":    {func(c *Config) { c.Network, c.Domains = "allow-all", []string{"a.example"} }, "takes no allow list"},
-		"ranges, open DNS":    {func(c *Config) { c.CIDRs = []string{"10.0.0.0/8"} }, "DNS stays open"},
-		"ranges, closed DNS":  {func(c *Config) { c.CIDRs, c.Domains = []string{"10.0.0.0/8"}, []string{} }, ""},
-		"host bits":           {func(c *Config) { c.CIDRs, c.Domains = []string{"10.0.0.1/8"}, []string{} }, "no IPv4 range"},
-		"an address":          {func(c *Config) { c.CIDRs, c.Domains = []string{"10.0.0.1"}, []string{} }, "no IPv4 range"},
-		"IPv6":                {func(c *Config) { c.CIDRs, c.Domains = []string{"fd00::/8"}, []string{} }, "no IPv4 range"},
-		"all of IPv4":         {func(c *Config) { c.CIDRs, c.Domains = []string{"0.0.0.0/0"}, []string{} }, "no IPv4 range"},
-		"one label":           {func(c *Config) { c.Domains = []string{"localhost"} }, "no domain"},
-		"all domains":         {func(c *Config) { c.Domains = []string{"*"} }, "no domain"},
+		"plain":                {func(*Config) {}, ""},
+		"no key":               {func(c *Config) { c.Key = nil }, "key is missing"},
+		"another cloud":        {func(c *Config) { c.Account.Provider = "e2b" }, "account"},
+		"a name as account":    {func(c *Config) { c.Account.AccountID = "burst" }, "ID of the project"},
+		"capitals in the ID":   {func(c *Config) { c.Account.AccountID = "0B6C5C43-7A52-4C1F-9A42-3F0C3D7F2A11" }, "lower case"},
+		"no image":             {func(c *Config) { c.Image = "" }, "image is missing"},
+		"no image, a reaper":   {func(c *Config) { c.Image, c.ReaperOnly = "", true }, ""},
+		"two images":           {func(c *Config) { c.Image = "a b" }, "image"},
+		"a name as image":      {func(c *Config) { c.Image = "latest" }, "digest"},
+		"a tag as image":       {func(c *Config) { c.Image = "ubuntu:24.04" }, "digest"},
+		"no ID after img_":     {func(c *Config) { c.Image = "img_" }, "digest"},
+		"dots after img_":      {func(c *Config) { c.Image = "img_..." }, "digest"},
+		"no ASCII in an ID":    {func(c *Config) { c.Image = "img_\u212a1" }, "digest"},
+		"a digest":             {func(c *Config) { c.Image = "ghcr.io/me/burst-git@sha256:" + digest }, ""},
+		"a registry, a port":   {func(c *Config) { c.Image = "localhost:5000/burst_git@sha256:" + digest }, ""},
+		"a digest, no name":    {func(c *Config) { c.Image = "@sha256:" + digest }, "digest"},
+		"a tag and a digest":   {func(c *Config) { c.Image = "ubuntu:24.04@sha256:" + digest }, "digest"},
+		"a short digest":       {func(c *Config) { c.Image = "ubuntu@sha256:" + digest[1:] }, "digest"},
+		"capitals in a digest": {func(c *Config) { c.Image = "ubuntu@sha256:" + strings.ToUpper(digest) }, "digest"},
+		"another hash":         {func(c *Config) { c.Image = "ubuntu@sha512:" + digest }, "digest"},
+		"a reaper with a tag":  {func(c *Config) { c.Image, c.ReaperOnly = "latest", true }, "digest"},
+		"a path as region":     {func(c *Config) { c.Region = "../us" }, "region"},
+		"a region":             {func(c *Config) { c.Region = "us" }, ""},
+		"open":                 {func(c *Config) { c.Network = "allow-all" }, ""},
+		"closed with a list":   {func(c *Config) { c.Network, c.Domains = "deny-all", []string{"a.example"} }, ""},
+		"half open":            {func(c *Config) { c.Network = "allow" }, "network"},
+		"open with a list":     {func(c *Config) { c.Network, c.Domains = "allow-all", []string{"a.example"} }, "takes no allow list"},
+		"ranges, open DNS":     {func(c *Config) { c.CIDRs = []string{"10.0.0.0/8"} }, "DNS stays open"},
+		"ranges, closed DNS":   {func(c *Config) { c.CIDRs, c.Domains = []string{"10.0.0.0/8"}, []string{} }, ""},
+		"host bits":            {func(c *Config) { c.CIDRs, c.Domains = []string{"10.0.0.1/8"}, []string{} }, "no IPv4 range"},
+		"an address":           {func(c *Config) { c.CIDRs, c.Domains = []string{"10.0.0.1"}, []string{} }, "no IPv4 range"},
+		"IPv6":                 {func(c *Config) { c.CIDRs, c.Domains = []string{"fd00::/8"}, []string{} }, "no IPv4 range"},
+		"all of IPv4":          {func(c *Config) { c.CIDRs, c.Domains = []string{"0.0.0.0/0"}, []string{} }, "no IPv4 range"},
+		"one label":            {func(c *Config) { c.Domains = []string{"localhost"} }, "no domain"},
+		"all domains":          {func(c *Config) { c.Domains = []string{"*"} }, "no domain"},
+		"a star":               {func(c *Config) { c.Domains = []string{"*.example.com"} }, "no domain"},
+		"a Kelvin sign":        {func(c *Config) { c.Domains = []string{"\u212a.example"} }, "no domain"},
+		"a long s":             {func(c *Config) { c.Domains = []string{"\u017f.example"} }, "no domain"},
+		"all passthrough": {func(c *Config) {
+			c.Domains, c.Passthrough = []string{"a.example", "B.example."}, []string{"b.example", "A.example"}
+		}, "leave out at least one"},
+		"one, and it passes":  {func(c *Config) { c.Domains, c.Passthrough = []string{"a.example", "A.example"}, []string{"a.example"} }, "leave out at least one"},
+		"some passthrough":    {func(c *Config) { c.Domains, c.Passthrough = []string{"a.example", "b.example"}, []string{"b.example"} }, ""},
 		"an odd star":         {func(c *Config) { c.Domains = []string{"a.*.example"} }, "no domain"},
 		"two dots":            {func(c *Config) { c.Domains = []string{"a.example.."} }, "no domain"},
 		"no ASCII":            {func(c *Config) { c.Domains = []string{"ä.example"} }, "no domain"},
@@ -140,9 +162,9 @@ func TestConfig(t *testing.T) {
 			t.Errorf("%s: %v, want %q", about, err, tt.want)
 		}
 	}
-	good.Domains, good.Passthrough, good.MaxSourceBytes = []string{"A.Example.", "a.example", "*.B.example"}, []string{"a.EXAMPLE"}, 1<<40
+	good.Domains, good.Passthrough, good.MaxSourceBytes = []string{"A.Example.", "a.example", "b.B.example"}, []string{"a.EXAMPLE"}, 1<<40
 	a, err := New(good)
-	if err != nil || !slices.Equal(a.rules.Domains, []string{"a.example", "*.b.example"}) || !slices.Equal(a.rules.Passthrough, []string{"a.example"}) {
+	if err != nil || !slices.Equal(a.rules.Domains, []string{"a.example", "b.b.example"}) || !slices.Equal(a.rules.Passthrough, []string{"a.example"}) {
 		t.Fatalf("%+v %v", a, err)
 	}
 	if tr := a.Traits(); tr.MaxSourceBytes != 32<<20 || tr.Backstop != provider.BackstopHardDelete || tr.MaxTTL != 23*time.Hour+50*time.Minute || tr.RunsAsRoot || tr.Posture != provider.PostureStrict || a.c.ControlURL != "https://api.daytona.com" || a.c.ToolboxURL != "https://api.daytona.com/toolbox" {
@@ -225,6 +247,10 @@ func TestV0SyncedKeyRejected(t *testing.T) {
 		"imported":            {func(k map[string]any) { k["imported_from"] = "v0" }, provider.FaultConfig, "synced_to_v0"},
 		"revoked":             {func(k map[string]any) { k["revoked_at"] = "2026-12-31T00:00:00Z" }, provider.FaultAuth, "api_key_expired"},
 		"expired":             {func(k map[string]any) { k["expires_at"] = "2026-12-31T00:00:00Z" }, provider.FaultAuth, "api_key_expired"},
+		"revoked in year 1":   {func(k map[string]any) { k["revoked_at"] = "0001-01-01T00:00:00Z" }, provider.FaultAuth, "api_key_expired"},
+		"expired in year 1":   {func(k map[string]any) { k["expires_at"] = "0001-01-01T00:00:00Z" }, provider.FaultAuth, "api_key_expired"},
+		"an odd revocation":   {func(k map[string]any) { k["revoked_at"] = "2026-12-31T1:00:00Z" }, provider.FaultTerminal, "incomplete_reply"},
+		"an odd expiry":       {func(k map[string]any) { k["expires_at"] = "2099-12-31T10:00:00+24:00" }, provider.FaultTerminal, "incomplete_reply"},
 		"no delete":           {func(k map[string]any) { k["project_permissions"] = []string{"read:sandboxes"} }, provider.FaultAuth, "permission_missing"},
 		"no org":              {func(k map[string]any) { delete(k, "context") }, provider.FaultTerminal, "incomplete_reply"},
 		"an odd org":          {func(k map[string]any) { k["context"] = map[string]any{"org_id": "../x"} }, provider.FaultTerminal, "incomplete_reply"},
@@ -236,8 +262,111 @@ func TestV0SyncedKeyRejected(t *testing.T) {
 		_, err := adapter(t, c, nil).Inspect(t.Context(), provider.Ref{ID: "sbx_1"})
 		same(t, about, provider.AsFault(err), tt.kind, sure, tt.code)
 	}
+	for _, field := range []string{"id", "name", "created_at", "project_permissions", "context", "context project_name", "context org_name", "context org_id"} {
+		for _, gone := range []bool{true, false} {
+			c.KeyInfo = func(k map[string]any) {
+				of, name := k, field
+				if _, below, nested := strings.Cut(field, " "); nested {
+					of, name = inner(t, k, "context"), below
+				}
+				if of[name] = false; gone {
+					delete(of, name)
+				}
+			}
+			_, err := adapter(t, c, nil).Inspect(t.Context(), provider.Ref{ID: "sbx_1"})
+			same(t, fmt.Sprintf("%s, gone %v", field, gone), provider.AsFault(err), provider.FaultTerminal, sure, "incomplete_reply")
+		}
+	}
 	if n := len(c.Requests("", "/sandboxes")); n != 0 {
 		t.Errorf("%d requests with a key that is refused", n)
+	}
+}
+
+// TestAWeakKeyIsNeverKept: a create looks only at the limits that it knows already.
+func TestAWeakKeyIsNeverKept(t *testing.T) {
+	c := providertest.NewDaytona(t, false)
+	weak := func(k map[string]any) { k["project_permissions"] = []string{"read:sandboxes", "delete:sandboxes"} }
+	a := adapter(t, c, nil)
+	c.KeyInfo = weak
+	_, err := a.Preflight(t.Context())
+	same(t, "a weak key", provider.AsFault(err), provider.FaultAuth, sure, "permission_missing")
+	c.KeyInfo = nil
+	if _, err := a.Preflight(t.Context()); err != nil {
+		t.Errorf("the key has its grants now: %v", err)
+	}
+	ref, _ := started(t, a)
+	says(c, "/sandboxes/"+ref.ID, 401, envelope("UNAUTHORIZED", "DAYTONA_API"))
+	a.Inspect(t.Context(), ref)
+	c.Hook, c.KeyInfo = nil, weak
+	_, err = a.Create(t.Context(), spec(t))
+	same(t, "a create with known limits", provider.AsFault(err), provider.FaultAuth, sure, "permission_missing")
+	if n := len(c.Requests("POST", "/sandboxes")); n != 1 {
+		t.Errorf("%d creates", n)
+	}
+	for _, missing := range []string{"write:sandboxes", "read:limits"} {
+		c.KeyInfo = func(k map[string]any) {
+			k["project_permissions"] = slices.DeleteFunc([]string{"read:sandboxes", "delete:sandboxes", "write:sandboxes", "read:limits"}, func(g string) bool { return g == missing })
+		}
+		_, err := adapter(t, c, nil).Inspect(t.Context(), ref)
+		same(t, "without "+missing, provider.AsFault(err), provider.FaultAuth, sure, "permission_missing")
+		if _, err := adapter(t, c, func(c *Config) { c.ReaperOnly = true }).Inspect(t.Context(), ref); err != nil {
+			t.Errorf("a reaper without %s: %v", missing, err)
+		}
+	}
+}
+
+func TestARefusedKeyIsForgotten(t *testing.T) {
+	c := providertest.NewDaytona(t, false)
+	a := adapter(t, c, nil)
+	ref, _ := started(t, a)
+	asked := func() int { return len(c.Requests("GET", "/api-keys/current")) }
+	for _, tt := range []struct {
+		status int
+		body   string
+	}{
+		{403, envelope("FEATURE_NOT_ENABLED", "DAYTONA_API")}, {403, envelope("FORBIDDEN", "DAYTONA_API")}, {403, `{}`}, {401, `<html>`}, {401, envelope("UNAUTHORIZED", "SOMEBODY")}, {403, `{"code":"A","code":"B"}`},
+	} {
+		before := asked()
+		says(c, "/sandboxes/"+ref.ID, tt.status, tt.body)
+		if _, err := a.Inspect(t.Context(), ref); err == nil || asked() != before {
+			t.Errorf("HTTP %d %s: %v, %d checks", tt.status, tt.body, err, asked()-before)
+		}
+		c.Hook = nil
+		if _, err := a.Inspect(t.Context(), ref); err != nil || asked() != before+1 {
+			t.Errorf("after HTTP %d %s: %v, %d checks of the key, want one", tt.status, tt.body, err, asked()-before)
+		}
+	}
+}
+
+// TestOneKeyForEachCall: the key file can change at any time, and a call that has begun keeps its key.
+func TestOneKeyForEachCall(t *testing.T) {
+	c := providertest.NewDaytona(t, false)
+	var reads atomic.Int64
+	a := adapter(t, c, func(c *Config) {
+		c.Key = func() string { reads.Add(1); return providertest.Key }
+	})
+	ref := admitted(t, a)
+	ref.WorkDir = c.WorkDir(ref.ID)
+	c.ProcessPolls = 2
+	exec := func() error { _, err := a.Exec(t.Context(), ref, command("true")); return err }
+	for _, tt := range []struct {
+		about string
+		call  func() error
+	}{
+		{"a command that is asked about", exec},
+		{"an upload", func() error { return a.Put(t.Context(), ref, ref.WorkDir+"/a", strings.NewReader("x"), 1) }},
+		{"a download", func() error { _, err := a.Get(t.Context(), ref, ref.WorkDir+"/a", &strings.Builder{}, 1); return err }},
+		{"a look", func() error { _, err := a.Inspect(t.Context(), ref); return err }},
+	} {
+		reads.Store(0)
+		if err := tt.call(); err != nil || reads.Load() != 1 {
+			t.Errorf("%s: %v, %d looks at the key", tt.about, err, reads.Load())
+		}
+	}
+	says(c, "/processes", 404, envelope("NOT_FOUND", "DAYTONA_API"))
+	reads.Store(0)
+	if err := exec(); err == nil || reads.Load() != 1 {
+		t.Errorf("a 404 that the control plane explains: %v, %d looks at the key", err, reads.Load())
 	}
 }
 
@@ -253,7 +382,7 @@ func TestKeySnapshotConsistentAcrossBindAndCall(t *testing.T) {
 		}
 		return answer(404, envelope("NOT_FOUND", "DAYTONA_API")), nil
 	})
-	a, err := New(Config{Account: account(), Image: "i", Transport: wire, Key: func() string { return fmt.Sprintf("key-%d", turn.Load()) }})
+	a, err := New(Config{Account: account(), Image: "img_1", Transport: wire, Key: func() string { return fmt.Sprintf("key-%d", turn.Load()) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +410,7 @@ func TestManyCallsShareOneBinding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
 		binds := 0
-		a, err := New(Config{Account: account(), Image: "i", Key: func() string { return "k" }, Transport: wire(func(r *http.Request) (*http.Response, error) {
+		a, err := New(Config{Account: account(), Image: "img_1", Key: func() string { return "k" }, Transport: wire(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path != "/api-keys/current" {
 				return answer(404, envelope("NOT_FOUND", "DAYTONA_API")), nil
 			}
@@ -375,11 +504,33 @@ func TestPreflight(t *testing.T) {
 		t.Errorf("a budget is no cap: %+v %v", info, err)
 	}
 	for _, field := range []string{"exceeded_at", "stop_at"} {
-		c.Budget = map[string]any{field: "2027-01-01T00:00:00Z"}
-		_, err = a.Preflight(t.Context())
-		same(t, field, provider.AsFault(err), provider.FaultFunds, sure, "project_budget_exceeded")
+		for _, at := range []string{"2027-01-01T00:00:00Z", "0001-01-01T00:00:00Z"} {
+			c.Budget = map[string]any{field: at, "monthly_limit_cents": 1000, "spent_cents": 1234}
+			info, err = a.Preflight(t.Context())
+			same(t, field+" "+at, provider.AsFault(err), provider.FaultFunds, sure, "project_budget_exceeded")
+			if !slices.Contains(info.Balance, "$12.34 of $10.00 spent this month") {
+				t.Errorf("%s: the bill is missing: %q", field, info.Balance)
+			}
+		}
+	}
+	for text, budget := range map[string]map[string]any{"$0.07 spent this month": {"spent_cents": 7}, "a limit of $10.00 a month": {"monthly_limit_cents": 1000}, "-$1.05 of $10.00 spent this month": {"spent_cents": -105, "monthly_limit_cents": 1000}} {
+		c.Budget = budget
+		if info, err = a.Preflight(t.Context()); err != nil || !slices.Contains(info.Balance, text) {
+			t.Errorf("%v: %q %v", budget, info.Balance, err)
+		}
 	}
 	c.Budget = nil
+	const budget = `{"monthly_limit_cents":null,"period_start_date":null,"created_at":null,"updated_at":null`
+	for _, body := range []string{
+		budget + `,"stop_at":"2027-01-01T00:00:00Z","stop_at":null}`, budget + `,"Stop_At":"2027-01-01T00:00:00Z"}`, budget + `,"stop_at":"soon"}`, budget + `,"exceeded_at":"2027-01-01T1:00:00Z"}`, budget + `,"spent_cents":"7"}`,
+		strings.Replace(budget, `"monthly_limit_cents":null,`, ``, 1) + `}`, strings.Replace(budget, `,"updated_at":null`, ``, 1) + `}`, budget, `{}`, `[]`, `null`, ``,
+	} {
+		says(c, "/usage/budget", 200, body)
+		info, err = a.Preflight(t.Context())
+		if f := provider.AsFault(err); f == nil || f.Kind != provider.FaultTerminal || f.Outage() || slices.Contains(info.Warnings, "the budget of the project can't be read") {
+			t.Errorf("%s: %+v %v", body, info.Warnings, err)
+		}
+	}
 	says(c, "/usage/budget", 502, envelope("BAD_GATEWAY", "DAYTONA_API"))
 	if info, err = a.Preflight(t.Context()); err != nil || !slices.Contains(info.Warnings, "the budget of the project can't be read") {
 		t.Errorf("%+v %v", info, err)
@@ -390,18 +541,31 @@ func TestPreflight(t *testing.T) {
 	if info, err = a.Preflight(t.Context()); err != nil || !strings.Contains(strings.Join(info.Warnings, "\n"), "use --ttl 58m0s or less") {
 		t.Errorf("%+v %v", info, err)
 	}
+	const none = `{"limit":null,"usage":0}`
+	const others = `"total":` + none + `,"windows_concurrent":` + none + `,"persistent":` + none + `,"queued":` + none
+	limits := func(timeout, live, more string) string {
+		return `{"sandbox_timeout":` + timeout + `,"sandboxes":{"concurrent":` + live + `,` + others + `}` + more + `,"gpus":{"concurrent":` + none + `},"image_builds":{"concurrent":` + none + `},"storage":{"volumes":` + none + `,"images":` + none + `,"snapshots":` + none + `},"secrets_per_project":` + none + `,"api_keys_per_project":` + none + `,"api_keys_per_organization":` + none + `}`
+	}
+	const day, full = `{"max_seconds":86400,"ceiling_seconds":86400}`, `{"limit":1,"usage":1}`
 	for body, kind := range map[string]provider.FaultKind{
-		`{"sandbox_timeout":{"max_seconds":86400},"sandboxes":{"concurrent":{"limit":1,"usage":1}},"sandbox_resources":{"max_cores":2,"max_memory_mib":8192}}`:                      provider.FaultConfig,
-		`{"sandbox_timeout":{"max_seconds":86400},"sandboxes":{"concurrent":{"limit":1,"usage":1}},"sandbox_resources":{"max_cores":8,"max_memory_mib":65536,"max_disk_mib":1024}}`: provider.FaultConfig,
-		`{"sandbox_timeout":{},"sandboxes":{"concurrent":{"limit":1,"usage":1}}}`:                                                                                                   provider.FaultTerminal,
-		`{"sandbox_timeout":{"max_seconds":null},"sandboxes":{"concurrent":{"limit":1,"usage":1}}}`:                                                                                 provider.FaultTerminal,
-		`{"sandbox_timeout":{"max_seconds":0},"sandboxes":{"concurrent":{"limit":1,"usage":1}}}`:                                                                                    provider.FaultTerminal,
-		`{"sandbox_timeout":{"max_seconds":86400}}`: provider.FaultTerminal,
+		limits(day, full, `,"sandbox_resources":{"max_cores":2,"max_memory_mib":8192}`):                      provider.FaultConfig,
+		limits(day, full, `,"sandbox_resources":{"max_cores":8,"max_memory_mib":65536,"max_disk_mib":1024}`): provider.FaultConfig,
+		limits(`{"ceiling_seconds":86400}`, full, ``):                                                        provider.FaultTerminal,
+		limits(`{"max_seconds":null,"ceiling_seconds":86400}`, full, ``):                                     provider.FaultTerminal,
+		limits(`{"max_seconds":0,"ceiling_seconds":86400}`, full, ``):                                        provider.FaultTerminal,
+		limits(`{"max_seconds":86400}`, full, ``):                                                            provider.FaultTerminal,
+		limits(day, `{"usage":1}`, ``):                                                                       provider.FaultTerminal,
+		strings.Replace(limits(day, full, ``), `"gpus"`, `"tpus"`, 1):                                        provider.FaultTerminal,
+		`{"sandbox_timeout":` + day + `}`:                                                                    provider.FaultTerminal,
 	} {
 		says(c, "/limits", 200, body)
 		if _, err := a.Preflight(t.Context()); provider.AsFault(err) == nil || provider.AsFault(err).Kind != kind || provider.AsFault(err).Effect != sure {
 			t.Errorf("%s: %v", body, err)
 		}
+	}
+	says(c, "/limits", 200, limits(day, full, ``))
+	if _, err := a.Preflight(t.Context()); err != nil {
+		t.Errorf("limits without those of one sandbox: %v", err)
 	}
 	c.Hook = nil
 	c.KeyInfo = func(k map[string]any) {
@@ -423,7 +587,7 @@ func TestNothingOfTheKeyIsShown(t *testing.T) {
 	if _, err := a.Exec(t.Context(), ref, command("true")); err != nil {
 		t.Fatal(err)
 	}
-	adm, _ := a.admission(ref.ID)
+	adm, _ := a.approved(ref.ID, 0, 0)
 	minted := token{reveal: func() string { return "minted_" + ref.ID }}
 	raw, err := json.Marshal(struct{ T token }{minted})
 	if err != nil {

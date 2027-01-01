@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/serhii12/burst/internal/httpx"
 	"github.com/serhii12/burst/internal/provider"
 	"github.com/serhii12/burst/internal/provider/providertest"
 )
@@ -113,7 +116,11 @@ func TestTokenNeverOnControlPath(t *testing.T) {
 	c := providertest.NewDaytona(t, false)
 	a := adapter(t, c, nil)
 	ref := admitted(t, a)
-	g, err := a.guest(t.Context(), "exec", ref, false)
+	begun, err := a.begin(t.Context(), "exec", ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := begun.guest(t.Context(), time.Time{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,14 +189,33 @@ func TestWiderTokenIsRefused(t *testing.T) {
 		"no expiry":           {func(m map[string]any) { delete(m, "expires_at") }, "bad_token"},
 		"expired":             {func(m map[string]any) { m["expires_at"] = in(-time.Second) }, "bad_token_expiry"},
 		"a day":               {func(m map[string]any) { m["expires_at"] = in(24 * time.Hour) }, "bad_token_expiry"},
+		"fifty seconds more":  {func(m map[string]any) { m["expires_at"] = in(350 * time.Second) }, "bad_token_expiry"},
+		"three seconds more":  {func(m map[string]any) { m["expires_at"] = in(303 * time.Second) }, "bad_token_expiry"},
+		"an odd date":         {func(m map[string]any) { m["expires_at"] = strings.Replace(in(time.Minute), "Z", "+24:00", 1) }, "bad_token"},
+		"the project key":     {func(m map[string]any) { m["access_token"] = providertest.Key }, "key_as_token"},
 	} {
 		c.Minted = tt.change
 		_, err := a.Exec(t.Context(), ref, command("true"))
 		same(t, about, provider.AsFault(err), provider.FaultIsolation, provider.EffectAccepted, tt.code)
-		if strings.Contains(err.Error(), "minted_") {
+		if err == nil || strings.Contains(err.Error(), "minted_") || strings.Contains(err.Error(), providertest.Key) {
 			t.Errorf("%s: %v", about, err)
 		}
 	}
+	// A token for a shorter time than five minutes was asked for.
+	c.Minted = func(m map[string]any) { m["expires_at"] = in(200 * time.Second) }
+	short := ref
+	short.NotAfter = time.Now().Add(90 * time.Second)
+	_, err := a.Exec(t.Context(), short, command("true"))
+	same(t, "longer than asked", provider.AsFault(err), provider.FaultIsolation, provider.EffectAccepted, "bad_token_expiry")
+	c.Minted = nil
+	// The cloud has made a token, whatever its reply looks like.
+	const token = `{"access_token":"minted_1","token_type":"Bearer","expires_at":"2027-01-01T10:00:00Z","operations":["toolbox:exec","toolbox:fs"],"ports":[]`
+	for _, body := range []string{token + `,"ports":null}`, token + `,"Ports":[]}`, token, token + `,"x":"\ud800"}`, `[]`, `null`, `"x"`, `<html>`, ``} {
+		says(c, "/access-token", 201, body)
+		_, err := a.Exec(t.Context(), ref, command("true"))
+		same(t, body, provider.AsFault(err), provider.FaultIsolation, provider.EffectAccepted, "bad_token")
+	}
+	c.Hook = nil
 	if n := len(c.Requests("", "/toolbox")); n != 0 {
 		t.Errorf("%d requests with a token that is refused", n)
 	}
@@ -263,6 +289,62 @@ func TestColdCollectBlockedAfterIsolationFault(t *testing.T) {
 	}
 	for op, err := range calls(adapter(t, c, func(c *Config) { c.ReaperOnly = true })) {
 		same(t, "a reaper, "+op, provider.AsFault(err), provider.FaultConfig, sure, "")
+	}
+}
+
+// TestAnEvictionStopsWhatIsUnderWay: another look finds a flaw while the token is being made. A good look
+// after that one doesn't bring the call back, because nobody knows what happened in between.
+func TestAnEvictionStopsWhatIsUnderWay(t *testing.T) {
+	for about, tt := range map[string]struct {
+		at         string
+		warm, anew bool
+	}{
+		"during the token": {"/access-token", false, false}, "during the policy": {"/network-policy", false, false}, "a token that is there": {"/network-policy", true, false}, "admitted anew": {"/access-token", false, true},
+	} {
+		t.Run(about, func(t *testing.T) {
+			c := providertest.NewDaytona(t, false)
+			var a *Adapter
+			var ref provider.Ref
+			armed := false
+			a = adapter(t, c, func(cfg *Config) {
+				cfg.Transport = &providertest.FaultyTransport{Base: c.Transport, After: func(_ int, r *http.Request) error {
+					if !armed || !strings.HasSuffix(r.URL.Path, tt.at) {
+						return nil
+					}
+					armed, c.PolicyStatus = false, "failed"
+					_, err := a.Inspect(t.Context(), ref)
+					same(t, "the other look", provider.AsFault(err), provider.FaultIsolation, provider.EffectAccepted, "policy_failed")
+					if c.PolicyStatus = ""; tt.anew {
+						if obs, err := a.Inspect(t.Context(), ref); err != nil || obs.Phase != provider.PhaseReady {
+							t.Errorf("%+v %v", obs, err)
+						}
+					}
+					return nil
+				}}
+			})
+			ref = admitted(t, a)
+			if tt.warm {
+				if _, err := a.Exec(t.Context(), ref, command("true")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := len(c.Requests("", "/toolbox"))
+			armed = true
+			var err error
+			if tt.warm { // only an upload reads the policy for a token that is still good
+				err = a.Put(t.Context(), ref, "/work/burst/a", strings.NewReader("x"), 1)
+			} else {
+				_, err = a.Exec(t.Context(), ref, command("true"))
+			}
+			same(t, about, provider.AsFault(err), provider.FaultIsolation, sure, "approval_revoked")
+			if n := len(c.Requests("", "/toolbox")) - before; n != 0 || armed {
+				t.Errorf("%d requests to the toolbox", n)
+			}
+			_, err = a.Exec(t.Context(), ref, command("true"))
+			if tt.anew != (err == nil) {
+				t.Errorf("the next command: %v", err)
+			}
+		})
 	}
 }
 
@@ -374,6 +456,35 @@ func TestTheProxySaysWhatTheSandboxDoes(t *testing.T) {
 	}
 }
 
+// TestARefusedTokenIsForgotten: the status alone says it, also next to a text that nobody can read.
+func TestARefusedTokenIsForgotten(t *testing.T) {
+	c := providertest.NewDaytona(t, false)
+	a := adapter(t, c, nil)
+	ref := admitted(t, a)
+	if _, err := a.Exec(t.Context(), ref, command("true")); err != nil {
+		t.Fatal(err)
+	}
+	tokens := func() int { return len(c.Requests("POST", "/access-token")) }
+	for _, status := range []int{401, 403} {
+		for _, body := range []string{`{}`, `<html>`, ``, `{"code":"A","code":"B"}`, envelope("UNAUTHORIZED", "SOMEBODY"), envelope("FORBIDDEN", "DAYTONA_PROXY")} {
+			for op, call := range map[string]func() error{
+				"/processes":      func() error { _, err := a.Exec(t.Context(), ref, command("true")); return err },
+				"/files/download": func() error { _, err := a.Get(t.Context(), ref, "/work/burst/a", &bytes.Buffer{}, 1); return err },
+			} {
+				before := tokens()
+				says(c, op, status, body)
+				if err := call(); err == nil || tokens() != before {
+					t.Errorf("%s, HTTP %d %s: %v", op, status, body, err)
+				}
+				c.Hook = nil
+				if _, err := a.Exec(t.Context(), ref, command("true")); err != nil || tokens() != before+1 {
+					t.Errorf("after %s, HTTP %d %s: %v, %d tokens, want a new one", op, status, body, err, tokens()-before)
+				}
+			}
+		}
+	}
+}
+
 func TestExecRefusesBadCommands(t *testing.T) {
 	c := providertest.NewDaytona(t, false)
 	a := adapter(t, c, nil)
@@ -417,6 +528,15 @@ func TestTruncatedLogIsAFault(t *testing.T) {
 		"no tag":                 func(p map[string]any) { delete(p, "tag") },
 		"no ID":                  func(p map[string]any) { p["id"] = "" },
 		"a path as ID":           func(p map[string]any) { p["id"] = "../x" },
+		"no kind":                func(p map[string]any) { delete(p, "kind") },
+		"no directory":           func(p map[string]any) { delete(p, "cwd") },
+		"no stdin":               func(p map[string]any) { delete(p, "stdin") },
+		"no word about the logs": func(p map[string]any) { delete(p, "keepLogs") },
+		"no birthday":            func(p map[string]any) { delete(p, "createdAt") },
+		"a number as kind":       func(p map[string]any) { p["kind"] = 1 },
+		"a null as directory":    func(p map[string]any) { p["cwd"] = nil },
+		"logs that are none":     func(p map[string]any) { p["logs"] = false },
+		"a list of logs":         func(p map[string]any) { p["logs"] = []any{} },
 	} {
 		c.Finished = change
 		refused(about, "wrong_process", provider.FaultTerminal)
@@ -439,13 +559,47 @@ func TestTruncatedLogIsAFault(t *testing.T) {
 		"loose bits":           {func(p map[string]any) { p["frames"] = []any{frame("stdout", "YR==")} }, "bad_log"},
 		"no padding":           {func(p map[string]any) { p["frames"] = []any{frame("stdout", "YQ")} }, "bad_log"},
 		"a frame without data": {func(p map[string]any) { p["frames"] = []any{map[string]any{"cursor": "c1", "channel": "stdout"}} }, "bad_log"},
-		"a null":               {func(p map[string]any) { p["frames"] = nil }, "bad_log"},
-		"no end":               {func(p map[string]any) { delete(p, "eof") }, "bad_log"},
-		"no next":              {func(p map[string]any) { p["nextCursor"], p["eof"] = "", false }, "bad_log"},
-		"a circle":             {func(p map[string]any) { p["nextCursor"], p["eof"] = "same", false }, "bad_log"},
+		"a frame without time": {func(p map[string]any) {
+			p["frames"] = []any{map[string]any{"cursor": "c1", "channel": "stdout", "data": "YQ=="}}
+		}, "bad_log"},
+		"a date as time": {func(p map[string]any) {
+			p["frames"] = []any{map[string]any{"cursor": "c1", "channel": "stdout", "data": "YQ==", "timestamp": "2027-01-01T10:00:00Z"}}
+		}, "bad_log"},
+		"a frame without place": {func(p map[string]any) {
+			p["frames"] = []any{map[string]any{"cursor": "", "channel": "stdout", "data": "YQ==", "timestamp": 1}}
+		}, "bad_log"},
+		"a frame twice": {func(p map[string]any) { p["frames"] = []any{frame("stdout", "YQ=="), frame("stdout", "YQ==")} }, "bad_log"},
+		"a null":        {func(p map[string]any) { p["frames"] = nil }, "bad_log"},
+		"no end":        {func(p map[string]any) { delete(p, "eof") }, "bad_log"},
+		"no next":       {func(p map[string]any) { p["nextCursor"], p["eof"] = "", false }, "bad_log"},
+		"a circle":      {func(p map[string]any) { p["nextCursor"], p["eof"] = "same", false }, "bad_log"},
 	} {
 		c.LogPage = tt.change
 		refused(about, tt.code, provider.FaultTerminal)
+	}
+	// The second page brings a frame of the first one, or leads back into it.
+	c.FrameSize, c.FramesPerPage = 1, 2
+	for about, change := range map[string]func(p, frame map[string]any){
+		"an old frame":  func(_, f map[string]any) { f["cursor"] = "c1" },
+		"the way back":  func(p, _ map[string]any) { p["nextCursor"] = "c1" },
+		"no way on":     func(p, _ map[string]any) { p["nextCursor"] = "c2" },
+		"back, and out": func(p, _ map[string]any) { p["nextCursor"], p["eof"] = "c2", true },
+	} {
+		pages := 0
+		c.LogPage = func(p map[string]any) {
+			if pages++; pages != 2 {
+				return
+			}
+			raw, _ := json.Marshal(p["frames"])
+			var frames []map[string]any
+			if err := json.Unmarshal(raw, &frames); err != nil || len(frames) == 0 {
+				t.Errorf("no frames: %v", err)
+				return
+			}
+			change(p, frames[0])
+			p["frames"] = frames
+		}
+		refused(about, "bad_log", provider.FaultTerminal)
 	}
 	c.LogPage = nil
 	providertest.RefusesLongOutput(t, a, ref, func(stdout string) {
@@ -476,6 +630,51 @@ func TestOutputIsWhole(t *testing.T) {
 	}
 }
 
+// TestStderrKeepsNoFrame: only the end of stderr is wanted, and a slice of a frame would hold all of it.
+func TestStderrKeepsNoFrame(t *testing.T) {
+	c := providertest.NewDaytona(t, false)
+	a := adapter(t, c, nil)
+	ref := admitted(t, a)
+	stderr := func(data string) map[string]any {
+		return map[string]any{"channel": "stderr", "timestamp": 1, "data": base64.StdEncoding.EncodeToString([]byte(data))}
+	}
+	large := strings.Repeat("e", 11<<20) + "END"
+	many := []any{}
+	for i := range 100 {
+		f := stderr(strings.Repeat(string(rune('a'+i%26)), 1000))
+		f["cursor"] = fmt.Sprintf("m%d", i)
+		many = append(many, f)
+	}
+	one := stderr(large)
+	one["cursor"] = "m"
+	for about, tt := range map[string]struct {
+		frames []any
+		end    string
+	}{"one large frame": {[]any{one}, "eEND"}, "a large one, then small ones": {append([]any{one}, many...), strings.Repeat("v", 1000)}, "small ones": {many, strings.Repeat("v", 1000)}} {
+		c.LogPage = func(p map[string]any) { p["frames"], p["nextCursor"] = tt.frames, "end" }
+		res, err := a.Exec(t.Context(), ref, command("true"))
+		if err != nil || len(res.Stderr) != provider.MaxStderr || !bytes.HasSuffix(res.Stderr, []byte(tt.end)) {
+			t.Errorf("%s: %d bytes, %v", about, len(res.Stderr), err)
+		}
+		if n := cap(res.Stderr); n > 4*provider.MaxStderr {
+			t.Errorf("%s: room for %d bytes", about, n)
+		}
+		heap := func() int64 {
+			var m runtime.MemStats
+			runtime.GC()
+			runtime.GC()
+			runtime.ReadMemStats(&m)
+			return int64(m.HeapAlloc)
+		}
+		with := heap()
+		runtime.KeepAlive(res.Stderr)
+		res = provider.ExecResult{}
+		if held := with - heap(); held > 1<<20 {
+			t.Errorf("%s: %d bytes of stderr hold %d", about, provider.MaxStderr, held)
+		}
+	}
+}
+
 func TestUploadsAreChecked(t *testing.T) {
 	c := providertest.NewDaytona(t, false)
 	a := adapter(t, c, nil)
@@ -494,7 +693,19 @@ func TestUploadsAreChecked(t *testing.T) {
 	if n, err := a.Get(t.Context(), guest, path, &got, 5); err != nil || n != 5 || got.String() != "hello" {
 		t.Errorf("%q %v", got.String(), err)
 	}
-	info := func(path, more string) string { return fmt.Sprintf(`{"path":%q%s}`, path, more) }
+	const owner = `"name":"a","mode":"-rw-r--r--","modTime":"t","modifiedAt":"t","owner":"1000","group":"1000","permissions":"0644"`
+	info := func(path, more string) string { return fmt.Sprintf(`{%s,"path":%q%s}`, owner, path, more) }
+	says(c, "/files/info", 200, info(path, `,"isDir":false,"size":5`))
+	if err := put(strings.NewReader("hello"), 5); err != nil {
+		t.Errorf("a whole reply: %v", err)
+	}
+	for field := range strings.SplitSeq(owner, ",") {
+		name, _, _ := strings.Cut(field, ":")
+		for _, now := range []string{`"x":"y"`, name + `:null`, name + `:1`} {
+			says(c, "/files/info", 200, strings.Replace(info(path, `,"isDir":false,"size":5`), field, now, 1))
+			same(t, now+" for "+field, provider.AsFault(put(strings.NewReader("hello"), 5)), provider.FaultRetryable, unsure, "wrong_file")
+		}
+	}
 	for about, body := range map[string]string{
 		"another size": info(path, `,"isDir":false,"size":4`), "another path": info(path+"x", `,"isDir":false,"size":5`), "a directory": info(path, `,"isDir":true,"size":5`),
 		"no size": info(path, `,"isDir":false`), "no kind": info(path, `,"size":5`),
@@ -605,7 +816,11 @@ type slowCloud struct {
 	begun time.Time
 	opens time.Duration // after which the policy has failed
 	late  int           // so many log pages come empty, although the process has ended
+	wait  string        // what the end of a wait says, when it says something odd
+	line  *httpx.Pacer
 }
+
+const recorded = `"tag":"l-1","kind":"exec","cwd":"/","stdin":"closed","keepLogs":"on_exit_ttl","createdAt":"2027-01-01T10:00:00Z","truncatedHead":false`
 
 func (c *slowCloud) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err := r.Context().Err(); err != nil {
@@ -616,9 +831,9 @@ func (c *slowCloud) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, errors.New("too many requests")
 	}
 	ended := !c.begun.IsZero() && time.Since(c.begun) >= c.life
-	process := `{"id":"proc_1","tag":"l-1","state":"running","truncatedHead":false}`
+	process := `{"id":"proc_1",` + recorded + `,"state":"running"}`
 	if ended {
-		process = `{"id":"proc_1","tag":"l-1","state":"terminal","reason":"exited","exitCode":0,"truncatedHead":false}`
+		process = `{"id":"proc_1",` + recorded + `,"state":"terminal","reason":"exited","exitCode":0}`
 	}
 	hold := func(ms string) error {
 		d, err := time.ParseDuration(ms + "ms")
@@ -648,16 +863,16 @@ func (c *slowCloud) RoundTrip(r *http.Request) (*http.Response, error) {
 		for k, v := range c.s.Owner.Labels() {
 			labels = append(labels, fmt.Sprintf("%q:%q", k, v))
 		}
-		return answer(200, fmt.Sprintf(`{"id":"sbx_1","status":"running","version":3,"persistent":false,"spot":false,"port_map":[],"labels":{%s},"created_at":%q,"toolbox_proxy_url":"https://api.daytona.com/toolbox","lifecycle_policy":{"on_timeout":"delete","timeout_at":%q}}`,
+		return answer(200, fmt.Sprintf(`{"id":"sbx_1",`+documented+`,"status":"running","version":3,"persistent":false,"spot":false,"port_map":[],"labels":{%s},"created_at":%q,"toolbox_proxy_url":"https://api.daytona.com/toolbox","lifecycle_policy":{"on_timeout":"delete","timeout_at":%q,"idle_expiry_seconds":null,"idle_timeout_at":null,"wake_on_request":false}}`,
 			strings.Join(labels, ","), c.born.Format(time.RFC3339), c.s.Owner.Expires.Add(2*time.Minute).Format(time.RFC3339))), nil
 	case "GET /network-policy":
-		return answer(200, `{"desired_revision":1,"applied_revision":1,"applied_start_id":"s","status":"`+policy+`","desired":`+rules+`,"applied":`+rules+`}`), nil
+		return answer(200, `{"desired_revision":1,"applied_revision":1,"applied_start_id":"s","status":"`+policy+`","error":null,"desired":`+rules+`,"applied":`+rules+`}`), nil
 	case "POST /access-token":
-		raw, _ := io.ReadAll(r.Body)
-		life := 300 * time.Second
-		if strings.Contains(string(raw), `"ttl_seconds":60}`) {
-			life = time.Minute
+		var q struct {
+			TTL int64 `json:"ttl_seconds"`
 		}
+		json.NewDecoder(r.Body).Decode(&q)
+		life := time.Duration(q.TTL) * time.Second
 		return answer(201, fmt.Sprintf(`{"access_token":"minted_1","token_type":"Bearer","expires_at":%q,"operations":["toolbox:fs","toolbox:exec"],"ports":[]}`, time.Now().Add(life).Format(time.RFC3339))), nil
 	case "POST /toolbox/sbx_1/processes":
 		c.begun = time.Now()
@@ -668,6 +883,9 @@ func (c *slowCloud) RoundTrip(r *http.Request) (*http.Response, error) {
 	case "GET /toolbox/sbx_1/processes/proc_1/wait":
 		if err := hold(r.URL.Query().Get("timeoutMs")); err != nil {
 			return nil, err
+		}
+		if c.wait != "" {
+			return answer(200, c.wait), nil
 		}
 		if time.Since(c.begun) < c.life {
 			return answer(200, `{"reason":"timed_out"}`), nil
@@ -699,8 +917,8 @@ func (c *slowCloud) count(route string) int {
 // slowly gives run an admitted sandbox that has left until its lease expires.
 func slowly(t *testing.T, left time.Duration, c slowCloud, run func(t *testing.T, a *Adapter, c *slowCloud)) {
 	synctest.Test(t, func(t *testing.T) {
-		c.t, c.s, c.born = t, specFor(t, left), time.Now()
-		a, err := New(Config{Account: account(), Image: "i", Key: func() string { return "k" }, Transport: &c})
+		c.t, c.s, c.born, c.line = t, specFor(t, left), time.Now(), httpx.NewPacer(2, 1, 0)
+		a, err := New(Config{Account: account(), Image: "img_1", Key: func() string { return "k" }, Transport: &c, Pacer: c.line})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -732,7 +950,7 @@ func TestPollEndIsNotAnExit(t *testing.T) {
 		"no code": `"reason":"exited"`, "a null code": `"reason":"exited","exitCode":null`, "a code and a signal": `"reason":"exited","exitCode":0,"signal":"SIGKILL"`, "no reason": `"exitCode":0`, "a new reason": `"reason":"evicted","exitCode":0`,
 	} {
 		tr := &transcript{tag: "l-1", seen: map[string]bool{}}
-		err := tr.process(read([]byte(`{"id":"p","tag":"l-1","state":"terminal","truncatedHead":false,` + end + `}`)))
+		err := tr.process(read([]byte(`{"id":"p",` + recorded + `,"state":"terminal",` + end + `}`)))
 		if f := provider.AsFault(err); f == nil || f.Kind != provider.FaultRetryable || f.Effect != unsure || f.Outage() || tr.stage != execRuns || (f.Code == "timed_out") != (about == "stopped by the limit") {
 			t.Errorf("%s: %+v", about, f)
 		}
@@ -754,6 +972,76 @@ func TestACommandOutlivesItsToken(t *testing.T) {
 		_, err := a.Exec(t.Context(), provider.Ref{ID: "sbx_1", NotAfter: time.Now().Add(20 * time.Second)}, slowCommand())
 		same(t, "the network opens in the middle", provider.AsFault(err), provider.FaultIsolation, unsure, "policy_failed")
 	})
+}
+
+// TestAnAdmissionEndsWithItsSandbox: each sandbox here lives two minutes longer than its lease.
+func TestAnAdmissionEndsWithItsSandbox(t *testing.T) {
+	for about, tt := range map[string]struct {
+		left, rest time.Duration
+		warm       bool
+		sent       int // commands and tokens
+	}{
+		"a minute after its end":               {time.Minute, 4 * time.Minute, false, 0},
+		"a good token, and fifty seconds left": {3 * time.Minute, 4*time.Minute + 10*time.Second, true, 1},
+	} {
+		t.Run(about, func(t *testing.T) {
+			slowly(t, tt.left, slowCloud{}, func(t *testing.T, a *Adapter, c *slowCloud) {
+				if tt.warm {
+					if _, err := a.Exec(t.Context(), provider.Ref{ID: "sbx_1"}, slowCommand()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(tt.rest)
+				_, err := a.Exec(t.Context(), provider.Ref{ID: "sbx_1"}, slowCommand())
+				same(t, about, provider.AsFault(err), provider.FaultIsolation, sure, "approval_expired")
+				if c.count("POST /access-token") != tt.sent || c.count("POST /toolbox/sbx_1/processes") != tt.sent {
+					t.Errorf("sent %v", c.calls)
+				}
+			})
+		})
+	}
+}
+
+// TestTheLineOutlivesNoAdmission: a command waits for its turn while the sandbox loses its admission.
+func TestTheLineOutlivesNoAdmission(t *testing.T) {
+	for code, stop := range map[string]func(*Adapter){"approval_revoked": func(a *Adapter) { a.evict("sbx_1") }, "approval_expired": func(*Adapter) { time.Sleep(time.Minute) }} {
+		t.Run(code, func(t *testing.T) {
+			slowly(t, time.Minute, slowCloud{}, func(t *testing.T, a *Adapter, c *slowCloud) {
+				if _, err := a.Exec(t.Context(), provider.Ref{ID: "sbx_1"}, slowCommand()); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(119 * time.Second)
+				free, err := c.line.Acquire(t.Context(), false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan error)
+				go func() {
+					_, err := a.Exec(t.Context(), provider.Ref{ID: "sbx_1"}, slowCommand())
+					done <- err
+				}()
+				synctest.Wait()
+				stop(a)
+				time.Sleep(2 * time.Second)
+				free()
+				same(t, "a command in the line", provider.AsFault(<-done), provider.FaultIsolation, sure, code)
+				if n := c.count("POST /toolbox/sbx_1/processes"); n != 1 {
+					t.Errorf("%d commands", n)
+				}
+			})
+		})
+	}
+}
+
+func TestAnOddWaitIsNoEvidence(t *testing.T) {
+	for _, wait := range []string{`{"reason":1}`, `{"reason":"exited","exitCode":"0"}`, `{"signal":9}`, `{"Reason":"exited"}`} {
+		t.Run(wait, func(t *testing.T) {
+			slowly(t, time.Hour, slowCloud{life: 30 * time.Second, wait: wait}, func(t *testing.T, a *Adapter, c *slowCloud) {
+				_, err := a.Exec(t.Context(), provider.Ref{ID: "sbx_1"}, slowCommand())
+				same(t, wait, provider.AsFault(err), provider.FaultTerminal, unsure, "wrong_process")
+			})
+		})
+	}
 }
 
 func TestACommandWithoutAnEnd(t *testing.T) {

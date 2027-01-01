@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -49,9 +51,13 @@ type guest struct {
 	until time.Time
 }
 
-func (a *Adapter) open(id string, t token, until time.Time) *guest {
+func (a *Adapter) open(id string, number uint64, t token, until time.Time) *guest {
+	gate := checkpoint{wire: a.c.Transport, pass: func() error {
+		_, err := a.approved(id, number, 0)
+		return err
+	}}
 	return &guest{until: until, http: httpx.New(httpx.Options{
-		BaseURL: a.c.ToolboxURL + "/" + url.PathEscape(id), Transport: a.c.Transport, Pacer: a.c.Pacer, UserAgent: a.c.UserAgent,
+		BaseURL: a.c.ToolboxURL + "/" + url.PathEscape(id), Transport: gate, Pacer: a.c.Pacer, UserAgent: a.c.UserAgent,
 		Auth:  func(h http.Header) { h.Set("Authorization", "Bearer "+t.reveal()) },
 		Fault: func(se *httpx.StatusError) *provider.Fault { return toolboxFault("", se) },
 	})}
@@ -87,47 +93,53 @@ func (g *guest) stream(ctx context.Context, op string, r httpx.Req) (*http.Respo
 	return resp, nil
 }
 
-func mint(r record, asked time.Duration) (token, time.Time, string) {
-	text, until := need[string](r, "access_token"), need[time.Time](r, "expires_at")
+func (b *control) mint(r record, asked time.Duration) (token, time.Time, string) {
+	text, until := need[string](r, "access_token"), r.whenever("expires_at").at
 	operations, ports := r.texts("operations"), maybe[[]int64](r, "ports") // no ports field means all ports
 	slices.Sort(operations)
-	now := time.Now()
+	sum, now := sha256.Sum256([]byte(text)), time.Now()
 	switch {
+	case subtle.ConstantTimeCompare(sum[:], b.sum[:]) == 1:
+		return token{}, until, "key_as_token"
 	case r.err() != nil || need[string](r, "token_type") != "Bearer" || len(text) < 8 || len(text) > maxToken || strings.ContainsFunc(text, func(c rune) bool { return c <= ' ' || c > '~' }):
 		return token{}, until, "bad_token"
 	case !slices.Equal(operations, []string{"toolbox:exec", "toolbox:fs"}) || ports == nil || len(*ports) != 0:
 		return token{}, until, "wider_token"
-	case !until.After(now) || until.After(now.Add(asked+clockSkew)):
+	case !until.After(now) || until.After(now.Add(min(asked, tokenLife*time.Second))):
 		return token{}, until, "bad_token_expiry"
 	}
 	return token{reveal: func() string { return text }}, until, ""
 }
 
-func (a *Adapter) swap(id string, old, now *guest) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if adm, ok := a.admitted[id]; ok && !adm.ended && adm.client == old {
-		adm.client = now
-		a.admitted[id] = adm
-	}
+// A call is one operation of the caller. It keeps the key and the admission of its first request to the
+// last one, also when somebody changes the key file or looks at the sandbox again in between.
+type call struct {
+	a      *Adapter
+	b      *control
+	op     string
+	id     string
+	number uint64
 }
 
-// guest wants a sandbox that Inspect has found ready in this process. The engine goes on with a proven
+// begin wants a sandbox that Inspect has found ready in this process. The engine goes on with a proven
 // owner also after an isolation fault, so a proof alone must not open the toolbox.
-func (a *Adapter) guest(ctx context.Context, op string, ref provider.Ref, fresh bool) (*guest, error) {
+func (a *Adapter) begin(ctx context.Context, op string, ref provider.Ref) (*call, error) {
 	b, err := a.bind(ctx, op)
 	if err != nil {
 		return nil, err
 	}
-	refuse := func(kind provider.FaultKind, code string) (*guest, error) {
-		return nil, &provider.Fault{Kind: kind, Effect: provider.EffectRejected, Provider: name, Op: op, Code: code}
+	adm, err := a.approved(ref.ID, 0, tokenLeast*time.Second)
+	if err != nil {
+		return nil, toolboxFault(op, err)
 	}
-	adm, ok := a.admission(ref.ID)
-	switch {
-	case !ok:
-		return refuse(provider.FaultIsolation, "not_admitted")
-	case adm.ended:
-		return refuse(provider.FaultInactive, "sandbox_ended")
+	return &call{a: a, b: b, op: op, id: ref.ID, number: adm.number}, nil
+}
+
+// A policy that isn't proven takes the token along, so that the next command reads it again.
+func (c *call) guest(ctx context.Context, notAfter time.Time, fresh bool) (*guest, error) {
+	adm, err := c.a.approved(c.id, c.number, tokenLeast*time.Second)
+	if err != nil {
+		return nil, toolboxFault(c.op, err)
 	}
 	g := adm.client
 	usable := g != nil && time.Until(g.until) > tokenMargin
@@ -135,67 +147,77 @@ func (a *Adapter) guest(ctx context.Context, op string, ref provider.Ref, fresh 
 		return g, nil
 	}
 	unsent := func(err error) (*guest, error) {
-		f := a.corroborate(ctx, b, op, ref.ID, provider.AsFault(err))
-		f.Op, f.Effect = op, provider.EffectRejected
+		f := c.corroborate(ctx, provider.AsFault(err))
+		f.Op, f.Effect = c.op, provider.EffectRejected
 		return nil, f
 	}
-	p, err := a.policy(ctx, b, op, ref.ID, ref.NotAfter)
+	p, err := c.a.policy(ctx, c.b, c.op, c.id, notAfter)
 	if err != nil {
+		c.a.drop(c.id, g)
 		return unsent(err)
 	}
-	if v := a.sealed(p); v.fatal() {
-		a.evict(ref.ID)
-		return refuse(v.kind, v.code)
-	} else if v.phase != provider.PhaseReady {
-		return refuse(provider.FaultRetryable, v.code)
+	if v := c.a.sealed(p); v.phase != provider.PhaseReady {
+		kind := provider.FaultRetryable
+		if c.a.drop(c.id, g); v.fatal() {
+			c.a.evict(c.id)
+			kind = v.kind
+		}
+		return nil, &provider.Fault{Kind: kind, Effect: provider.EffectRejected, Provider: name, Op: c.op, Code: v.code}
+	}
+	if adm, err = c.a.approved(c.id, c.number, tokenLeast*time.Second); err != nil {
+		return nil, toolboxFault(c.op, err)
 	}
 	if usable {
 		return g, nil
 	}
-	left := time.Until(adm.end)
-	if !ref.NotAfter.IsZero() {
-		left = min(left, time.Until(ref.NotAfter))
+	life := min(int64(time.Until(adm.until)/time.Second), tokenLife)
+	if !notAfter.IsZero() {
+		life = min(life, max(int64(time.Until(notAfter)/time.Second), tokenLeast))
 	}
-	life := min(max(int64(left/time.Second), tokenLeast), tokenLife)
-	r, err := a.ask(ctx, b, op, httpx.Req{Method: "POST", Path: "/sandboxes/" + url.PathEscape(ref.ID) + "/access-token", NotAfter: ref.NotAfter,
+	r, err := c.a.ask(ctx, c.b, c.op, httpx.Req{Method: "POST", Path: "/sandboxes/" + url.PathEscape(c.id) + "/access-token", NotAfter: notAfter,
 		JSON: mintRequest{Operations: []string{"toolbox:exec", "toolbox:fs"}, Ports: []int{}, TTL: life}}, http.StatusCreated, replyMax)
+	flawed := func(code string) (*guest, error) {
+		return nil, &provider.Fault{Kind: provider.FaultIsolation, Effect: provider.EffectAccepted, Provider: name, Op: c.op, Status: http.StatusCreated, Code: code}
+	}
 	if err != nil {
+		if garbled(provider.AsFault(err)) {
+			return flawed("bad_token")
+		}
 		return unsent(err)
 	}
-	t, until, flaw := mint(r, time.Duration(life)*time.Second)
+	t, until, flaw := c.b.mint(r, time.Duration(life)*time.Second)
 	if flaw != "" {
-		return nil, &provider.Fault{Kind: provider.FaultIsolation, Effect: provider.EffectAccepted, Provider: name, Op: op, Status: http.StatusCreated, Code: flaw}
+		return flawed(flaw)
 	}
-	now := a.open(ref.ID, t, until)
-	a.swap(ref.ID, g, now)
-	return now, nil
+	g = c.a.open(c.id, c.number, t, until)
+	c.a.lend(c.id, c.number, g)
+	if _, err := c.a.approved(c.id, c.number, 0); err != nil {
+		return nil, toolboxFault(c.op, err)
+	}
+	return g, nil
 }
 
 // A 404 or a conflict can mean that the sandbox has ended. Only the control plane knows.
-func (a *Adapter) corroborate(ctx context.Context, b *control, op, id string, f *provider.Fault) *provider.Fault {
+func (c *call) corroborate(ctx context.Context, f *provider.Fault) *provider.Fault {
 	if f.Status != http.StatusNotFound && f.Status != http.StatusConflict || f.Kind == provider.FaultTerminal || f.Kind == provider.FaultInactive {
 		return f
 	}
-	m, err := a.machine(ctx, b, op, id, false)
+	m, err := c.a.machine(ctx, c.b, c.op, c.id, false)
 	if err != nil || m.status == "running" {
 		return f
 	}
-	return &provider.Fault{Kind: provider.FaultInactive, Effect: f.Effect, Provider: name, Op: op, Status: f.Status, Code: "sandbox_ended"}
+	return &provider.Fault{Kind: provider.FaultInactive, Effect: f.Effect, Provider: name, Op: c.op, Status: f.Status, Code: "sandbox_ended"}
 }
 
-func (a *Adapter) explain(ctx context.Context, op, id string, g *guest, err error) *provider.Fault {
+func (c *call) explain(ctx context.Context, g *guest, err error) *provider.Fault {
 	f := provider.AsFault(err)
-	if f.Code == "token_refused" || f.Code == codeUnproven {
-		a.swap(id, g, nil)
+	if refusedKey(f) || f.Code == codeUnproven {
+		c.a.drop(c.id, g)
 	}
 	if f.Code != codeUnproven {
 		return f
 	}
-	b, err := a.bind(ctx, op)
-	if err != nil {
-		return f
-	}
-	return a.corroborate(ctx, b, op, id, f)
+	return c.corroborate(ctx, f)
 }
 
 func (a *Adapter) local(op string, ref provider.Ref) error {
@@ -239,7 +261,8 @@ type transcript struct {
 	stdout []byte
 	stderr []byte
 	cursor string
-	seen   map[string]bool
+	seen   map[string]bool // the places where a page has ended
+	frames map[string]bool
 	pages  int
 	idle   bool
 }
@@ -251,6 +274,8 @@ func (t *transcript) fault(kind provider.FaultKind, code string) error {
 func (t *transcript) process(r record) error {
 	id, state, cut := need[string](r, "id"), need[string](r, "state"), need[bool](r, "truncatedHead")
 	reason, exit, signal := either[string](r, "reason"), maybe[int32](r, "exitCode"), either[string](r, "signal")
+	filled[string](r, "kind", "cwd", "stdin", "keepLogs", "createdAt")
+	r.inner("logs")
 	if tag := need[string](r, "tag"); r.err() != nil || !plainID(id) || t.id != "" && t.id != id || tag != t.tag {
 		return t.fault(provider.FaultTerminal, "wrong_process")
 	}
@@ -269,33 +294,39 @@ func (t *transcript) process(r record) error {
 	return nil
 }
 
+// A frame that comes twice would double a part of the output.
 func (t *transcript) page(r record) error {
 	frames, next, cut, end := r.rows("frames"), need[string](r, "nextCursor"), need[bool](r, "truncatedHead"), need[bool](r, "eof")
+	last := t.cursor
 	for _, f := range frames {
-		need[string](f, "cursor")
+		filled[int64](f, "timestamp")
+		last = need[string](f, "cursor")
 		text, channel := need[string](f, "data"), need[string](f, "channel")
 		data, err := base64.StdEncoding.Strict().DecodeString(text)
-		if r.err() != nil || err != nil || strings.ContainsAny(text, "\r\n") {
+		if r.err() != nil || err != nil || strings.ContainsAny(text, "\r\n") || last == "" || t.frames[last] {
 			return t.fault(provider.FaultTerminal, codeBadLog)
 		}
+		t.frames[last] = true
 		switch channel {
 		case "stdout":
 			if t.stdout = append(t.stdout, data...); len(t.stdout) > provider.MaxExecOutput {
 				return t.fault(provider.FaultTerminal, codeTruncated)
 			}
-		case "stderr":
-			if t.stderr = append(t.stderr, data...); len(t.stderr) > 2*provider.MaxStderr {
-				t.stderr = t.stderr[len(t.stderr)-provider.MaxStderr:]
+		case "stderr": // a slice of data would keep the whole frame in memory
+			if t.stderr = append(t.stderr, provider.Tail(data)...); len(t.stderr) > 2*provider.MaxStderr {
+				t.stderr = t.stderr[:copy(t.stderr, provider.Tail(t.stderr))]
 			}
 		case "setup":
 		default:
 			return t.fault(provider.FaultTerminal, codeBadLog)
 		}
 	}
+	stuck := len(frames) > 0 && (next == "" || t.seen[next])
+	back := next != "" && next != last && (t.seen[next] || t.frames[next])
 	switch t.pages++; {
 	case cut:
 		return t.fault(provider.FaultTerminal, codeTruncated)
-	case r.err() != nil || t.pages > maxLogPages || len(frames) > 0 && (next == "" || t.seen[next]):
+	case r.err() != nil || t.pages > maxLogPages || stuck || back:
 		return t.fault(provider.FaultTerminal, codeBadLog)
 	case end && t.stage == execDrains:
 		t.stage = execDone
@@ -319,16 +350,20 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 	if !utf8.ValidString(cmd.Script) { // JSON would silently change it
 		return none, provider.Reject(provider.FaultTerminal, name, "exec", "the script is not valid UTF-8")
 	}
-	g, err := a.guest(ctx, "exec", ref, false)
+	c, err := a.begin(ctx, "exec", ref)
+	if err != nil {
+		return none, err
+	}
+	g, err := c.guest(ctx, ref.NotAfter, false)
 	if err != nil {
 		return none, err
 	}
 	limited, cancel := context.WithTimeout(ctx, cmd.Timeout+readMargin)
 	defer cancel()
-	t := &transcript{tag: cmd.CallID, seen: map[string]bool{}}
-	err = a.launch(limited, g, ref, cmd, t)
+	t := &transcript{tag: cmd.CallID, seen: map[string]bool{}, frames: map[string]bool{}}
+	err = c.launch(limited, g, ref.NotAfter, cmd, t)
 	for err == nil && t.stage != execDone {
-		err = a.follow(limited, ref, t)
+		err = c.follow(limited, t)
 	}
 	switch {
 	case err == nil:
@@ -349,11 +384,11 @@ func hold(ctx context.Context) string {
 	return strconv.FormatInt(left.Milliseconds(), 10)
 }
 
-func (a *Adapter) launch(ctx context.Context, g *guest, ref provider.Ref, cmd provider.Command, t *transcript) error {
-	r, err := g.ask(ctx, "exec", httpx.Req{Method: "POST", Path: "/processes", Query: url.Values{"waitMs": {hold(ctx)}, "logs": {"base64"}}, NotAfter: ref.NotAfter,
+func (c *call) launch(ctx context.Context, g *guest, notAfter time.Time, cmd provider.Command, t *transcript) error {
+	r, err := g.ask(ctx, "exec", httpx.Req{Method: "POST", Path: "/processes", Query: url.Values{"waitMs": {hold(ctx)}, "logs": {"base64"}}, NotAfter: notAfter,
 		JSON: processRequest{Argv: []string{"bash", "--noprofile", "--norc", "-c", cmd.Script}, Timeout: cmd.Timeout.Milliseconds(), Tag: cmd.CallID}}, http.StatusCreated, logMax)
 	if err != nil {
-		return a.explain(ctx, "exec", ref.ID, g, err)
+		return c.explain(ctx, g, err)
 	}
 	if err := t.process(r); err != nil {
 		return err
@@ -364,7 +399,7 @@ func (a *Adapter) launch(ctx context.Context, g *guest, ref provider.Ref, cmd pr
 	return nil
 }
 
-func (a *Adapter) follow(ctx context.Context, ref provider.Ref, t *transcript) error {
+func (c *call) follow(ctx context.Context, t *transcript) error {
 	if t.idle { // a cloud that answers at once must not be asked without a pause
 		rest := time.NewTimer(idlePause)
 		defer rest.Stop()
@@ -375,7 +410,7 @@ func (a *Adapter) follow(ctx context.Context, ref provider.Ref, t *transcript) e
 		}
 	}
 	// A long command outlives its token. The time limit of the caller was for the command itself.
-	g, err := a.guest(ctx, "exec", provider.Ref{ID: ref.ID}, false)
+	g, err := c.guest(ctx, time.Time{}, false)
 	if err != nil {
 		f := provider.AsFault(err)
 		f.Effect = provider.EffectUncertain
@@ -384,7 +419,7 @@ func (a *Adapter) follow(ctx context.Context, ref provider.Ref, t *transcript) e
 	look := func(path string, q url.Values) (record, error) {
 		r, err := g.ask(ctx, "exec", httpx.Req{Method: "GET", Path: "/processes/" + url.PathEscape(t.id) + path, Query: q, Replay: true}, http.StatusOK, logMax)
 		if err != nil {
-			f := a.explain(ctx, "exec", ref.ID, g, err)
+			f := c.explain(ctx, g, err)
 			f.Effect = provider.EffectUncertain
 			return r, f
 		}
@@ -401,10 +436,17 @@ func (a *Adapter) follow(ctx context.Context, ref provider.Ref, t *transcript) e
 		}
 		return t.page(r)
 	}
-	if _, err := look("/wait", url.Values{"timeoutMs": {hold(ctx)}}); err != nil {
+	r, err := look("/wait", url.Values{"timeoutMs": {hold(ctx)}})
+	if err != nil {
 		return err
 	}
-	r, err := look("", nil)
+	// Its words say nothing, because the end of a wait and the end of a process have the same one.
+	either[string](r, "reason")
+	either[string](r, "signal")
+	if either[int32](r, "exitCode"); r.err() != nil {
+		return t.fault(provider.FaultTerminal, "wrong_process")
+	}
+	r, err = look("", nil)
 	if err != nil {
 		return err
 	}
@@ -432,7 +474,11 @@ func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.R
 	if err != nil {
 		return provider.Reject(provider.FaultTerminal, name, "put", "%w", err)
 	}
-	g, err := a.guest(ctx, "put", ref, true)
+	c, err := a.begin(ctx, "put", ref)
+	if err != nil {
+		return err
+	}
+	g, err := c.guest(ctx, ref.NotAfter, true)
 	if err != nil {
 		return err
 	}
@@ -445,15 +491,16 @@ func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.R
 		Body: io.MultiReader(bytes.NewReader(before), file, bytes.NewReader(after)), Size: int64(len(before)) + size + int64(len(after)),
 	})
 	if err != nil {
-		return a.explain(ctx, "put", ref.ID, g, err)
+		return c.explain(ctx, g, err)
 	}
 	resp.Body.Close()
 	info, err := g.ask(ctx, "put", httpx.Req{Method: "GET", Path: "/files/info", Query: url.Values{"path": {path}}, Replay: true}, http.StatusOK, replyMax)
 	if err != nil {
-		f := a.explain(ctx, "put", ref.ID, g, err)
+		f := c.explain(ctx, g, err)
 		f.Effect = provider.EffectUncertain
 		return f
 	}
+	filled[string](info, "name", "mode", "modTime", "modifiedAt", "owner", "group", "permissions")
 	if need[string](info, "path") != path || need[bool](info, "isDir") || need[int64](info, "size") != size || info.err() != nil {
 		return &provider.Fault{Kind: provider.FaultRetryable, Provider: name, Op: "put", Status: http.StatusOK, Code: "wrong_file", Err: errors.New("the sandbox has another file than the one that was sent")}
 	}
@@ -467,13 +514,17 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 	if limit < 0 || w == nil {
 		return 0, provider.Reject(provider.FaultTerminal, name, "get", "no place for %d bytes", limit)
 	}
-	g, err := a.guest(ctx, "get", ref, false)
+	c, err := a.begin(ctx, "get", ref)
+	if err != nil {
+		return 0, err
+	}
+	g, err := c.guest(ctx, ref.NotAfter, false)
 	if err != nil {
 		return 0, err
 	}
 	resp, err := g.stream(ctx, "get", httpx.Req{Method: "GET", Path: "/files/download", Query: url.Values{"path": {path}}, Header: http.Header{"Accept-Encoding": {"identity"}}, NotAfter: ref.NotAfter})
 	if err != nil {
-		return 0, a.explain(ctx, "get", ref.ID, g, err)
+		return 0, c.explain(ctx, g, err)
 	}
 	defer resp.Body.Close()
 	if !plainFile(resp.Header) {

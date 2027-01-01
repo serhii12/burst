@@ -222,6 +222,7 @@ Nobody has run it against the real Daytona yet. It was built from the public Ope
 - **Give `burst` a project of its own.** Everybody with `write:sandboxes` in a project can change labels, networks and deadlines.
 - `burst` first asks Daytona whose key it has. This costs one more request per process and account. A key of another project would get "not found" for each old sandbox, so `burst` sends nothing else with it. It also refuses a key that Daytona copies to v0.
 - No project key can read the wallet. `burst` shows a warning each time, and runs jobs only with `"allow_uncapped_billing": true`.
+- A Mode A key needs all four rights also for `burst reap` on that host. Without `write:sandboxes` or `read:limits`, `burst` sends nothing else with it.
 - **The network is closed by default.** A job only runs when Daytona says that exactly the rules of the profile are applied. `burst` reads them between two looks at the sandbox, and again before each token and each upload.
 - Commands and files go to the toolbox with a token of one sandbox. It is good for at most five minutes and for nothing else. The project key never goes there.
 - A sandbox has 1, 2 or 4 cores with 4, 8 or 16 GiB, and 10 GiB of disk. One core is 2 vCPU. `burst` sets the limits to the same numbers, so nothing above them is billed.

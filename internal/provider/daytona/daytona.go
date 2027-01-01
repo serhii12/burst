@@ -70,6 +70,7 @@ type Adapter struct {
 
 	mu       sync.Mutex
 	admitted map[string]admission
+	changes  uint64
 }
 
 var _ provider.Provider = (*Adapter)(nil)
@@ -91,8 +92,8 @@ func New(c Config) (*Adapter, error) {
 		return nil, errors.New("daytona: account_id must be the ID of the project, a UUID in lower case")
 	case c.Image == "" && !c.ReaperOnly:
 		return nil, errors.New("daytona: image is missing, set the ID of an image that has git")
-	case strings.ContainsFunc(c.Image, func(r rune) bool { return r <= ' ' || r > '~' }) || len(c.Image) > 256:
-		return nil, errors.New("daytona: image must be one ID or name without spaces")
+	case c.Image != "" && !pinnedImage(c.Image):
+		return nil, errors.New("daytona: image must be the img_ ID of an image, or a name with its digest such as repo@sha256:..., because a name or a tag can mean another image tomorrow")
 	case c.Region != "" && !plainID(c.Region):
 		return nil, errors.New("daytona: region must be one ID such as us")
 	}
@@ -138,6 +139,9 @@ func egress(c Config) (rules, error) {
 			r.Passthrough = append(r.Passthrough, clean)
 		}
 	}
+	if n := len(r.Passthrough); n > 0 && n == len(r.Domains) {
+		return r, errors.New("daytona: passthrough_domains must leave out at least one of allow_domains")
+	}
 	for _, s := range c.CIDRs {
 		p, err := netip.ParsePrefix(s)
 		if err != nil || !p.Addr().Is4() || p.Masked().String() != s || p.Bits() == 0 {
@@ -153,14 +157,40 @@ func egress(c Config) (rules, error) {
 	return r, nil
 }
 
+// The Kelvin sign becomes a plain k in lower case, so a name with other than ASCII letters stays as it is.
+func lower(s string) string {
+	if strings.ContainsFunc(s, func(c rune) bool { return c > '~' }) {
+		return s
+	}
+	return strings.ToLower(s)
+}
+
 func domain(s string) (string, bool) {
-	s = strings.ToLower(strings.TrimSuffix(s, "."))
-	labels := strings.Split(strings.TrimPrefix(s, "*."), ".")
+	s = lower(strings.TrimSuffix(s, "."))
+	labels := strings.Split(s, ".")
 	bad := len(s) > 253 || len(labels) < 2 || strings.Trim(labels[len(labels)-1], "0123456789") == "" || slices.ContainsFunc(labels, func(l string) bool {
-		return l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' ||
-			strings.ContainsFunc(l, func(c rune) bool { return (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' })
+		return l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' || strings.ContainsFunc(l, func(c rune) bool { return !small(c) && c != '-' })
 	})
 	return s, !bad
+}
+
+func small(c rune) bool { return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' }
+
+func pinnedImage(s string) bool {
+	if id, ok := strings.CutPrefix(s, "img_"); ok && id != "" && len(s) <= 128 && !strings.ContainsFunc(id, func(c rune) bool { return !small(c) && (c < 'A' || c > 'Z') && c != '_' && c != '-' }) {
+		return true
+	}
+	repo, sum, ok := strings.Cut(s, "@sha256:")
+	if !ok || len(repo) > 255 || len(sum) != 64 || strings.Trim(sum, "0123456789abcdef") != "" {
+		return false
+	}
+	parts := strings.Split(repo, "/")
+	if host, port, found := strings.Cut(parts[0], ":"); found && len(parts) > 1 && port != "" && strings.Trim(port, "0123456789") == "" {
+		parts[0] = host
+	}
+	return !slices.ContainsFunc(parts, func(p string) bool {
+		return p == "" || !small(rune(p[0])) || !small(rune(p[len(p)-1])) || strings.ContainsFunc(p, func(c rune) bool { return !small(c) && !strings.ContainsRune("._-", c) })
+	})
 }
 
 func cores(s provider.Size) (n, memory int, ok bool) {
@@ -218,7 +248,7 @@ func (a *Adapter) bind(ctx context.Context, op string) (*control, error) {
 	// A cleanup may wait for this request of somebody else, so it never stands in the line of a wave.
 	r, err := a.ask(ctx, b, "preflight", httpx.Req{Method: "GET", Path: "/api-keys/current", Replay: true, Cleanup: true}, http.StatusOK, replyMax)
 	if err == nil {
-		err = b.accept(r, a.c.Account.AccountID)
+		err = b.accept(r, a.c)
 	}
 	if err != nil {
 		f := provider.AsFault(err)
@@ -229,14 +259,19 @@ func (a *Adapter) bind(ctx context.Context, op string) (*control, error) {
 	return b, nil
 }
 
-func (b *control) accept(r record, project string) error {
+// accept knows all that this account ever asks for, so no later call finds a cached key too weak.
+func (b *control) accept(r record, c Config) error {
 	refuse := func(kind provider.FaultKind, code, text string) error {
 		return &provider.Fault{Kind: kind, Provider: name, Status: http.StatusOK, Code: code, Err: errors.New(text)}
 	}
-	synced, revoked, expires := maybe[bool](r, "sync_to_v0"), either[time.Time](r, "revoked_at"), either[time.Time](r, "expires_at")
+	synced, revoked, expires := maybe[bool](r, "sync_to_v0"), r.when("revoked_at"), r.when("expires_at")
 	owner, _ := r.inner("context")
 	b.org, b.grants = need[string](owner, "org_id"), r.texts("project_permissions")
-	mine := need[string](r, "project_id") == project
+	mine := need[string](r, "project_id") == c.Account.AccountID
+	filled[string](r, "id", "name")
+	filled[string](owner, "project_name", "org_name")
+	filled[[]json.RawMessage](r, "project_permissions")
+	r.whenever("created_at")
 	switch {
 	case synced == nil || *synced || either[string](r, "imported_from") != "":
 		return refuse(provider.FaultConfig, "synced_to_v0", "the key also works on Daytona v0, so make one in a project of its own, without the v0 sync")
@@ -244,13 +279,16 @@ func (b *control) accept(r record, project string) error {
 		return incomplete("", http.StatusOK, errFields)
 	case !mine:
 		return refuse(provider.FaultConfig, "wrong_project", "the key belongs to another project than account_id says")
-	case !revoked.IsZero() || !expires.IsZero() && !time.Now().Before(expires):
+	case revoked.set || expires.set && !time.Now().Before(expires.at):
 		return refuse(provider.FaultAuth, "api_key_expired", "the key is revoked or has expired")
 	}
-	if !expires.IsZero() && expires.Before(b.until) {
-		b.until = expires
+	if expires.set && expires.at.Before(b.until) {
+		b.until = expires.at
 	}
-	return b.may("", "read:sandboxes", "delete:sandboxes")
+	if c.ReaperOnly {
+		return b.may("", "read:sandboxes", "delete:sandboxes")
+	}
+	return b.may("", "read:sandboxes", "delete:sandboxes", "write:sandboxes", "read:limits")
 }
 
 func (b *control) may(op string, grants ...string) error {
@@ -268,7 +306,7 @@ func (a *Adapter) ask(ctx context.Context, b *control, op string, r httpx.Req, w
 	}
 	r.Strict = true
 	rec, err := fetch(ctx, b.http, op, r, want, limit, controlFault)
-	if err != nil && provider.AsFault(err).Kind == provider.FaultAuth {
+	if err != nil && refusedKey(provider.AsFault(err)) {
 		a.bound.CompareAndSwap(b, nil)
 	}
 	return rec, err
@@ -304,9 +342,6 @@ type allowance struct {
 }
 
 func (a *Adapter) limits(ctx context.Context, b *control, op string) (*allowance, error) {
-	if err := b.may(op, "write:sandboxes", "read:limits"); err != nil {
-		return nil, err
-	}
 	// Nothing has been created yet, whatever goes wrong here.
 	unsent := func(err error) error {
 		f := provider.AsFault(err)
@@ -319,8 +354,9 @@ func (a *Adapter) limits(ctx context.Context, b *control, op string) (*allowance
 	}
 	span, _ := r.inner("sandbox_timeout")
 	counts, _ := r.inner("sandboxes")
-	live, _ := counts.inner("concurrent")
-	l := &allowance{timeout: need[int64](span, "max_seconds"), used: need[int64](live, "usage"), most: maybe[int64](live, "limit")}
+	l := &allowance{timeout: need[int64](span, "max_seconds")}
+	l.used, l.most = counts.quota("concurrent")
+	r.otherLimits(span, counts)
 	if most, ok := r.inner("sandbox_resources"); ok {
 		l.cores, l.memory, l.disk = need[float64](most, "max_cores"), need[int64](most, "max_memory_mib"), either[int64](most, "max_disk_mib")
 	}
@@ -329,6 +365,30 @@ func (a *Adapter) limits(ctx context.Context, b *control, op string) (*allowance
 	}
 	a.allowed.Store(l)
 	return l, nil
+}
+
+func (r record) quota(name string) (used int64, most *int64) {
+	in, _ := r.inner(name)
+	in.present("limit")
+	return need[int64](in, "usage"), maybe[int64](in, "limit")
+}
+
+func (r record) otherLimits(span, counts record) {
+	filled[int64](span, "ceiling_seconds")
+	gpus, _ := r.inner("gpus")
+	builds, _ := r.inner("image_builds")
+	storage, _ := r.inner("storage")
+	for _, group := range []struct {
+		in    record
+		names []string
+	}{
+		{counts, []string{"total", "windows_concurrent", "persistent", "queued"}}, {gpus, []string{"concurrent"}}, {builds, []string{"concurrent"}},
+		{storage, []string{"volumes", "images", "snapshots"}}, {r, []string{"secrets_per_project", "api_keys_per_project", "api_keys_per_organization"}},
+	} {
+		for _, name := range group.names {
+			group.in.quota(name)
+		}
+	}
 }
 
 // No project key can read the wallet, so nobody proves here that a top-up is off.
@@ -375,23 +435,41 @@ func (a *Adapter) budget(ctx context.Context, b *control, info *provider.Account
 	}
 	r, err := a.ask(ctx, b, "preflight", httpx.Req{Method: "GET", Path: "/usage/budget", Replay: true}, http.StatusOK, replyMax)
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || garbled(provider.AsFault(err)) {
 			return err
 		}
 		info.Warnings = append(info.Warnings, "the budget of the project can't be read")
 		return nil
 	}
-	spent, most := either[int64](r, "spent_cents"), maybe[int64](r, "monthly_limit_cents")
-	exceeded := !either[time.Time](r, "exceeded_at").IsZero() || !either[time.Time](r, "stop_at").IsZero()
-	switch {
-	case r.err() != nil:
+	r.present("monthly_limit_cents", "period_start_date", "created_at", "updated_at")
+	either[string](r, "period_start_date")
+	r.when("created_at")
+	r.when("updated_at")
+	r.when("evaluated_at")
+	spent, most, exceeded, stops := maybe[int64](r, "spent_cents"), maybe[int64](r, "monthly_limit_cents"), r.when("exceeded_at"), r.when("stop_at")
+	if r.err() != nil {
 		return incomplete("preflight", http.StatusOK, r.err())
-	case exceeded:
+	}
+	switch {
+	case spent != nil && most != nil:
+		info.Balance = append(info.Balance, dollars(*spent)+" of "+dollars(*most)+" spent this month")
+	case spent != nil:
+		info.Balance = append(info.Balance, dollars(*spent)+" spent this month")
+	case most != nil:
+		info.Balance = append(info.Balance, "a limit of "+dollars(*most)+" a month")
+	}
+	if exceeded.set || stops.set {
 		f := provider.Reject(provider.FaultFunds, name, "preflight", "the project has reached its monthly budget")
 		f.Code = "project_budget_exceeded"
 		return f
-	case most != nil:
-		info.Balance = append(info.Balance, fmt.Sprintf("$%d.%02d of $%d.%02d spent this month", spent/100, spent%100, *most/100, *most%100))
 	}
 	return nil
+}
+
+func dollars(cents int64) string {
+	sign, whole := "", uint64(cents)
+	if cents < 0 {
+		sign, whole = "-", -whole
+	}
+	return fmt.Sprintf("%s$%d.%02d", sign, whole/100, whole%100)
 }

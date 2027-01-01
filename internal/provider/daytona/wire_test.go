@@ -14,7 +14,10 @@ import (
 
 func TestMain(m *testing.M) { providertest.Main(m) }
 
-const running = `{"id":"sbx_1","status":"running","version":3,"persistent":false,"spot":false,"kvm":false,"port_map":[],
+// documented holds what each sandbox must have and burst only checks.
+const documented = `"name":"n","class":"linux","cpu":1,"cores_max":1,"memory_mib":4096,"disk_mib":10240,"region_id":"us"`
+
+const running = `{"id":"sbx_1",` + documented + `,"status":"running","version":3,"persistent":false,"spot":false,"kvm":false,"port_map":[],
 "created_at":"2027-01-01T10:00:00Z","create_timeout_at":null,"labels":{"a":"b"},"toolbox_proxy_url":"https://api.daytona.com/toolbox",
 "lifecycle_policy":{"on_timeout":"delete","timeout_at":"2027-01-01T11:02:00Z","idle_expiry_seconds":null,"idle_timeout_at":null,"wake_on_request":false},
 "error":null,"forked_from":null,"new_field":{"x":[1]}}`
@@ -35,8 +38,8 @@ func TestAMachineIsRead(t *testing.T) {
 		return v
 	}
 	want := machine{
-		id: "sbx_1", status: "running", version: 3, labels: map[string]string{"a": "b"}, created: at("2027-01-01T10:00:00Z"), ephemeral: true,
-		toolbox: "https://api.daytona.com/toolbox", life: lifecycle{action: "delete", end: at("2027-01-01T11:02:00Z")},
+		id: "sbx_1", status: "running", version: 3, labels: map[string]string{"a": "b"}, created: instant{at: at("2027-01-01T10:00:00Z"), set: true}, ephemeral: true,
+		toolbox: "https://api.daytona.com/toolbox", life: lifecycle{action: "delete", end: instant{at: at("2027-01-01T11:02:00Z"), set: true}},
 	}
 	if err != nil || !reflect.DeepEqual(m, want) {
 		t.Errorf("%+v %v, want %+v", m, err, want)
@@ -52,10 +55,13 @@ func TestAMachineIsRead(t *testing.T) {
 		`"idle_expiry_seconds":null>"idle_expiry_seconds":-1`:                 func(m machine) bool { return !m.life.idle },
 		`"idle_expiry_seconds":null>"idle_expiry_seconds":60`:                 func(m machine) bool { return m.life.idle },
 		`"idle_timeout_at":null>"idle_timeout_at":"2027-01-01T10:30:00Z"`:     func(m machine) bool { return m.life.idle },
+		`"idle_timeout_at":null>"idle_timeout_at":"0001-01-01T00:00:00Z"`:     func(m machine) bool { return m.life.idle },
+		`"idle_timeout_at":null,>`:                                            func(m machine) bool { return m.life.idle },
+		`"idle_expiry_seconds":null,>`:                                        func(m machine) bool { return m.life.idle },
 		`"version":3,>`:                                                       func(m machine) bool { return m.version == -1 },
 		`"labels":{"a":"b"}>"labels":null`:                                    func(m machine) bool { return m.labels == nil },
 		`"labels":{"a":"b"}>"labels":{"Env":"1","env":"2"}`:                   func(m machine) bool { return len(m.labels) == 2 },
-		`"create_timeout_at":null>"create_timeout_at":"2027-01-01T10:02:00Z"`: func(m machine) bool { return !m.startBy.IsZero() },
+		`"create_timeout_at":null>"create_timeout_at":"2027-01-01T10:02:00Z"`: func(m machine) bool { return m.startBy.set },
 	} {
 		old, now, _ := strings.Cut(change, ">")
 		if m, err := parsed(strings.Replace(running, old, now, 1)); err != nil || !holds(m) {
@@ -123,6 +129,36 @@ func TestWrongTypesAreRefused(t *testing.T) {
 		`"status":"running">"status":""`, `"lifecycle_policy":{>"lifecycle_policy":[{`)
 }
 
+// TestOnlyRealDatesAreRead: package time takes most of the bad ones for RFC 3339.
+func TestOnlyRealDatesAreRead(t *testing.T) {
+	for text, good := range map[string]bool{
+		"2027-01-01T10:00:00Z": true, "2027-01-01T10:00:00.5Z": true, "2027-01-01T10:00:00.123456789Z": true, "2027-01-01T10:00:00+23:59": true, "2027-01-01T10:00:00.25-00:00": true, "0001-01-01T00:00:00Z": true,
+		"2027-01-01T1:00:00Z": false, "2027-01-01T10:00:00+24:00": false, "2027-01-01T10:00:00,123Z": false, "2027-01-01T10:00:00+10:60": false, "2027-01-01T10:00:00+1:00": false, "2027-01-01T10:00:00+0100": false,
+		"2027-01-01t10:00:00Z": false, "2027-01-01T10:00:00z": false, "2027-01-01 10:00:00Z": false, "2027-01-01T10:00:00": false, "2027-01-01T10:00:00.Z": false, "2027-01-01T10:00:00.5": false, "2027-01-01T10:00:00ZZ": false,
+		"2027-02-30T10:00:00Z": false, "2027-13-01T10:00:00Z": false, "2027-01-01T24:00:00Z": false, "2027-01-01T10:00:60Z": false, "2027-01-01": false, " 2027-01-01T10:00:00Z": false, "2027-01-01T10:00:00Z\\n": false, "": false,
+	} {
+		for _, field := range []string{`"created_at":"2027-01-01T10:00:00Z"`, `"create_timeout_at":null`, `"timeout_at":"2027-01-01T11:02:00Z"`, `"idle_timeout_at":null`, `"new_field":`} {
+			name, _, _ := strings.Cut(field, ":")
+			now := name + `:"` + text + `"`
+			if name == `"new_field"` {
+				now = `"deleted_at":"` + text + `","new_field":`
+			}
+			if _, err := parsed(strings.Replace(running, field, now, 1)); (err == nil) != good {
+				t.Errorf("%s: %v", now, err)
+			}
+		}
+	}
+}
+
+func TestEachDocumentedFieldIsWanted(t *testing.T) {
+	refused(t, `"name":"n",>`, `"class":"linux",>`, `"cpu":1,>`, `"cores_max":1,>`, `"memory_mib":4096,>`, `"disk_mib":10240,>`, `,"region_id":"us">`, `"port_map":[],>`, `,"wake_on_request":false>`,
+		`"name":"n">"name":null`, `"class":"linux">"class":1`, `"class":"linux">"class":"toaster"`, `"cpu":1>"cpu":"1"`, `"cores_max":1>"cores_max":null`, `"memory_mib":4096>"memory_mib":40960000000`, `"disk_mib":10240>"disk_mib":1.5`,
+		`"region_id":"us">"region_id":["us"]`, `"port_map":[]>"port_map":null`, `"port_map":[]>"port_map":[null]`, `"wake_on_request":false>"wake_on_request":null`, `"wake_on_request":false>"wake_on_request":"no"`, `"idle_expiry_seconds":null>"idle_expiry_seconds":"-1"`)
+	if _, err := parsed(strings.Replace(running, `"cpu":1`, `"cpu":0.5`, 1)); err != nil {
+		t.Errorf("half a core: %v", err)
+	}
+}
+
 func TestIDs(t *testing.T) {
 	for id, good := range map[string]bool{
 		"sbx_7fJk2mQpXv9dLc3RtY": true, "sbx_1-us": true, "a": true, "a.b": true, "gpu1": true, strings.Repeat("a", 128): true,
@@ -146,7 +182,7 @@ func TestIDs(t *testing.T) {
 // FuzzReadSandbox compares the reader with a plain decoder. It may refuse more, but what it takes must
 // mean the same to both.
 func FuzzReadSandbox(f *testing.F) {
-	for _, seed := range []string{running, `{}`, `null`, `{"id":"a","ID":"b","status":"deleted"}`, `{"id":"\ud83d","status":"x"}`, `{"id":"a","status":"deleted","version":1,"deleted_at":"2027-01-01T10:00:00Z"}`} {
+	for _, seed := range []string{running, `{}`, `null`, `{"id":"a","ID":"b","status":"deleted"}`, `{"id":"\ud83d","status":"x"}`, sandboxJSON("a", "deleted", `,"deleted_at":"2027-01-01T10:00:00.5+01:00"`), sandboxJSON("a", "deleted", `,"deleted_at":"2027-01-01T1:00:00Z"`)} {
 		f.Add([]byte(seed))
 	}
 	f.Fuzz(func(t *testing.T, raw []byte) {
@@ -171,7 +207,7 @@ func FuzzReadSandbox(f *testing.F) {
 		switch {
 		case m.id != plain.ID || m.status != plain.Status || m.status == "", len(m.labels) != len(plain.Labels),
 			(plain.Version == nil) != (m.version == -1), plain.Version != nil && *plain.Version != m.version,
-			plain.Deleted != nil && !plain.Deleted.Equal(m.deleted), plain.Deleted == nil && !m.deleted.IsZero(), forked != (m.origin != ""):
+			plain.Deleted != nil && !plain.Deleted.Equal(m.deleted.at), (plain.Deleted != nil) != m.deleted.set, forked != (m.origin != ""):
 			t.Errorf("%q: %+v, but %+v", raw, m, plain)
 		}
 		for k, v := range m.labels {
