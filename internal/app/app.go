@@ -347,16 +347,16 @@ func (a *app) event(e engine.Event) {
 	_ = post(a.Stderr, []byte(text.String()+"\n"))
 }
 
-// live prints job output without a wait, because its worker holds a sandbox that costs money. When the
-// queue is full, the output is left out here, and out.log still has it.
+// live waits only for a reader that goes on reading, because its worker holds a sandbox that costs money.
+// Without one the output is left out here, and out.log still has it. The wait is no reason to hold the lock.
 func (a *app) live(e engine.Event, raw []byte) {
-	a.mu.Lock()
 	taken := offer(a.Stdout, raw)
+	a.mu.Lock()
 	first := !taken && !a.gap
 	a.gap = !taken
 	a.mu.Unlock()
 	if first {
-		a.event(engine.Event{Time: time.Now().UTC(), Kind: "warning", Lease: e.Lease, Task: e.Task, Profile: e.Profile, Text: "nobody reads the output fast enough, so live log lines are left out from here on. out.log has all of them"})
+		a.event(engine.Event{Time: time.Now().UTC(), Kind: "warning", Lease: e.Lease, Task: e.Task, Profile: e.Profile, Text: "nobody reads the output, so live log lines are left out from here on. out.log has all of them"})
 	}
 }
 

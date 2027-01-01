@@ -21,8 +21,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/serhii12/burst/internal/engine"
@@ -1484,7 +1486,7 @@ type gated struct {
 func (g *gated) Write(p []byte) (int, error) { <-g.open; return g.output.Write(p) }
 
 // TestAFullQueueLosesOnlyLiveLines: more output than memory should hold. A record is never lost, the
-// stream says where lines are missing, and nobody ever waits.
+// stream says where lines are missing, and nobody waits for a reader that takes nothing.
 func TestAFullQueueLosesOnlyLiveLines(t *testing.T) {
 	out := &gated{open: make(chan struct{})}
 	a := &app{json: true, stdout: newOutlet(out, t.Context().Done(), nil)}
@@ -1527,6 +1529,84 @@ func TestAFullQueueLosesOnlyLiveLines(t *testing.T) {
 	if kept < 25 || kept > 32 || !slices.Equal(kinds[kept:], []string{"warning", "deleting", "result", "log", "done"}) {
 		t.Errorf("%d lines, then %v", kept, kinds[max(kept, 0):])
 	}
+}
+
+// steady is a reader that is slow and never stops.
+type steady struct{ took int }
+
+func (s *steady) Write(p []byte) (int, error) {
+	time.Sleep(10 * time.Millisecond)
+	s.took += len(p)
+	return len(p), nil
+}
+
+// TestOnlyAStalledReaderLosesLines: three times of what the queue holds comes at once. Who reads all the
+// time gets everything, and who reads nothing costs each worker one short wait.
+func TestOnlyAStalledReaderLosesLines(t *testing.T) {
+	const workers, each = 4, 24
+	line := bytes.Repeat([]byte("x"), 1<<20)
+	flood := func(o *outlet) (taken int64) {
+		var n atomic.Int64
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for range each {
+					if offer(o, line) {
+						n.Add(1)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		return n.Load()
+	}
+	synctest.Test(t, func(t *testing.T) {
+		out := &steady{}
+		o := newOutlet(out, t.Context().Done(), nil)
+		if n := flood(o); n != workers*each || o.flush() != nil || out.took != workers*each<<20 {
+			t.Errorf("%d of %d lines, %d bytes", n, workers*each, out.took)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		out := &gated{open: make(chan struct{})}
+		o := newOutlet(out, t.Context().Done(), nil)
+		start := time.Now()
+		if n := flood(o); n != outputRoom>>20 || time.Since(start) > outputPatience {
+			t.Errorf("%d lines after %s", n, time.Since(start))
+		}
+		close(out.open)
+		o.flush()
+	})
+	synctest.Test(t, func(t *testing.T) { // a stop ends the wait for a reader that is only slow
+		leaving, out := make(chan struct{}), &steady{}
+		o := newOutlet(out, leaving, nil)
+		time.AfterFunc(50*time.Millisecond, func() { close(leaving) })
+		start := time.Now()
+		if n := flood(o); n == workers*each || time.Since(start) > 100*time.Millisecond {
+			t.Errorf("%d lines after %s", n, time.Since(start))
+		}
+		o.flush()
+	})
+}
+
+// TestAWrittenParcelIsLetGo: the queue of a long wave must not keep what it has written.
+func TestAWrittenParcelIsLetGo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		out := &gated{open: make(chan struct{})}
+		o := newOutlet(out, t.Context().Done(), nil)
+		for range 5 {
+			post(o, []byte("x"))
+		}
+		synctest.Wait()
+		o.mu.Lock()
+		behind := o.waiting
+		o.mu.Unlock()
+		close(out.open)
+		o.flush()
+		if len(behind) != 4 || slices.ContainsFunc(behind, func(p *parcel) bool { return p != nil }) || o.waiting != nil {
+			t.Errorf("%d parcels waited, still there: %v, queue %v", len(behind), behind, o.waiting)
+		}
+	})
 }
 
 // TestAStoppedCommandGivesAStalledReaderUp: after a Ctrl-C burst must end, also when nobody reads.
