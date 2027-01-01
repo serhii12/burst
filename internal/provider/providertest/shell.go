@@ -90,7 +90,8 @@ func (g *ShellGuest) Runs() int {
 func (g *ShellGuest) Destroy() {
 	g.mu.Lock()
 	g.gone = true
-	sessions := slices.Clone(g.sessions)
+	sessions := g.sessions
+	g.sessions = nil
 	g.mu.Unlock()
 	for range 300 {
 		left := members(sessions)

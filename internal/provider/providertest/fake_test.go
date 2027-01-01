@@ -1014,6 +1014,9 @@ func TestDestroyEndsEachProcess(t *testing.T) {
 			if len(before) != 2 || len(left) != 0 {
 				t.Errorf("%d processes before the end of the sandbox and %d after it", len(before), len(left))
 			}
+			if len(g.sessions) != 0 {
+				t.Errorf("a second Destroy would end whoever has the PID of %v by then", g.sessions)
+			}
 			if _, err := g.spawn(t.Context(), []string{"true"}, time.Second); provider.AsFault(err) == nil || provider.AsFault(err).Kind != provider.FaultGone {
 				t.Errorf("a command after the end: %v", err)
 			}
