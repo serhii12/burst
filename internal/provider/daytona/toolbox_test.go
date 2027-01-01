@@ -2,6 +2,7 @@ package daytona
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -226,6 +227,41 @@ func TestWiderTokenIsRefused(t *testing.T) {
 	all := c.Requests("POST", "/access-token")
 	if body := string(all[len(all)-1].Body); body != `{"operations":["toolbox:exec","toolbox:fs"],"ports":[],"ttl_seconds":300}` {
 		t.Errorf("asks for %s", body)
+	}
+}
+
+// TestAMadeTokenIsNoRefusal: whatever cuts the reply off, Daytona has made the token.
+func TestAMadeTokenIsNoRefusal(t *testing.T) {
+	c := providertest.NewDaytona(t, false)
+	for about, broken := range map[string]error{"half a text": io.ErrUnexpectedEOF, "no time left": context.DeadlineExceeded, "a lost line": errors.New("connection reset")} {
+		a := adapter(t, c, func(cfg *Config) { cfg.Transport = torn(c.Transport, "/access-token", broken) })
+		ref, before := admitted(t, a), len(c.Requests("POST", "/access-token"))
+		_, err := a.Exec(t.Context(), ref, command("true"))
+		same(t, about, provider.AsFault(err), provider.FaultIsolation, provider.EffectAccepted, "bad_token")
+		if n := len(c.Requests("POST", "/access-token")) - before; n != 1 || provider.AsFault(err).Status != 201 {
+			t.Errorf("%s: %d tokens, %v", about, n, err)
+		}
+	}
+	a := adapter(t, c, nil)
+	ref := admitted(t, a)
+	c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+		if !strings.HasSuffix(r.URL.Path, "/access-token") {
+			return false
+		}
+		w.Header().Set("Content-Length", "500")
+		w.WriteHeader(201)
+		io.WriteString(w, `{"access_token":"minted_1","token_type":"Bea`)
+		return true
+	}
+	_, err := a.Exec(t.Context(), ref, command("true"))
+	same(t, "a server that stops in the middle", provider.AsFault(err), provider.FaultIsolation, provider.EffectAccepted, "bad_token")
+	for about, body := range map[string]string{"too long": `{"x":"` + strings.Repeat("x", replyMax) + `"}`, "no JSON": `{"access_token"`, "a name twice": `{"access_token":"minted_1","access_token":"minted_2"}`} {
+		says(c, "/access-token", 201, body)
+		_, err := a.Exec(t.Context(), ref, command("true"))
+		same(t, about, provider.AsFault(err), provider.FaultIsolation, provider.EffectAccepted, "bad_token")
+	}
+	if n := len(c.Requests("", "/toolbox")); n != 0 {
+		t.Errorf("%d requests to the toolbox", n)
 	}
 }
 
@@ -601,7 +637,43 @@ func TestTruncatedLogIsAFault(t *testing.T) {
 		}
 		refused(about, "bad_log", provider.FaultTerminal)
 	}
-	c.LogPage = nil
+	c.LogPage, c.ProcessPolls = nil, 1
+	// A process that is asked about can bring its log along, and then that is checked too.
+	polled := func(logs any) func(map[string]any) {
+		return func(p map[string]any) {
+			if _, launched := p["logs"]; !launched {
+				p["logs"] = logs
+			}
+		}
+	}
+	log := func(frames ...any) map[string]any {
+		return map[string]any{"frames": frames, "nextCursor": "c1", "truncatedHead": false, "eof": true}
+	}
+	cut := log(frame("stdout", "YQ=="))
+	cut["truncatedHead"] = true
+	for about, tt := range map[string]struct {
+		logs any
+		code string
+	}{
+		"polled, a frame without time":    {log(map[string]any{"cursor": "c1", "channel": "stdout", "data": "YQ=="}), "bad_log"},
+		"polled, an empty log":            {map[string]any{}, "bad_log"},
+		"polled, a log without its head":  {cut, "truncated"},
+		"polled, a log without an end":    {map[string]any{"frames": []any{}, "nextCursor": "", "truncatedHead": false}, "bad_log"},
+		"polled, no frames":               {map[string]any{"frames": nil, "nextCursor": "", "truncatedHead": false, "eof": true}, "bad_log"},
+		"polled, a null as frame":         {log(nil), "bad_log"},
+		"polled, a frame that is no text": {log(frame("stdout", "a b")), "bad_log"},
+		"polled, a list of logs":          {[]any{}, "wrong_process"},
+	} {
+		c.Finished = polled(tt.logs)
+		refused(about, tt.code, provider.FaultTerminal)
+	}
+	for about, logs := range map[string]any{"a null": nil, "a whole log": log(frame("stdout", "b25lCg=="))} {
+		c.Finished = polled(logs)
+		if res, err := a.Exec(t.Context(), ref, command("echo one")); err != nil || !res.Completed || string(res.Stdout) != "one\n" {
+			t.Errorf("polled, %s: %+v %v", about, res, err)
+		}
+	}
+	c.Finished, c.ProcessPolls = nil, 0
 	providertest.RefusesLongOutput(t, a, ref, func(stdout string) {
 		c.LogPage = func(p map[string]any) {
 			p["frames"] = []any{frame("stdout", base64.StdEncoding.EncodeToString([]byte(stdout)))}
@@ -818,6 +890,9 @@ type slowCloud struct {
 	late  int           // so many log pages come empty, although the process has ended
 	wait  string        // what the end of a wait says, when it says something odd
 	line  *httpx.Pacer
+
+	status string        // of the sandbox, when it doesn't run
+	look   chan struct{} // a look at the sandbox waits for its end
 }
 
 const recorded = `"tag":"l-1","kind":"exec","cwd":"/","stdin":"closed","keepLogs":"on_exit_ttl","createdAt":"2027-01-01T10:00:00Z","truncatedHead":false`
@@ -858,13 +933,18 @@ func (c *slowCloud) RoundTrip(r *http.Request) (*http.Response, error) {
 	switch route {
 	case "GET /api-keys/current":
 		return answer(200, goodKey), nil
+	case "DELETE ":
+		return answer(202, `{"id":"sbx_1","status":"deleting"}`), nil
 	case "GET ":
+		if c.look != nil {
+			<-c.look
+		}
 		labels := []string{}
 		for k, v := range c.s.Owner.Labels() {
 			labels = append(labels, fmt.Sprintf("%q:%q", k, v))
 		}
-		return answer(200, fmt.Sprintf(`{"id":"sbx_1",`+documented+`,"status":"running","version":3,"persistent":false,"spot":false,"port_map":[],"labels":{%s},"created_at":%q,"toolbox_proxy_url":"https://api.daytona.com/toolbox","lifecycle_policy":{"on_timeout":"delete","timeout_at":%q,"idle_expiry_seconds":null,"idle_timeout_at":null,"wake_on_request":false}}`,
-			strings.Join(labels, ","), c.born.Format(time.RFC3339), c.s.Owner.Expires.Add(2*time.Minute).Format(time.RFC3339))), nil
+		return answer(200, fmt.Sprintf(`{"id":"sbx_1",`+documented+`,"status":%q,"version":3,"persistent":false,"spot":false,"port_map":[],"labels":{%s},"created_at":%q,"toolbox_proxy_url":"https://api.daytona.com/toolbox","lifecycle_policy":{"on_timeout":"delete","timeout_at":%q,"idle_expiry_seconds":null,"idle_timeout_at":null,"wake_on_request":false}}`,
+			cmp.Or(c.status, "running"), strings.Join(labels, ","), c.born.Format(time.RFC3339), c.s.Owner.Expires.Add(2*time.Minute).Format(time.RFC3339))), nil
 	case "GET /network-policy":
 		return answer(200, `{"desired_revision":1,"applied_revision":1,"applied_start_id":"s","status":"`+policy+`","error":null,"desired":`+rules+`,"applied":`+rules+`}`), nil
 	case "POST /access-token":
@@ -1027,6 +1107,145 @@ func TestTheLineOutlivesNoAdmission(t *testing.T) {
 				same(t, "a command in the line", provider.AsFault(<-done), provider.FaultIsolation, sure, code)
 				if n := c.count("POST /toolbox/sbx_1/processes"); n != 1 {
 					t.Errorf("%d commands", n)
+				}
+			})
+		})
+	}
+}
+
+// inLine leaves call in the line of the Pacer, with its last request before the wire. When it reads the policy
+// first, then meanwhile starts something that stands in the line behind that.
+func inLine(t *testing.T, c *slowCloud, reads bool, meanwhile func(), call func() error) (release func(), done <-chan error) {
+	t.Helper()
+	take := func() func() {
+		free, err := c.line.Acquire(t.Context(), false)
+		if err != nil {
+			t.Error(err)
+			return func() {}
+		}
+		return free
+	}
+	free, ended, before := take(), make(chan error, 1), c.count("GET /network-policy")
+	go func() { ended <- call() }()
+	synctest.Wait()
+	if !reads {
+		return free, ended
+	}
+	meanwhile()
+	synctest.Wait()
+	held := make(chan func(), 1)
+	go func() { held <- take() }()
+	synctest.Wait()
+	free()
+	synctest.Wait()
+	if n := c.count("GET /network-policy") - before; n != 1 {
+		t.Errorf("%d looks at the policy, the call is not where it should be", n)
+	}
+	return func() { (<-held)() }, ended
+}
+
+// departed counts the tokens, and all that went to the toolbox.
+func (c *slowCloud) departed() int {
+	n := 0
+	for _, route := range c.calls {
+		if strings.Contains(route, " /toolbox/") || strings.HasSuffix(route, "/access-token") {
+			n++
+		}
+	}
+	return n
+}
+
+// TestATokenInTheLineIsNotMade: the sandbox loses its admission while the request for its token waits.
+func TestATokenInTheLineIsNotMade(t *testing.T) {
+	for about, tt := range map[string]struct {
+		remove bool
+		kind   provider.FaultKind
+		code   string
+	}{"a look finds a flaw": {false, provider.FaultIsolation, "approval_revoked"}, "a delete": {true, provider.FaultInactive, "sandbox_ended"}} {
+		t.Run(about, func(t *testing.T) {
+			slowly(t, time.Hour, slowCloud{}, func(t *testing.T, a *Adapter, c *slowCloud) {
+				ref, looked := provider.Ref{ID: "sbx_1"}, make(chan provider.Observation, 1)
+				release, done := inLine(t, c, true, func() {
+					if tt.remove {
+						return
+					}
+					c.status, c.look = "stopped", make(chan struct{})
+					go func() {
+						obs, err := a.Inspect(t.Context(), ref)
+						if err != nil {
+							t.Error(err)
+						}
+						looked <- obs
+					}()
+				}, func() error { _, err := a.Exec(t.Context(), ref, slowCommand()); return err })
+				if tt.remove {
+					if obs, err := a.Delete(t.Context(), ref, "k"); err != nil || obs.Phase != provider.PhaseRemoving {
+						t.Errorf("%+v %v", obs, err)
+					}
+				} else {
+					close(c.look)
+					if obs := <-looked; obs.Phase != provider.PhaseInactive {
+						t.Errorf("%+v", obs)
+					}
+				}
+				release()
+				same(t, about, provider.AsFault(<-done), tt.kind, sure, tt.code)
+				if n := c.count("POST /access-token"); n != 0 || c.departed() != 0 {
+					t.Errorf("%d tokens, sent %v", n, c.calls)
+				}
+			})
+		})
+	}
+}
+
+// TestNothingLeavesInTheLastMinute: each admission here ends after three minutes, and each request waits for
+// its turn until so much of it is left.
+func TestNothingLeavesInTheLastMinute(t *testing.T) {
+	ref := provider.Ref{ID: "sbx_1", WorkDir: "/w"}
+	exec := func(ctx context.Context, a *Adapter) error { _, err := a.Exec(ctx, ref, slowCommand()); return err }
+	get := func(ctx context.Context, a *Adapter) error {
+		_, err := a.Get(ctx, ref, "/w/a", &bytes.Buffer{}, 1)
+		return err
+	}
+	put := func(ctx context.Context, a *Adapter) error { return a.Put(ctx, ref, "/w/a", strings.NewReader("x"), 1) }
+	for about, tt := range map[string]struct {
+		call        func(context.Context, *Adapter) error
+		warm, reads bool
+		left        time.Duration
+		sent        bool
+	}{
+		"a command, 60s left":      {exec, true, false, time.Minute, true},
+		"a command, 59s left":      {exec, true, false, 59 * time.Second, false},
+		"a download, 59s left":     {get, true, false, 59 * time.Second, false},
+		"an upload, 59s left":      {put, true, true, 59 * time.Second, false},
+		"a token, 60s left":        {exec, false, true, time.Minute, true},
+		"a token, 59s left":        {exec, false, true, 59 * time.Second, false},
+		"a token, 30s left":        {exec, false, true, 30 * time.Second, false},
+		"a token, 1s after an end": {exec, false, true, -time.Second, false},
+	} {
+		t.Run(about, func(t *testing.T) {
+			slowly(t, time.Minute, slowCloud{}, func(t *testing.T, a *Adapter, c *slowCloud) {
+				end := time.Now().Add(3 * time.Minute)
+				if tt.warm {
+					if err := exec(t.Context(), a); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(time.Until(end) - 90*time.Second)
+				before := c.departed()
+				release, done := inLine(t, c, tt.reads, func() {}, func() error { return tt.call(t.Context(), a) })
+				time.Sleep(time.Until(end) - tt.left)
+				release()
+				err := <-done
+				if tt.sent { // the questions about it may come too late
+					if c.departed() == before {
+						t.Errorf("%v, sent %v", err, c.calls)
+					}
+					return
+				}
+				same(t, about, provider.AsFault(err), provider.FaultIsolation, sure, "approval_expired")
+				if n := c.departed() - before; n != 0 {
+					t.Errorf("%d requests left: %v", n, c.calls)
 				}
 			})
 		})

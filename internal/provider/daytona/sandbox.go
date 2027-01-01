@@ -98,9 +98,10 @@ func (r record) operation() {
 
 // A read with version 0 can be older than the last change, so it neither allows work nor proves an end.
 func (m machine) phase() provider.Phase {
-	switch m.status {
-	case "queued", "pending", "assigned", "booting":
+	if m.queued() {
 		return provider.PhasePending
+	}
+	switch m.status {
 	case "running":
 		if m.version == 0 {
 			return provider.PhasePending
@@ -361,11 +362,13 @@ func (a *Adapter) observe(ctx context.Context, ref provider.Ref, ended bool) (pr
 	switch {
 	case m.origin != "": // also while it ends, because its labels are those of another sandbox
 		return blame(m, unsafe(m.origin))
+	case m.oddPorts: // also when it has ended, because such a record proves nothing
+		return blame(m, unsafe("ports_exposed"))
 	case phase != provider.PhasePending && phase != provider.PhaseReady:
 		return told(m, phase, m.reason()), nil
 	case ended: // a flaw would only keep its deletion from ending
 		return told(m, provider.PhasePending, m.reason()), nil
-	case phase == provider.PhasePending && m.status != "running" && !m.bounded():
+	case m.queued() && !m.bounded():
 		return blame(m, misbuilt("bad_create_deadline"))
 	case phase == provider.PhasePending || a.c.ReaperOnly:
 		return told(m, provider.PhasePending, m.reason()), nil
@@ -494,8 +497,8 @@ func (w *walk) page(r record) ([]machine, string, error) {
 		m := row.machine()
 		need[string](row, "cursor")
 		switch {
-		case r.err() != nil || !sandboxID(m.id) || m.labels == nil:
-			return nil, "", w.pages.Broken("bad_row", "a row has no valid sandbox ID, no status or no labels")
+		case r.err() != nil || m.odd() || !sandboxID(m.id) || m.labels == nil:
+			return nil, "", w.pages.Broken("bad_row", "a row has no valid sandbox ID, no status or no labels, or a port or a date that is none")
 		case w.ids[m.id]:
 			return nil, "", w.pages.Broken("repeated_row", "a sandbox is in the list twice")
 		}

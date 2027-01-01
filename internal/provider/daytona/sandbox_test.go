@@ -526,6 +526,9 @@ func TestAQueuedCreateHasADeadline(t *testing.T) {
 		"a day":     func(s map[string]any) { s["create_timeout_at"] = time.Now().Add(24 * time.Hour).Format(time.RFC3339) },
 		"no create": func(s map[string]any) { s["created_at"] = nil },
 		"year 1":    func(s map[string]any) { s["create_timeout_at"] = "0001-01-01T00:00:00Z" },
+		"odd hour":  func(s map[string]any) { s["create_timeout_at"] = "2027-01-01T1:00:00Z" },
+		"no date":   func(s map[string]any) { s["create_timeout_at"] = "soon" },
+		"a number":  func(s map[string]any) { s["create_timeout_at"] = 1767261600 },
 	} {
 		c.Detail = change
 		t.Log(about)
@@ -759,6 +762,28 @@ func TestExposedPortsAreIsolationFaults(t *testing.T) {
 			t.Errorf("%s: %+v, then a command: %v", about, obs, err)
 		}
 	}
+}
+
+// TestAnOddPortProvesNothing: in no state, and not for a reaper. Its owner stays, so that it gets deleted.
+func TestAnOddPortProvesNothing(t *testing.T) {
+	c := providertest.NewDaytona(t, false)
+	ref, s := started(t, adapter(t, c, nil))
+	for _, status := range []string{"running", "queued", "booting", "stopped", "failed", "deleting", "deleted", "hibernating"} {
+		for _, reaper := range []bool{false, true} {
+			c.Detail = func(s map[string]any) {
+				if s["status"], s["port_map"] = status, []any{map[string]any{}}; status == "deleted" {
+					s["deleted_at"] = "2027-01-01T10:00:00Z"
+				}
+			}
+			obs, err := adapter(t, c, func(c *Config) { c.ReaperOnly = reaper }).Inspect(t.Context(), ref)
+			same(t, fmt.Sprintf("%s, reaper %v", status, reaper), provider.AsFault(err), provider.FaultIsolation, provider.EffectAccepted, "ports_exposed")
+			if obs.Owner != s.Owner || obs.Phase != provider.PhasePending {
+				t.Errorf("%s, reaper %v: %+v", status, reaper, obs)
+			}
+		}
+	}
+	_, err := rows(t, adapter(t, c, nil))
+	same(t, "the list", provider.AsFault(err), provider.FaultTerminal, unsure, "bad_row")
 }
 
 // TestABadLookTakesTheAdmissionBack: the token of an earlier command is still good, so only the admission
@@ -1072,6 +1097,9 @@ func TestListFailsClosed(t *testing.T) {
 		return `{"sandboxes":[` + rows + `],"total":1,"total_relation":"eq"` + tail + `}`
 	}
 	const last = `,"next_cursor":null`
+	ports := func(list string) string {
+		return strings.Replace(row("sbx_1", ""), `"port_map":[]`, `"port_map":[`+list+`]`, 1)
+	}
 	many := strings.Repeat(row("sbx_1", "")+",", 200) + row("sbx_1", "")
 	for about, tt := range map[string]struct{ body, code string }{
 		"whole":            {page(row("sbx_1", ""), last), ""},
@@ -1098,6 +1126,11 @@ func TestListFailsClosed(t *testing.T) {
 		"row_no_class":     {page(strings.Replace(row("sbx_1", ""), `"class":"linux",`, ``, 1), last), "bad_row"},
 		"row_odd_cpu":      {page(strings.Replace(row("sbx_1", ""), `"cpu":1`, `"cpu":"1"`, 1), last), "bad_row"},
 		"row_null_ports":   {page(strings.Replace(row("sbx_1", ""), `"port_map":[]`, `"port_map":null`, 1), last), "bad_row"},
+		"row_with_a_port":  {page(ports(`{"vm_port":22,"host_port":22,"proto":"tcp"}`), last), ""},
+		"row_empty_port":   {page(ports(`{}`), last), "bad_row"},
+		"row_port_0":       {page(ports(`{"vm_port":0,"host_port":22,"proto":"tcp"}`), last), "bad_row"},
+		"row_odd_proto":    {page(ports(`{"vm_port":22,"host_port":22,"proto":"icmp"}`), last), "bad_row"},
+		"row_odd_deadline": {page(strings.Replace(row("sbx_1", `,"create_timeout_at":"soon"`), `"running"`, `"booting"`, 1), last), "bad_row"},
 		"row_cased_fork":   {page(row("sbx_1", `,"Forked_From":"sbx_0"`), last), "bad_row"},
 		"oversized_page":   {page(many, last), "oversized_page"},
 		"circle":           {page(row("sbx_1", ""), `,"next_cursor":"same"`), "repeated_row"},

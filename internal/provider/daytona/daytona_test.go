@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -254,6 +256,9 @@ func TestV0SyncedKeyRejected(t *testing.T) {
 		"no delete":           {func(k map[string]any) { k["project_permissions"] = []string{"read:sandboxes"} }, provider.FaultAuth, "permission_missing"},
 		"no org":              {func(k map[string]any) { delete(k, "context") }, provider.FaultTerminal, "incomplete_reply"},
 		"an odd org":          {func(k map[string]any) { k["context"] = map[string]any{"org_id": "../x"} }, provider.FaultTerminal, "incomplete_reply"},
+		"a word as ID":        {func(k map[string]any) { k["id"] = "not-a-uuid" }, provider.FaultTerminal, "incomplete_reply"},
+		"an ID with no lines": {func(k map[string]any) { k["id"] = "6f1c2d9e8b3a4f579c1e2a7d5b4e0c13" }, provider.FaultTerminal, "incomplete_reply"},
+		"a letter too far":    {func(k map[string]any) { k["id"] = "6f1c2d9e-8b3a-4f57-9c1e-2a7d5b4e0c1g" }, provider.FaultTerminal, "incomplete_reply"},
 		"no project":          {func(k map[string]any) { delete(k, "project_id") }, provider.FaultTerminal, "incomplete_reply"},
 		"a null as grant":     {func(k map[string]any) { k["project_permissions"] = []any{nil} }, provider.FaultTerminal, "incomplete_reply"},
 		"in another spelling": {func(k map[string]any) { delete(k, "sync_to_v0"); k["Sync_To_V0"] = false }, provider.FaultConfig, "synced_to_v0"},
@@ -261,6 +266,8 @@ func TestV0SyncedKeyRejected(t *testing.T) {
 		c.KeyInfo = tt.change
 		_, err := adapter(t, c, nil).Inspect(t.Context(), provider.Ref{ID: "sbx_1"})
 		same(t, about, provider.AsFault(err), tt.kind, sure, tt.code)
+		_, err = adapter(t, c, nil).Preflight(t.Context())
+		same(t, about+", preflight", provider.AsFault(err), tt.kind, sure, tt.code)
 	}
 	for _, field := range []string{"id", "name", "created_at", "project_permissions", "context", "context project_name", "context org_name", "context org_id"} {
 		for _, gone := range []bool{true, false} {
@@ -279,6 +286,10 @@ func TestV0SyncedKeyRejected(t *testing.T) {
 	}
 	if n := len(c.Requests("", "/sandboxes")); n != 0 {
 		t.Errorf("%d requests with a key that is refused", n)
+	}
+	c.KeyInfo = func(k map[string]any) { k["id"] = "6F1C2D9E-8B3A-4F57-9C1E-2A7D5B4E0C13" }
+	if _, err := adapter(t, c, nil).Preflight(t.Context()); err != nil {
+		t.Errorf("a UUID in capitals is one too: %v", err)
 	}
 }
 
@@ -394,7 +405,7 @@ func TestKeySnapshotConsistentAcrossBindAndCall(t *testing.T) {
 	}
 }
 
-const goodKey = `{"id":"k","project_id":"` + providertest.ProjectID + `","name":"n","created_at":"2026-12-31T00:00:00Z","project_permissions":["read:sandboxes","write:sandboxes","delete:sandboxes","read:limits"],"sync_to_v0":false,"context":{"project_name":"p","org_id":"` + providertest.DaytonaOrg + `","org_name":"o"}}`
+const goodKey = `{"id":"6f1c2d9e-8b3a-4f57-9c1e-2a7d5b4e0c13","project_id":"` + providertest.ProjectID + `","name":"n","created_at":"2026-12-31T00:00:00Z","project_permissions":["read:sandboxes","write:sandboxes","delete:sandboxes","read:limits"],"sync_to_v0":false,"context":{"project_name":"p","org_id":"` + providertest.DaytonaOrg + `","org_name":"o"}}`
 
 // wire is a cloud without a socket.
 type wire func(*http.Request) (*http.Response, error)
@@ -521,8 +532,16 @@ func TestPreflight(t *testing.T) {
 	}
 	c.Budget = nil
 	const budget = `{"monthly_limit_cents":null,"period_start_date":null,"created_at":null,"updated_at":null`
+	since := func(day string) string {
+		return strings.Replace(budget, `"period_start_date":null`, `"period_start_date":`+day, 1) + `}`
+	}
+	says(c, "/usage/budget", 200, since(`"2028-02-29"`))
+	if info, err = a.Preflight(t.Context()); err != nil || len(info.Warnings) != 1 {
+		t.Errorf("a real day: %+v %v", info, err)
+	}
 	for _, body := range []string{
 		budget + `,"stop_at":"2027-01-01T00:00:00Z","stop_at":null}`, budget + `,"Stop_At":"2027-01-01T00:00:00Z"}`, budget + `,"stop_at":"soon"}`, budget + `,"exceeded_at":"2027-01-01T1:00:00Z"}`, budget + `,"spent_cents":"7"}`,
+		since(`"2026-02-31"`), since(`"2026-2-01"`), since(`"2026-02-01T00:00:00Z"`), since(`""`), since(`20260201`),
 		strings.Replace(budget, `"monthly_limit_cents":null,`, ``, 1) + `}`, strings.Replace(budget, `,"updated_at":null`, ``, 1) + `}`, budget, `{}`, `[]`, `null`, ``,
 	} {
 		says(c, "/usage/budget", 200, body)
@@ -576,6 +595,61 @@ func TestPreflight(t *testing.T) {
 	before := len(c.Requests("", ""))
 	if info, err = adapter(t, c, func(c *Config) { c.ReaperOnly, c.AllowUncapped, c.Image = true, false, "" }).Preflight(t.Context()); err != nil || len(c.Requests("", "")) != before+1 {
 		t.Errorf("a reaper needs no more than its key: %+v %v", info, err)
+	}
+}
+
+// torn gives only the first bytes of each reply to a path that ends in part, and then err.
+func torn(base http.RoundTripper, part string, err error) http.RoundTripper {
+	return wire(func(r *http.Request) (*http.Response, error) {
+		resp, failed := base.RoundTrip(r)
+		if failed == nil && strings.HasSuffix(r.URL.Path, part) {
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(io.LimitReader(resp.Body, 20), iotest.ErrReader(err)), resp.Body}
+		}
+		return resp, failed
+	})
+}
+
+// TestATornBudgetIsNoWarning: only a budget that Daytona doesn't give out may be missing.
+func TestATornBudgetIsNoWarning(t *testing.T) {
+	const budget = `{"monthly_limit_cents":1000,"period_start_date":"2027-01-01","created_at":null,"updated_at":null,"exceeded_at":"2027-01-01T00:00:00Z"}`
+	limits := strings.ReplaceAll(`{"sandbox_timeout":{"max_seconds":86400,"ceiling_seconds":86400},"sandboxes":{"concurrent":#,"total":#,"windows_concurrent":#,"persistent":#,"queued":#},"gpus":{"concurrent":#},"image_builds":{"concurrent":#},
+		"storage":{"volumes":#,"images":#,"snapshots":#},"secrets_per_project":#,"api_keys_per_project":#,"api_keys_per_organization":#}`, "#", `{"limit":null,"usage":0}`)
+	for about, tt := range map[string]struct {
+		replies []int // the last one comes again and again, and each 200 is torn
+		warns   bool
+	}{"torn": {[]int{200}, false}, "torn, then away": {[]int{200, 503}, false}, "away, then torn": {[]int{503, 200}, false}, "away": {[]int{503}, true}, "not for this key": {[]int{403}, true}, "no such route": {[]int{404}, true}} {
+		t.Run(about, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				asked := 0
+				cloud := wire(func(r *http.Request) (*http.Response, error) {
+					switch {
+					case r.URL.Path == "/api-keys/current":
+						return answer(200, strings.Replace(goodKey, `"read:limits"`, `"read:limits","read:spending"`, 1)), nil
+					case strings.HasSuffix(r.URL.Path, "/limits"):
+						return answer(200, limits), nil
+					}
+					status := tt.replies[min(asked, len(tt.replies)-1)]
+					if asked++; status == 200 {
+						return torn(wire(func(*http.Request) (*http.Response, error) { return answer(200, budget), nil }), "/usage/budget", io.ErrUnexpectedEOF).RoundTrip(r)
+					}
+					return answer(status, envelope(map[int]string{403: "FORBIDDEN", 404: "NOT_FOUND", 503: "SERVICE_UNAVAILABLE"}[status], "DAYTONA_API")), nil
+				})
+				a, err := New(Config{Account: account(), Image: "img_1", AllowUncapped: true, Key: func() string { return "k" }, Transport: cloud})
+				if err != nil {
+					t.Fatal(err)
+				}
+				info, err := a.Preflight(t.Context())
+				if warned := slices.Contains(info.Warnings, "the budget of the project can't be read"); warned != tt.warns || (err == nil) != tt.warns || asked == 0 {
+					t.Errorf("%q %v after %d requests", info.Warnings, err, asked)
+				}
+				if f := provider.AsFault(err); f != nil && (f.Status != 200 || f.Outage()) {
+					t.Errorf("%+v", f)
+				}
+			})
+		})
 	}
 }
 

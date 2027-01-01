@@ -150,6 +150,35 @@ func TestOnlyRealDatesAreRead(t *testing.T) {
 	}
 }
 
+func TestOnlyRealDaysAreRead(t *testing.T) {
+	for day, good := range map[string]bool{
+		`"2026-02-28"`: true, `"2028-02-29"`: true, `"0001-01-01"`: true, `null`: true,
+		`"2026-02-31"`: false, `"2026-02-29"`: false, `"2026-13-01"`: false, `"2026-00-10"`: false, `"2026-01-00"`: false, `"2026-2-01"`: false, `"2026-02-1"`: false, `"26-02-01"`: false, `"2026/02/01"`: false, `"20260201"`: false,
+		`"2026-02-01 "`: false, `" 2026-02-01"`: false, `"2026-02-01Z"`: false, `"2026-02-01T00:00:00Z"`: false, `"+026-02-01"`: false, `""`: false, `20260201`: false, `["2026-02-01"]`: false, `false`: false,
+	} {
+		r := read([]byte(`{"day":` + day + `}`))
+		if r.date("day"); (r.err() == nil) != good {
+			t.Errorf("%s: %v", day, r.err())
+		}
+	}
+}
+
+// TestOddPortsAreMarked: the owner stays readable, and the caller refuses the record.
+func TestOddPortsAreMarked(t *testing.T) {
+	const port = `{"vm_port":1,"host_port":65535,"proto":"udp"}`
+	for ports, odd := range map[string]bool{
+		port: false, port + `,{"vm_port":22,"host_port":22,"proto":"tcp","new":1}`: false,
+		`{}`: true, port + `,{}`: true, `{},` + port: true, `{"host_port":1,"proto":"tcp"}`: true, `{"vm_port":1,"proto":"tcp"}`: true, `{"vm_port":1,"host_port":1}`: true,
+		`{"vm_port":0,"host_port":1,"proto":"tcp"}`: true, `{"vm_port":1,"host_port":65536,"proto":"tcp"}`: true, `{"vm_port":-1,"host_port":1,"proto":"tcp"}`: true, `{"vm_port":1.5,"host_port":1,"proto":"tcp"}`: true,
+		`{"vm_port":"1","host_port":1,"proto":"tcp"}`: true, `{"vm_port":null,"host_port":1,"proto":"tcp"}`: true, `{"vm_port":1,"host_port":1,"proto":"TCP"}`: true, `{"vm_port":1,"host_port":1,"proto":null}`: true, `{"VM_Port":1,"host_port":1,"proto":"tcp"}`: true,
+	} {
+		m, err := parsed(strings.Replace(running, `"port_map":[]`, `"port_map":[`+ports+`]`, 1))
+		if err != nil || m.odd() != odd || m.ports == 0 || m.labels["a"] != "b" {
+			t.Errorf("%s: %+v %v", ports, m, err)
+		}
+	}
+}
+
 func TestEachDocumentedFieldIsWanted(t *testing.T) {
 	refused(t, `"name":"n",>`, `"class":"linux",>`, `"cpu":1,>`, `"cores_max":1,>`, `"memory_mib":4096,>`, `"disk_mib":10240,>`, `,"region_id":"us">`, `"port_map":[],>`, `,"wake_on_request":false>`,
 		`"name":"n">"name":null`, `"class":"linux">"class":1`, `"class":"linux">"class":"toaster"`, `"cpu":1>"cpu":"1"`, `"cores_max":1>"cores_max":null`, `"memory_mib":4096>"memory_mib":40960000000`, `"disk_mib":10240>"disk_mib":1.5`,

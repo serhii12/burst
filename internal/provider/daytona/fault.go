@@ -264,9 +264,10 @@ func incomplete(op string, status int, err error) *provider.Fault {
 	return &provider.Fault{Provider: name, Op: op, Status: status, Code: codeIncomplete, Err: err}
 }
 
-// garbled is a success with a text that nobody can read. The cloud has done what it was asked for.
+// garbled is a success with a text that nobody can read, or with half of one. The cloud has done what it
+// was asked for.
 func garbled(f *provider.Fault) bool {
-	return f.Status/100 == 2 && f.Kind == provider.FaultTerminal
+	return f.Status/100 == 2
 }
 
 func refusedKey(f *provider.Fault) bool {

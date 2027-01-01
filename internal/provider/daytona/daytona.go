@@ -213,6 +213,7 @@ func (a *Adapter) Traits() provider.Traits {
 // checked, also when the key file changes in between.
 type control struct {
 	http   *httpx.Client
+	over   func(wire http.RoundTripper) *httpx.Client
 	sum    [sha256.Size]byte
 	until  time.Time
 	org    string
@@ -240,11 +241,14 @@ func (a *Adapter) bind(ctx context.Context, op string) (*control, error) {
 	if b := a.bound.Load(); b.fits(sum) {
 		return b, nil
 	}
-	b := &control{sum: sum, until: time.Now().Add(bindingLife), http: httpx.New(httpx.Options{
-		BaseURL: a.c.ControlURL, Transport: a.c.Transport, Pacer: a.c.Pacer, UserAgent: a.c.UserAgent,
-		Auth:  func(h http.Header) { h.Set("Authorization", "Bearer "+key) },
-		Fault: func(se *httpx.StatusError) *provider.Fault { return controlFault("", se) },
-	})}
+	over := func(wire http.RoundTripper) *httpx.Client {
+		return httpx.New(httpx.Options{
+			BaseURL: a.c.ControlURL, Transport: wire, Pacer: a.c.Pacer, UserAgent: a.c.UserAgent,
+			Auth:  func(h http.Header) { h.Set("Authorization", "Bearer "+key) },
+			Fault: func(se *httpx.StatusError) *provider.Fault { return controlFault("", se) },
+		})
+	}
+	b := &control{sum: sum, until: time.Now().Add(bindingLife), over: over, http: over(a.c.Transport)}
 	// A cleanup may wait for this request of somebody else, so it never stands in the line of a wave.
 	r, err := a.ask(ctx, b, "preflight", httpx.Req{Method: "GET", Path: "/api-keys/current", Replay: true, Cleanup: true}, http.StatusOK, replyMax)
 	if err == nil {
@@ -268,14 +272,15 @@ func (b *control) accept(r record, c Config) error {
 	owner, _ := r.inner("context")
 	b.org, b.grants = need[string](owner, "org_id"), r.texts("project_permissions")
 	mine := need[string](r, "project_id") == c.Account.AccountID
-	filled[string](r, "id", "name")
+	id := need[string](r, "id")
+	filled[string](r, "name")
 	filled[string](owner, "project_name", "org_name")
 	filled[[]json.RawMessage](r, "project_permissions")
 	r.whenever("created_at")
 	switch {
 	case synced == nil || *synced || either[string](r, "imported_from") != "":
 		return refuse(provider.FaultConfig, "synced_to_v0", "the key also works on Daytona v0, so make one in a project of its own, without the v0 sync")
-	case r.err() != nil || !tenantID(b.org):
+	case r.err() != nil || !uuid(id) || !tenantID(b.org):
 		return incomplete("", http.StatusOK, errFields)
 	case !mine:
 		return refuse(provider.FaultConfig, "wrong_project", "the key belongs to another project than account_id says")
@@ -301,11 +306,15 @@ func (b *control) may(op string, grants ...string) error {
 }
 
 func (a *Adapter) ask(ctx context.Context, b *control, op string, r httpx.Req, want int, limit int64) (record, error) {
+	return a.askOver(ctx, b, b.http, op, r, want, limit)
+}
+
+func (a *Adapter) askOver(ctx context.Context, b *control, client *httpx.Client, op string, r httpx.Req, want int, limit int64) (record, error) {
 	if strings.HasPrefix(r.Path, "/toolbox") {
 		return record{}, provider.Reject(provider.FaultTerminal, name, op, "the key may not go to the toolbox")
 	}
 	r.Strict = true
-	rec, err := fetch(ctx, b.http, op, r, want, limit, controlFault)
+	rec, err := fetch(ctx, client, op, r, want, limit, controlFault)
 	if err != nil && refusedKey(provider.AsFault(err)) {
 		a.bound.CompareAndSwap(b, nil)
 	}
@@ -442,7 +451,7 @@ func (a *Adapter) budget(ctx context.Context, b *control, info *provider.Account
 		return nil
 	}
 	r.present("monthly_limit_cents", "period_start_date", "created_at", "updated_at")
-	either[string](r, "period_start_date")
+	r.date("period_start_date")
 	r.when("created_at")
 	r.when("updated_at")
 	r.when("evaluated_at")

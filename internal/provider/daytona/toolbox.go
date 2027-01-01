@@ -52,12 +52,8 @@ type guest struct {
 }
 
 func (a *Adapter) open(id string, number uint64, t token, until time.Time) *guest {
-	gate := checkpoint{wire: a.c.Transport, pass: func() error {
-		_, err := a.approved(id, number, 0)
-		return err
-	}}
 	return &guest{until: until, http: httpx.New(httpx.Options{
-		BaseURL: a.c.ToolboxURL + "/" + url.PathEscape(id), Transport: gate, Pacer: a.c.Pacer, UserAgent: a.c.UserAgent,
+		BaseURL: a.c.ToolboxURL + "/" + url.PathEscape(id), Transport: a.checkpoint(id, number), Pacer: a.c.Pacer, UserAgent: a.c.UserAgent,
 		Auth:  func(h http.Header) { h.Set("Authorization", "Bearer "+t.reveal()) },
 		Fault: func(se *httpx.StatusError) *provider.Fault { return toolboxFault("", se) },
 	})}
@@ -174,20 +170,21 @@ func (c *call) guest(ctx context.Context, notAfter time.Time, fresh bool) (*gues
 	if !notAfter.IsZero() {
 		life = min(life, max(int64(time.Until(notAfter)/time.Second), tokenLeast))
 	}
-	r, err := c.a.ask(ctx, c.b, c.op, httpx.Req{Method: "POST", Path: "/sandboxes/" + url.PathEscape(c.id) + "/access-token", NotAfter: notAfter,
+	line := c.b.over(c.a.checkpoint(c.id, c.number))
+	r, err := c.a.askOver(ctx, c.b, line, c.op, httpx.Req{Method: "POST", Path: "/sandboxes/" + url.PathEscape(c.id) + "/access-token", NotAfter: notAfter,
 		JSON: mintRequest{Operations: []string{"toolbox:exec", "toolbox:fs"}, Ports: []int{}, TTL: life}}, http.StatusCreated, replyMax)
-	flawed := func(code string) (*guest, error) {
-		return nil, &provider.Fault{Kind: provider.FaultIsolation, Effect: provider.EffectAccepted, Provider: name, Op: c.op, Status: http.StatusCreated, Code: code}
+	flawed := func(status int, code string) (*guest, error) {
+		return nil, &provider.Fault{Kind: provider.FaultIsolation, Effect: provider.EffectAccepted, Provider: name, Op: c.op, Status: status, Code: code}
 	}
 	if err != nil {
-		if garbled(provider.AsFault(err)) {
-			return flawed("bad_token")
+		if f := provider.AsFault(err); garbled(f) {
+			return flawed(f.Status, "bad_token")
 		}
 		return unsent(err)
 	}
 	t, until, flaw := c.b.mint(r, time.Duration(life)*time.Second)
 	if flaw != "" {
-		return flawed(flaw)
+		return flawed(http.StatusCreated, flaw)
 	}
 	g = c.a.open(c.id, c.number, t, until)
 	c.a.lend(c.id, c.number, g)
@@ -203,7 +200,7 @@ func (c *call) corroborate(ctx context.Context, f *provider.Fault) *provider.Fau
 		return f
 	}
 	m, err := c.a.machine(ctx, c.b, c.op, c.id, false)
-	if err != nil || m.status == "running" {
+	if err != nil || m.odd() || m.status == "running" {
 		return f
 	}
 	return &provider.Fault{Kind: provider.FaultInactive, Effect: f.Effect, Provider: name, Op: c.op, Status: f.Status, Code: "sandbox_ended"}
@@ -450,7 +447,13 @@ func (c *call) follow(ctx context.Context, t *transcript) error {
 	if err != nil {
 		return err
 	}
-	return t.process(r)
+	if err := t.process(r); err != nil {
+		return err
+	}
+	if logs, ok := r.inner("logs"); ok { // the route of the logs brings these frames again, so nobody keeps them here
+		return (&transcript{seen: map[string]bool{}, frames: map[string]bool{}}).page(logs)
+	}
+	return nil
 }
 
 // form returns what stands before and after the file, so that the file itself is never in memory.

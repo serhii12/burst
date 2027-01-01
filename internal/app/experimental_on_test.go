@@ -644,7 +644,7 @@ func (c *smallDaytona) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /api-keys/current":
-		return reply(200, `{"id":"k","name":"n","created_at":"2000-01-01T00:00:00Z","project_id":"`+providertest.ProjectID+`","project_permissions":["read:sandboxes","write:sandboxes","delete:sandboxes","read:limits"],"sync_to_v0":false,"context":{"project_name":"p","org_name":"o","org_id":"`+providertest.DaytonaOrg+`"}}`)
+		return reply(200, `{"id":"6f1c2d9e-8b3a-4f57-9c1e-2a7d5b4e0c13","name":"n","created_at":"2000-01-01T00:00:00Z","project_id":"`+providertest.ProjectID+`","project_permissions":["read:sandboxes","write:sandboxes","delete:sandboxes","read:limits"],"sync_to_v0":false,"context":{"project_name":"p","org_name":"o","org_id":"`+providertest.DaytonaOrg+`"}}`)
 	case "GET /orgs/" + providertest.DaytonaOrg + "/limits":
 		return reply(200, strings.ReplaceAll(`{"sandbox_timeout":{"max_seconds":86400,"ceiling_seconds":86400},"sandboxes":{"concurrent":NONE,"total":NONE,"windows_concurrent":NONE,"persistent":NONE,"queued":NONE},"gpus":{"concurrent":NONE},"image_builds":{"concurrent":NONE},
 "storage":{"volumes":NONE,"images":NONE,"snapshots":NONE},"secrets_per_project":NONE,"api_keys_per_project":NONE,"api_keys_per_organization":NONE}`, "NONE", `{"limit":null,"usage":0}`))

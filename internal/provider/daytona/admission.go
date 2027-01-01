@@ -142,6 +142,13 @@ type checkpoint struct {
 	pass func() error
 }
 
+func (a *Adapter) checkpoint(id string, number uint64) checkpoint {
+	return checkpoint{wire: a.c.Transport, pass: func() error {
+		_, err := a.approved(id, number, tokenLeast*time.Second)
+		return err
+	}}
+}
+
 func (c checkpoint) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err := c.pass(); err != nil {
 		if r.Body != nil {

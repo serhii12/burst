@@ -44,6 +44,9 @@ func (r record) err() error {
 	return *r.flaw
 }
 
+// apart keeps a flaw of one field from spoiling the rest, which still says whose sandbox it is.
+func (r record) apart() record { return record{fields: r.fields, flaw: new(wireError)} }
+
 func (r record) refuse() {
 	if *r.flaw == "" {
 		*r.flaw = errFields
@@ -128,6 +131,17 @@ func (r record) when(name string) instant {
 		return instant{}
 	}
 	return instant{at: at, set: true}
+}
+
+// date wants a day of the calendar, such as 2027-01-31.
+func (r record) date(name string) {
+	day := maybe[string](r, name)
+	if day == nil {
+		return
+	}
+	if _, ok := rfc3339(*day + "T00:00:00Z"); !ok || len(*day) != len(time.DateOnly) {
+		r.refuse()
+	}
 }
 
 func (r record) whenever(name string) instant {
@@ -260,12 +274,16 @@ func sandboxID(s string) bool {
 	return plainID(s)
 }
 
-func tenantID(s string) bool {
-	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' || strings.ToLower(s) != s {
+func uuid(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
 		return false
 	}
 	raw, err := hex.DecodeString(strings.ReplaceAll(s, "-", ""))
-	return err == nil && len(raw) == 16 && strings.Trim(s, "0-") != ""
+	return err == nil && len(raw) == 16
+}
+
+func tenantID(s string) bool {
+	return uuid(s) && strings.ToLower(s) == s && strings.Trim(s, "0-") != ""
 }
 
 type machine struct {
@@ -274,10 +292,12 @@ type machine struct {
 	labels            map[string]string
 	created           instant
 	startBy           instant
+	undated           bool // the deadline of its create is there, but it is no date
 	deleted           instant
 	ephemeral         bool
 	origin            string // what it is a copy of
 	ports             int
+	oddPorts          bool // one of them is not what the document says
 	toolbox           string
 	life              lifecycle
 }
@@ -300,11 +320,44 @@ func (r record) lifecycle(name string) lifecycle {
 	return lifecycle{action: either[string](life, "on_timeout"), end: life.when("timeout_at"), idle: !off}
 }
 
+// odd is a flaw that Inspect reports next to the owner. Nobody else may trust such a record.
+func (m machine) odd() bool { return m.undated || m.oddPorts }
+
+func (m machine) queued() bool {
+	switch m.status {
+	case "queued", "pending", "assigned", "booting":
+		return true
+	}
+	return false
+}
+
+func (r record) ports() (n int, odd bool) {
+	rows := r.rows("port_map")
+	for _, row := range rows {
+		p := row.apart()
+		for _, side := range []string{"vm_port", "host_port"} {
+			if port := need[int32](p, side); port < 1 || port > 65535 {
+				p.refuse()
+			}
+		}
+		if proto := need[string](p, "proto"); proto != "tcp" && proto != "udp" {
+			p.refuse()
+		}
+		odd = odd || p.err() != nil
+	}
+	return len(rows), odd
+}
+
 func (r record) machine() machine {
+	start := r.apart()
 	m := machine{
 		id: need[string](r, "id"), status: need[string](r, "status"), cause: either[string](r, "error"), version: -1,
-		labels: r.labels(), created: r.when("created_at"), startBy: r.when("create_timeout_at"), deleted: r.when("deleted_at"),
-		toolbox: either[string](r, "toolbox_proxy_url"), ports: len(r.rows("port_map")), life: r.lifecycle("lifecycle_policy"),
+		labels: r.labels(), created: r.when("created_at"), startBy: start.when("create_timeout_at"), deleted: r.when("deleted_at"),
+		toolbox: either[string](r, "toolbox_proxy_url"), life: r.lifecycle("lifecycle_policy"),
+	}
+	m.ports, m.oddPorts = r.ports()
+	if m.undated = start.err() != nil; m.undated && !m.queued() {
+		r.refuse()
 	}
 	filled[string](r, "name", "region_id")
 	filled[float64](r, "cpu", "cores_max")
