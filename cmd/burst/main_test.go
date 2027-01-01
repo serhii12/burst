@@ -62,7 +62,7 @@ func TestAFullStderrBlocksNoSignal(t *testing.T) {
 	signals, done, abort, ended := make(chan os.Signal), make(chan struct{}), make(chan struct{}), make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
-		watch(signals, done, func() { close(stopped) }, abort, w)
+		watch(signals, done, func() { close(stopped) }, abort, w, "burst: stopping\n")
 		close(ended)
 	}()
 	soon := func(what string, c <-chan struct{}) {

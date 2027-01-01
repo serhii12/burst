@@ -62,6 +62,8 @@ const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up
   burst wave    [flags] --jobs FILE        many jobs, one JSON object per line
   burst wave    [flags] --shards M -- CMD  the same job M times, with {i} and {n}
   burst status  [LEASE | --wave ID]        what is running and what is left
+  burst watch   [WAVE] [--plain]           follow a wave in the terminal
+  burst ui      [--wave ID] [--addr A]     the same in a browser, on 127.0.0.1 only
   burst cancel  LEASE | --wave ID | --all  stop jobs
   burst collect LEASE [--wait] [--out DIR] finish a job whose process died
   burst apply   LEASE [--check] [--force]  put a reviewed patch into your tree
@@ -123,6 +125,7 @@ func Main(ctx context.Context, env Env) int {
 	commands := map[string]func(context.Context, []string) (int, error){
 		"run": a.run, "wave": a.wave, "status": a.status, "cancel": a.cancel, "collect": a.collect, "apply": a.apply,
 		"reap": a.reap, "doctor": a.doctor, "init": a.init, "prune": a.prune, "print": a.print, "version": a.version, "upgrade": a.upgrade, "demo": a.demo,
+		"watch": a.watch, "ui": a.ui,
 	}
 	cmd, ok := commands[name]
 	if !ok {
@@ -243,9 +246,21 @@ func (a *app) stateDir(c config) string {
 }
 
 func (a *app) load(ctx context.Context, u use) (config, *lease.Store, error) {
+	c, err := a.settings(ctx, u)
+	if err != nil {
+		return c, nil, err
+	}
+	s, err := lease.Open(a.stateDir(c))
+	if err != nil {
+		return c, nil, refuse(codeConfig, "burst doctor", err)
+	}
+	return c, s, nil
+}
+
+func (a *app) settings(ctx context.Context, u use) (config, error) {
 	path, err := filepath.Abs(a.config)
 	if err != nil {
-		return config{}, nil, refuse(codeConfig, "", err)
+		return config{}, refuse(codeConfig, "", err)
 	}
 	c, err := loadConfig(path, u)
 	if err != nil {
@@ -253,18 +268,14 @@ func (a *app) load(ctx context.Context, u use) (config, *lease.Store, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			next = "burst init"
 		}
-		return c, nil, refuse(codeConfig, next, err)
+		return c, refuse(codeConfig, next, err)
 	}
 	for what, p := range map[string]string{"patch_dir": c.PatchDir, "state_dir": a.stateDir(c)} {
 		if err := a.allowed(ctx, what, p); err != nil {
-			return c, nil, err
+			return c, err
 		}
 	}
-	s, err := lease.Open(a.stateDir(c))
-	if err != nil {
-		return c, nil, refuse(codeConfig, "burst doctor", err)
-	}
-	return c, s, nil
+	return c, nil
 }
 
 type ready struct {

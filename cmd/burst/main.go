@@ -25,7 +25,7 @@ func run() int {
 	defer signal.Stop(signals)
 	abort, done := make(chan struct{}), make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Go(func() { watch(signals, done, cancel, abort, os.Stderr) })
+	wg.Go(func() { watch(signals, done, cancel, abort, os.Stderr, app.InterruptNotice(os.Args[1:])) })
 	defer wg.Wait()
 	defer close(done)
 	return app.Main(ctx, app.Env{Args: os.Args[1:], Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Abort: abort})
@@ -70,7 +70,7 @@ func stepSignal(state signalState, stoppingAt, now time.Time, ev signalEvent) (n
 	return state, stoppingAt, actNone
 }
 
-func watch(signals <-chan os.Signal, done <-chan struct{}, stop func(), abort chan<- struct{}, stderr io.Writer) {
+func watch(signals <-chan os.Signal, done <-chan struct{}, stop func(), abort chan<- struct{}, stderr io.Writer, notice string) {
 	state, stoppingAt, action := sigRunning, time.Time{}, actNone
 	for {
 		select {
@@ -89,7 +89,7 @@ func watch(signals <-chan os.Signal, done <-chan struct{}, stop func(), abort ch
 		case actStopNotice:
 			stop()
 			// Nobody may read stderr. A full pipe must not keep the next signal waiting.
-			go io.WriteString(stderr, "burst: stopping, sandboxes are being deleted. Press Ctrl-C again to give up\n")
+			go io.WriteString(stderr, notice)
 		case actAbort:
 			close(abort)
 		}
