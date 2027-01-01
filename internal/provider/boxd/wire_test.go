@@ -290,10 +290,17 @@ func FuzzParse(f *testing.F) {
 	f.Add(uint8(9), v.encode("ExecChunk", node{"data": []byte("x"), "exit_code": -1, "is_stderr": true}))
 	f.Add(uint8(10), v.encode("FsReadChunk", node{"entry": node{"path": []byte("/f"), "size": 3}, "eof": true}))
 	f.Add(uint8(1), v.encode("VarListReply", node{"vars": []node{{"name": "A_KEY", "kind": "secret", "scope": "unattached", "domains": []string{"a.example"}, "replace_in": []string{"headers"}}}}))
+	f.Add(uint8(1), unhex(f, "0a01ff"))     // a row that is none
+	f.Add(uint8(1), unhex(f, "0a033201ff")) // a host that is no UTF-8
 	f.Add(uint8(2), v.encode("ListRegionsResponse", node{"regions": []node{{"id": "fra", "latitude": 1.5}}, "org_id": "o"}))
 	all := decoders()
 	f.Fuzz(func(t *testing.T, which uint8, b []byte) {
 		message := names[int(which)%len(names)]
+		var rows []secretRow
+		var broken error
+		if message == "VarListReply" { // before the codec, which gives up on a broken row
+			rows, broken = decodeSecrets(b)
+		}
 		got, err := all[message](b)
 		if err != nil {
 			return
@@ -304,8 +311,7 @@ func FuzzParse(f *testing.F) {
 		}
 		text := func(n node, name string) string { s, _ := n[name].(string); return s }
 		if message == "VarListReply" {
-			rows, err := decodeSecrets(b)
-			if err != nil {
+			if broken != nil {
 				return
 			}
 			vars, _ := n["vars"].([]node)
