@@ -299,7 +299,7 @@ func TestCreateBody(t *testing.T) {
 			ref, s := started(t, a)
 			r := c.Requests("POST", "/v2/sandboxes")[0]
 			b := r.JSON()
-			for k, v := range map[string]any{"templateID": "burst-base", "timeout": 3900.0, "cpuCount": 2.0, "memoryMB": 4096.0, "autoPause": false, "pausedRetentionSeconds": 3600.0, "allow_internet_access": tt.access} {
+			for k, v := range map[string]any{"templateID": "burst-base", "timeout": 3900.0, "autoPause": false, "pausedRetentionSeconds": 3600.0, "allow_internet_access": tt.access} {
 				if b[k] != v {
 					t.Errorf("%s = %v, want %v", k, b[k], v)
 				}
@@ -312,7 +312,7 @@ func TestCreateBody(t *testing.T) {
 					t.Errorf("%s = %s, want %s", k, raw, v)
 				}
 			}
-			for _, bad := range []string{"mcp", "iam", "volumeMounts", "autoPauseMemory"} {
+			for _, bad := range []string{"cpuCount", "memoryMB", "mcp", "iam", "volumeMounts", "autoPauseMemory"} {
 				if _, ok := b[bad]; ok {
 					t.Errorf("sends %s", bad)
 				}
@@ -936,31 +936,30 @@ func TestEnvdVersions(t *testing.T) {
 
 func TestPreflight(t *testing.T) {
 	build := func(change map[string]any) map[string]any {
-		out := map[string]any{"cpuCount": 2, "maxCpuCount": 8, "memoryMB": 4096, "maxMemoryMB": 16384, "envdVersion": "0.12.0"}
+		out := map[string]any{"cpuCount": 2, "memoryMB": 4096, "envdVersion": "0.12.0"}
 		for k, v := range change {
-			if out[k] = v; v == nil {
-				delete(out, k)
-			}
+			out[k] = v
 		}
 		return out
 	}
-	fixed := map[string]any{"maxCpuCount": nil, "maxMemoryMB": nil}
+	resizable := map[string]any{"maxCpuCount": 8, "maxMemoryMB": 16384}
 	for name, tt := range map[string]struct {
 		build map[string]any
 		size  provider.Size
 		want  string // part of the error, "" for none
 	}{
-		"small":             {build(nil), provider.SizeSmall, ""},
-		"large":             {build(nil), provider.SizeLarge, ""},
-		"no size":           {build(fixed), provider.SizeUnset, ""},
-		"fixed small":       {build(fixed), provider.SizeSmall, ""},
-		"fixed medium":      {build(fixed), provider.SizeMedium, "docs/providers.md"},
-		"fixed memory":      {build(map[string]any{"maxMemoryMB": nil}), provider.SizeMedium, "4096 to 4096 MiB"},
-		"few CPUs":          {build(map[string]any{"maxCpuCount": 4}), provider.SizeLarge, "2 to 4 vCPUs"},
-		"starts too large":  {build(map[string]any{"cpuCount": 4}), provider.SizeSmall, "4 to 8 vCPUs"},
-		"between two steps": {build(map[string]any{"memoryMB": 4000}), provider.SizeSmall, "MiB"},
-		"old":               {build(map[string]any{"envdVersion": "0.11.0"}), provider.SizeSmall, `envd "0.11.0"`},
-		"never built":       {nil, provider.SizeSmall, "no build that is ready"},
+		"small":                {build(nil), provider.SizeSmall, ""},
+		"medium":               {build(map[string]any{"cpuCount": 4, "memoryMB": 8192}), provider.SizeMedium, ""},
+		"large":                {build(map[string]any{"cpuCount": 8, "memoryMB": 16384}), provider.SizeLarge, ""},
+		"resizable small":      {build(resizable), provider.SizeSmall, ""},
+		"no size":              {build(nil), provider.SizeUnset, ""},
+		"another size":         {build(nil), provider.SizeMedium, "docs/providers.md"},
+		"within its maxima":    {build(resizable), provider.SizeLarge, "2 vCPUs and 4096 MiB, so size large (8 vCPUs, 16384 MiB)"},
+		"only the CPUs fit":    {build(map[string]any{"cpuCount": 4, "maxMemoryMB": 8192}), provider.SizeMedium, "4 vCPUs and 4096 MiB"},
+		"only the memory fits": {build(map[string]any{"memoryMB": 8192, "maxCpuCount": 4}), provider.SizeMedium, "2 vCPUs and 8192 MiB"},
+		"too large":            {build(map[string]any{"cpuCount": 4}), provider.SizeSmall, "4 vCPUs and 4096 MiB"},
+		"old":                  {build(map[string]any{"envdVersion": "0.11.0"}), provider.SizeSmall, `envd "0.11.0"`},
+		"never built":          {nil, provider.SizeSmall, "no build that is ready"},
 	} {
 		c := providertest.NewE2B(t)
 		c.DefaultBuild = tt.build

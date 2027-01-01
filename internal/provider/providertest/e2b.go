@@ -50,7 +50,7 @@ type e2bCreate struct {
 func NewE2B(t testing.TB) *E2B {
 	c := &E2B{
 		Cloud: newCloud(t, "e2b", "", true), EnvdVersion: "0.12.0", PageSize: 2, files: LoadSpec(t, "e2b-envd"), sent: map[string]*e2bCreate{},
-		DefaultBuild: node{"buildID": ProjectID, "status": "ready", "cpuCount": 2, "maxCpuCount": 8, "memoryMB": 4096, "maxMemoryMB": 16384, "envdVersion": "0.12.0"},
+		DefaultBuild: node{"buildID": ProjectID, "status": "ready", "cpuCount": 2, "memoryMB": 4096, "envdVersion": "0.12.0"},
 	}
 	ctl := http.NewServeMux()
 	ctl.HandleFunc("GET /v2/templates/{id}", c.template)
@@ -236,6 +236,14 @@ func (c *E2B) start(w http.ResponseWriter, r *http.Request) {
 	if key == "" {
 		c.T.Error("e2b: a create without an idempotency key")
 	}
+	var asked map[string]json.RawMessage
+	json.Unmarshal(body, &asked)
+	for _, size := range [][2]string{{"cpuCount", "sandbox_cpu_count_disabled"}, {"memoryMB", "sandbox_memory_disabled"}} {
+		if _, ok := asked[size[0]]; ok {
+			c.refuse(w, r, 400, size[1])
+			return
+		}
+	}
 	c.mu.Lock()
 	if c.IgnoreIdempotency {
 		key = fmt.Sprintf("%s/%d", key, len(c.sent))
@@ -260,7 +268,9 @@ func (c *E2B) start(w http.ResponseWriter, r *http.Request) {
 		c.reply(w, r, 201, kept)
 		return
 	}
-	vm := c.create(key, func(n int) string { return fmt.Sprintf("isim%016d", n) }, "metadata", e2bWork, body, nil)
+	vm := c.create(key, func(n int) string { return fmt.Sprintf("isim%016d", n) }, "metadata", e2bWork, body, func(vm *simVM) {
+		vm.body["cpuCount"], vm.body["memoryMB"] = c.DefaultBuild["cpuCount"], c.DefaultBuild["memoryMB"]
+	})
 	vm.guest.Shell = []string{"/bin/sh", "-c"}
 	out := node{"templateID": "tpl0001", "sandboxID": vm.id, "clientID": "c", "envdVersion": c.EnvdVersion, "envdAccessToken": e2bToken(vm.id),
 		"trafficAccessToken": "traffic_" + vm.id, "cpuCount": vm.body["cpuCount"], "memoryMB": vm.body["memoryMB"]}
