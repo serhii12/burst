@@ -2,6 +2,7 @@ package providertest
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -129,7 +130,7 @@ func (c *E2B) run(w http.ResponseWriter, r *http.Request, vm *simVM) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(body[5:]))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&q); err != nil || q.Process.Cmd != "/bin/sh" || len(q.Process.Args) != 2 || q.Process.Args[0] != "-c" || q.Stdin == nil || *q.Stdin {
+	if err := dec.Decode(&q); err != nil || q.Process.Cmd != "bash" || len(q.Process.Args) != 7 || !slices.Equal(q.Process.Args[:3], []string{"--noprofile", "--norc", "-c"}) || q.Process.Args[4] != "burst" || q.Stdin == nil || *q.Stdin {
 		c.T.Errorf("e2b: the command is %.200s (%v)", body[5:], err)
 		return
 	}
@@ -137,7 +138,11 @@ func (c *E2B) run(w http.ResponseWriter, r *http.Request, vm *simVM) {
 	event := func(kind string, fields node) { w.Write(E2BFrame(0, node{"event": node{kind: fields}})) }
 	event("start", node{"pid": 4242})
 	event("keepalive", node{})
-	res, err := vm.guest.Exec(r.Context(), provider.Command{Script: q.Process.Args[1], Timeout: time.Duration(limit) * time.Millisecond})
+	argv := []string{q.Process.Cmd}
+	for _, arg := range q.Process.Args {
+		argv = append(argv, vm.guest.in(arg))
+	}
+	res, err := vm.guest.spawn(context.WithoutCancel(r.Context()), argv, time.Duration(limit)*time.Millisecond)
 	if overCap(err) {
 		res.Stdout = bytes.Repeat([]byte("x"), provider.MaxExecOutput+1)
 	} else if err != nil {
@@ -149,7 +154,7 @@ func (c *E2B) run(w http.ResponseWriter, r *http.Request, vm *simVM) {
 			event("data", node{name: base64.StdEncoding.EncodeToString(piece)})
 		}
 	}
-	end := node{"exited": true, "status": fmt.Sprintf("exit status %d", res.Exit)}
+	end := node{"exited": res.Exit >= 0, "status": fmt.Sprintf("exit status %d", res.Exit)}
 	if res.Exit != 0 { // the protocol leaves a zero out, and names the rest as an error
 		end["exitCode"], end["error"] = res.Exit, end["status"]
 	}
@@ -270,8 +275,8 @@ func (c *E2B) start(w http.ResponseWriter, r *http.Request) {
 	}
 	vm := c.create(key, func(n int) string { return fmt.Sprintf("isim%016d", n) }, "metadata", e2bWork, body, func(vm *simVM) {
 		vm.body["cpuCount"], vm.body["memoryMB"] = c.DefaultBuild["cpuCount"], c.DefaultBuild["memoryMB"]
+		vm.guest.killPIDOnly = true
 	})
-	vm.guest.Shell = []string{"/bin/sh", "-c"}
 	out := node{"templateID": "tpl0001", "sandboxID": vm.id, "clientID": "c", "envdVersion": c.EnvdVersion, "envdAccessToken": e2bToken(vm.id),
 		"trafficAccessToken": "traffic_" + vm.id, "cpuCount": vm.body["cpuCount"], "memoryMB": vm.body["memoryMB"]}
 	c.mu.Lock()
@@ -369,6 +374,6 @@ func (c *E2B) Sandbox(id string, o provider.Owner, state string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	guest := NewShellGuest(c.T)
-	guest.Alias = e2bWork
+	guest.Alias, guest.killPIDOnly = e2bWork, true
 	c.vms[id] = &simVM{id: id, labels: labels, body: node{"timeout": 3900.0, "cpuCount": 2, "memoryMB": 4096}, guest: guest, state: state, born: time.Now().UTC().Truncate(time.Second)}
 }

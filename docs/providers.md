@@ -187,7 +187,7 @@ Nobody has run it against the real E2B yet. It was built from the public E2B doc
 - **Don't swap the key for one of another team.** E2B then answers "not found" for each old sandbox, and `burst` takes that for the proof that it's deleted.
 - `template` is required to run jobs. It takes the ID or the name of a template. A host that only reaps needs none.
 - A sandbox inherits the size of its template, so use one template per `--size`. `burst doctor` checks that the two match.
-- The template needs envd 0.12.0 or newer, the user `user` with the home `/home/user`, and `/bin/sh`. Build an old template again to get a new envd.
+- The template needs envd 0.12.0 or newer, the user `user` with the home `/home/user`, `bash` and `/bin/sh`. Build an old template again to get a new envd.
 - The network is open by default. `"deny_egress": true` closes it. `"egress"` takes domains, `*.domains`, IPv4 addresses and IPv4 ranges.
 - A domain in `egress` also needs `dns`, one to ten IPv4 resolvers matching what the guest queries (e.g. `8.8.8.8`). E2B opens **all** traffic to these addresses, not only DNS. Without the list it would quietly open `8.8.8.8`, so `burst` refuses that.
 - Nothing from outside reaches a sandbox. `burst` checks that, the network and the deadline before each command and each file. This costs one more request each time.

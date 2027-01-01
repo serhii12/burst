@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1536,6 +1537,49 @@ func TestNoRequestCanBeRewound(t *testing.T) {
 	}
 }
 
+// TestExecEndsTheWholeCommand: envd kills one PID at its deadline, so the command has to end
+// its children by itself before that.
+func TestExecEndsTheWholeCommand(t *testing.T) {
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	ref, _ := started(t, a)
+	for _, tt := range []struct {
+		about, script  string
+		timeout        time.Duration
+		seconds, limit string
+		exit           int
+		stdout, stderr string
+	}{
+		{"overdue", `trap "" TERM; (trap "" TERM; sleep 3; echo late > "$HOME/late") & echo begun; wait`, time.Second, "1", "6000", 124, "begun\n", ""},
+		{"no late marker", `sleep 3; ls "$HOME"`, 5 * time.Second, "5", "10000", 0, "", ""},
+		{"its own 124", "exit 124", time.Second, "1", "6000", 124, "", ""},
+		{"a signal", "kill -9 $$", time.Second, "1", "6000", 137, "", ""},
+		{"text", "printf '%s\\n' \"it's \\$1\" '$(x) \\'\necho \"two  words\" >&2\nexit 7", 1100 * time.Millisecond, "2", "7000", 7, "it's $1\n$(x) \\\n", "two  words\n"},
+	} {
+		res, err := a.Exec(t.Context(), ref, provider.Command{CallID: "l-1", Script: tt.script, Timeout: tt.timeout})
+		if err != nil || !res.Completed || res.Exit != tt.exit || string(res.Stdout) != tt.stdout || string(res.Stderr) != tt.stderr {
+			t.Errorf("%s: completed=%v, exit %d, stdout %q, stderr %q, %v", tt.about, res.Completed, res.Exit, res.Stdout, res.Stderr, err)
+		}
+		calls := c.Requests("POST", "/process.Process/Start")
+		call := calls[len(calls)-1]
+		var sent struct {
+			Process struct {
+				Cmd  string
+				Args []string
+			}
+		}
+		if err := json.Unmarshal(call.Body[headSize:], &sent); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"--noprofile", "--norc", "-c", execSupervisor, "burst", tt.script, tt.seconds}; sent.Process.Cmd != "bash" || !slices.Equal(sent.Process.Args, want) {
+			t.Errorf("%s: sends %q %q", tt.about, sent.Process.Cmd, sent.Process.Args)
+		}
+		if got := call.Header.Get("Connect-Timeout-Ms"); got != tt.limit {
+			t.Errorf("%s: envd gets %s ms, want %s", tt.about, got, tt.limit)
+		}
+	}
+}
+
 // waiting is a reply that has begun and never ends by itself.
 type waiting struct {
 	ctx  func() <-chan struct{}
@@ -1565,6 +1609,9 @@ func TestASilentCommandEnds(t *testing.T) {
 				a := offline(t, func(r *http.Request) (*http.Response, error) {
 					if r.URL.Host == "api.e2b.app" {
 						return ready(), nil
+					}
+					if got := r.Header.Get("Connect-Timeout-Ms"); got != "15000" {
+						t.Errorf("envd gets %s ms", got)
 					}
 					return good(200, streamType, waiting{r.Context().Done, bytes.NewReader(message(begin))}, -1), nil
 				})

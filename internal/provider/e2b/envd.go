@@ -201,7 +201,8 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 	if !utf8.ValidString(cmd.Script) { // JSON would silently change it
 		return none, provider.Reject(provider.FaultTerminal, name, "exec", "the script is not valid UTF-8")
 	}
-	frame, err := startFrame(cmd.Script)
+	seconds := provider.CeilSeconds(cmd.Timeout, 1, 90)
+	frame, err := startFrame(cmd.Script, seconds)
 	if err != nil {
 		return none, provider.Reject(provider.FaultTerminal, name, "exec", "%w", err)
 	}
@@ -212,7 +213,7 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 	h := guestHeader(ref, token)
 	h.Set("Content-Type", streamType)
 	h.Set("Connect-Protocol-Version", "1")
-	h.Set("Connect-Timeout-Ms", strconv.FormatInt(cmd.Timeout.Milliseconds(), 10))
+	h.Set("Connect-Timeout-Ms", strconv.FormatInt((seconds+5)*1000, 10))
 	h.Set("Keepalive-Ping-Interval", "50")
 	h.Set("Accept-Encoding", "identity")
 	h.Set("Authorization", guestAuth)

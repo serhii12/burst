@@ -33,8 +33,11 @@ type ShellGuest struct {
 	Bin   string
 	Env   []string
 
-	mu   sync.Mutex
-	runs int
+	killPIDOnly bool
+
+	mu      sync.Mutex
+	runs    int
+	overdue []int
 }
 
 func NewShellGuest(t testing.TB) *ShellGuest {
@@ -82,6 +85,12 @@ func (g *ShellGuest) Runs() int {
 }
 
 func (g *ShellGuest) Destroy() {
+	g.mu.Lock()
+	for _, pid := range g.overdue {
+		syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	g.overdue = nil
+	g.mu.Unlock()
 	for range 3 {
 		for _, name := range []string{"cpid", "pid"} {
 			raw, _ := os.ReadFile(filepath.Join(g.WorkDir(), name))
@@ -111,26 +120,38 @@ func (g *ShellGuest) out(b []byte) []byte {
 }
 
 func (g *ShellGuest) Exec(ctx context.Context, c provider.Command) (provider.ExecResult, error) {
+	shell := g.Shell
+	if shell == nil {
+		shell = []string{"bash", "--noprofile", "--norc", "-c"}
+	}
+	return g.spawn(ctx, append(shell[:len(shell):len(shell)], g.in(c.Script)), c.Timeout)
+}
+
+func (g *ShellGuest) spawn(ctx context.Context, argv []string, limit time.Duration) (provider.ExecResult, error) {
 	g.mu.Lock()
 	g.runs++
 	g.mu.Unlock()
 	if _, err := os.Stat(g.Root); err != nil {
 		return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultGone, Op: "exec"}
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	shell := g.Shell
-	if shell == nil {
-		shell = []string{"bash", "--noprofile", "--norc", "-c"}
-	}
-	cmd := exec.CommandContext(ctx, shell[0], append(shell[1:len(shell):len(shell)], g.in(c.Script))...)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = g.home()
 	cmd.Env = []string{"PATH=" + g.Bin + ":" + os.Getenv("PATH"), "HOME=" + g.home(), "TMPDIR=" + filepath.Join(g.Root, "tmp"), "LANG=C"}
 	cmd.Env = append(cmd.Env, g.Env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.Cancel = func() error {
+		if !g.killPIDOnly {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		g.mu.Lock()
+		g.overdue = append(g.overdue, cmd.Process.Pid)
+		g.mu.Unlock()
+		return cmd.Process.Kill()
+	}
 	cmd.WaitDelay = 2 * time.Second
 	err := cmd.Run()
 	if ctx.Err() != nil {
