@@ -16,8 +16,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -945,5 +947,76 @@ func TestDaytonaIsOneProjectForAll(t *testing.T) {
 		if c.Relabel(id, o.Labels()); slices.Contains(c.Alive(), id) {
 			t.Errorf("%s is still there", id)
 		}
+	}
+}
+
+// alive returns the processes that wrote their PID to a file and still run.
+func alive(t *testing.T, file string) []int {
+	t.Helper()
+	raw, err := os.ReadFile(file)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	var left []int
+	for _, field := range strings.Fields(string(raw)) {
+		if pid, err := strconv.Atoi(field); err == nil && syscall.Kill(pid, 0) == nil {
+			left = append(left, pid)
+		}
+	}
+	return left
+}
+
+// TestDestroyEndsEachProcess: a real cloud ends all that runs in a sandbox together with it.
+func TestDestroyEndsEachProcess(t *testing.T) {
+	for name, tt := range map[string]struct {
+		last   string
+		limit  time.Duration
+		cancel bool
+		ends   bool // before the sandbox does
+	}{
+		"while it runs": {"wait", time.Minute, false, false},
+		"canceled":      {"wait", time.Minute, true, true},
+		"at its limit":  {"wait", time.Second, false, true},
+		"after its end": {"exit 0", time.Minute, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := NewShellGuest(t)
+			g.killPIDOnly = true
+			pids := filepath.Join(t.TempDir(), "pids")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				g.spawn(ctx, []string{"bash", "-c", `set -m; for i in 1 2; do sh -c 'echo $$ >> "$1"; exec sleep 20' x "$1" >/dev/null 2>&1 & done; ` + tt.last, "x", pids}, tt.limit)
+			}()
+			for deadline := time.Now().Add(10 * time.Second); len(alive(t, pids)) < 2 && time.Now().Before(deadline); {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if tt.cancel {
+				cancel()
+			}
+			if tt.ends {
+				<-ended
+			}
+			before := alive(t, pids)
+			g.Destroy()
+			select {
+			case <-ended:
+			default:
+				t.Error("the command goes on without its sandbox")
+			}
+			left := alive(t, pids)
+			for _, pid := range left {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+			if len(before) != 2 || len(left) != 0 {
+				t.Errorf("%d processes before the end of the sandbox and %d after it", len(before), len(left))
+			}
+			if _, err := g.spawn(t.Context(), []string{"true"}, time.Second); provider.AsFault(err) == nil || provider.AsFault(err).Kind != provider.FaultGone {
+				t.Errorf("a command after the end: %v", err)
+			}
+		})
 	}
 }

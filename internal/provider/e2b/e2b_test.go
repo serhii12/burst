@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1639,6 +1640,39 @@ func TestSupervisorIgnoresTheTemplate(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestDeleteEndsTheCommand: the client is gone, envd lets the command go on, and then the sandbox
+// is deleted.
+func TestDeleteEndsTheCommand(t *testing.T) {
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	ref, _ := started(t, a)
+	file := t.TempDir() + "/pid"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		_, err := a.Exec(ctx, ref, provider.Command{CallID: "l-1", Script: "echo $$ > '" + file + "'; exec sleep 20", Timeout: 20 * time.Second})
+		ended <- err
+	}()
+	pid := 0
+	for deadline := time.Now().Add(10 * time.Second); pid == 0 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		raw, _ := os.ReadFile(file)
+		pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+	}
+	cancel()
+	want(t, "canceled", <-ended, provider.FaultCanceled, provider.EffectUncertain, "")
+	if pid == 0 || syscall.Kill(pid, 0) != nil {
+		t.Fatalf("process %d ended with the client", pid)
+	}
+	if _, err := a.Delete(t.Context(), ref, "k"); err != nil {
+		t.Fatal(err)
+	}
+	if syscall.Kill(pid, 0) == nil {
+		syscall.Kill(pid, syscall.SIGKILL)
+		t.Error("the command goes on without its sandbox")
 	}
 }
 

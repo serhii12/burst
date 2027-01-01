@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,9 +36,11 @@ type ShellGuest struct {
 
 	killPIDOnly bool
 
-	mu      sync.Mutex
-	runs    int
-	overdue []int
+	mu       sync.Mutex
+	runs     int
+	gone     bool
+	sessions []int
+	running  sync.WaitGroup
 }
 
 func NewShellGuest(t testing.TB) *ShellGuest {
@@ -86,11 +89,20 @@ func (g *ShellGuest) Runs() int {
 
 func (g *ShellGuest) Destroy() {
 	g.mu.Lock()
-	for _, pid := range g.overdue {
-		syscall.Kill(-pid, syscall.SIGKILL)
-	}
-	g.overdue = nil
+	g.gone = true
+	sessions := slices.Clone(g.sessions)
 	g.mu.Unlock()
+	for range 300 {
+		left := members(sessions)
+		for _, pid := range left {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+		if len(left) == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	g.running.Wait()
 	for range 3 {
 		for _, name := range []string{"cpid", "pid"} {
 			raw, _ := os.ReadFile(filepath.Join(g.WorkDir(), name))
@@ -103,6 +115,21 @@ func (g *ShellGuest) Destroy() {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+func members(sessions []int) []int {
+	if len(sessions) == 0 {
+		return nil
+	}
+	out, _ := exec.Command("ps", "-axo", "pid=").Output()
+	var found []int
+	for _, field := range strings.Fields(string(out)) {
+		pid, _ := strconv.Atoi(field)
+		if sid, _, errno := syscall.RawSyscall(syscall.SYS_GETSID, uintptr(pid), 0, 0); errno == 0 && slices.Contains(sessions, int(sid)) {
+			found = append(found, pid)
+		}
+	}
+	return found
 }
 
 func (g *ShellGuest) in(s string) string {
@@ -143,17 +170,12 @@ func (g *ShellGuest) spawn(ctx context.Context, argv []string, limit time.Durati
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if !g.killPIDOnly {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		g.mu.Lock()
-		g.overdue = append(g.overdue, cmd.Process.Pid)
-		g.mu.Unlock()
-		return cmd.Process.Kill()
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	if g.killPIDOnly { // the script makes process groups of its own, and only the session still holds them all
+		cmd.SysProcAttr, cmd.Cancel = &syscall.SysProcAttr{Setsid: true}, func() error { return cmd.Process.Kill() }
 	}
 	cmd.WaitDelay = 2 * time.Second
-	err := cmd.Run()
+	err := g.run(cmd)
 	if ctx.Err() != nil {
 		return provider.ExecResult{}, provider.AsFault(ctx.Err())
 	}
@@ -167,6 +189,32 @@ func (g *ShellGuest) spawn(ctx context.Context, argv []string, limit time.Durati
 		return provider.ExecResult{}, &provider.Fault{Kind: provider.FaultTerminal, Op: "exec", Code: "truncated"}
 	}
 	return provider.ExecResult{Completed: true, Exit: cmd.ProcessState.ExitCode(), Stdout: g.out(stdout.Bytes()), Stderr: provider.Tail(stderr.Bytes())}, nil
+}
+
+func (g *ShellGuest) run(cmd *exec.Cmd) error {
+	if !g.killPIDOnly {
+		return cmd.Run()
+	}
+	g.mu.Lock()
+	if g.gone {
+		g.mu.Unlock()
+		return &provider.Fault{Kind: provider.FaultGone, Op: "exec"}
+	}
+	if err := cmd.Start(); err != nil {
+		g.mu.Unlock()
+		return err
+	}
+	g.sessions = append(g.sessions, cmd.Process.Pid)
+	g.running.Add(1)
+	g.mu.Unlock()
+	defer g.running.Done()
+	err := cmd.Wait()
+	if len(members([]int{cmd.Process.Pid})) == 0 { // the PID can go to a stranger now
+		g.mu.Lock()
+		g.sessions = slices.DeleteFunc(g.sessions, func(sid int) bool { return sid == cmd.Process.Pid })
+		g.mu.Unlock()
+	}
+	return err
 }
 
 func (g *ShellGuest) Put(path string, r io.ReaderAt, size int64) error {
