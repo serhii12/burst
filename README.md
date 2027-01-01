@@ -124,7 +124,7 @@ A lease is the local record of one job. `burst status` shows its ID.
 
 ### Follow a wave
 
-`burst watch` and `burst ui` show each job of one wave, also the jobs that still wait for a sandbox. They only read local files. They never stop a job and never call a provider. Without an ID they show the wave that runs now, or the newest one. If more than one wave runs, give the ID: `burst watch WAVE` or `burst ui --wave WAVE`.
+`burst watch` and `burst ui` show each job of one wave, also the jobs that still wait for a sandbox. They only read local files. They never stop a job and never call a provider. Without an ID they show the wave that runs now, or the newest one. If more than one wave runs, give the ID: `burst watch --wave WAVE` or `burst ui --wave WAVE`. `burst watch WAVE` is the short form.
 
 - `burst watch` draws a table once a second. In a pipe, or with `--plain`, it prints one line for each change. It exits with `0` when every job has an end, and with `1` when the process of the wave died or the wave was removed.
 - `burst ui` prints one link such as `http://127.0.0.1:PORT/#TOKEN`. Open it in a browser or in the preview of your editor. Only `127.0.0.1` and `::1` are possible. Do not share the link, because its token opens the logs. The page ends with Ctrl-C, or after 30 minutes without a reader.

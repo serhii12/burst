@@ -34,23 +34,41 @@ func InterruptNotice(args []string) string {
 	return "burst: stopping, sandboxes are being deleted. Press Ctrl-C again to give up\n"
 }
 
+// choice tells --wave= from no --wave at all, or a script with an empty variable gets some other wave.
+type choice struct {
+	id  string
+	set bool
+}
+
+func (c *choice) String() string { return c.id }
+
+func (c *choice) Set(text string) error { *c = choice{text, true}; return nil }
+
 func (a *app) watch(ctx context.Context, args []string) (int, error) {
 	every := span(time.Second)
 	f := a.flags("watch")
 	plain := f.Bool("plain", false, "print one line for each change, as in a pipe")
 	f.Var(&every, "interval", "time between two looks, 200ms to 1m")
+	var wave choice
+	f.Var(&wave, "wave", "this wave `ID`, by default the one that runs or the newest")
 	pos, tail, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
 	}
 	if len(pos) > 1 || len(tail) > 0 || time.Duration(every) < minInterval || time.Duration(every) > maxInterval {
-		return 0, badUsage("want: burst watch [WAVE] [--plain] [--interval 200ms to 1m]")
+		return 0, badUsage("want: burst watch [WAVE | --wave ID] [--plain] [--interval 200ms to 1m]")
 	}
-	r, wave, err := a.viewer(ctx, strings.Join(pos, ""))
+	if len(pos) == 1 {
+		if wave.set {
+			return 0, badUsage("name the wave once: burst watch WAVE, or burst watch --wave ID")
+		}
+		wave = choice{pos[0], true}
+	}
+	r, id, err := a.viewer(ctx, wave)
 	if err != nil {
 		return 0, err
 	}
-	return a.follow(ctx, r, wave, !*plain && a.onTerminal(ctx), time.Duration(every))
+	return a.follow(ctx, r, id, !*plain && a.onTerminal(ctx), time.Duration(every))
 }
 
 // onTerminal asks the original stdout, because the outlet in front of it is never a terminal.
@@ -135,13 +153,16 @@ func (a *app) draw(text string) error {
 	return err
 }
 
-func (a *app) viewer(ctx context.Context, wave string) (*view.Reader, string, error) {
+func (a *app) viewer(ctx context.Context, chosen choice) (*view.Reader, string, error) {
 	if a.json {
 		next := "burst status --json"
-		if lease.ValidWave(wave) {
-			next = "burst status --wave " + wave + " --json"
+		if lease.ValidWave(chosen.id) {
+			next = "burst status --wave " + chosen.id + " --json"
 		}
 		return nil, "", refuse(codeUsage, next, errors.New("this view is for people and has no --json"))
+	}
+	if chosen.set && !lease.ValidWave(chosen.id) {
+		return nil, "", refuse(codeUsage, "burst status", errors.New("that is no wave ID"))
 	}
 	path, err := filepath.Abs(a.config)
 	if err != nil {
@@ -162,7 +183,8 @@ func (a *app) viewer(ctx context.Context, wave string) (*view.Reader, string, er
 	if err != nil {
 		return nil, "", refuse(codeConfig, "burst doctor", err)
 	}
-	if wave, err = chosenWave(ctx, s, wave); err != nil {
+	wave, err := chosenWave(ctx, s, chosen.id)
+	if err != nil {
 		return nil, "", err
 	}
 	return view.NewReader(s, a.scrub), wave, nil

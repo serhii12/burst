@@ -62,7 +62,7 @@ const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up
   burst wave    [flags] --jobs FILE        many jobs, one JSON object per line
   burst wave    [flags] --shards M -- CMD  the same job M times, with {i} and {n}
   burst status  [LEASE | --wave ID]        what is running and what is left
-  burst watch   [WAVE] [--plain]           follow a wave in the terminal
+  burst watch   [--wave ID] [--plain]      follow a wave in the terminal
   burst ui      [--wave ID] [--addr A]     the same in a browser, on 127.0.0.1 only
   burst cancel  LEASE | --wave ID | --all  stop jobs
   burst collect LEASE [--wait] [--out DIR] finish a job whose process died

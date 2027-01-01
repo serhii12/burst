@@ -38,6 +38,7 @@ go install github.com/serhii12/burst/cmd/burst@latest
 burst doctor                       # free: checks the machine and every account
 burst run --json -- go test ./...  # paid: ask the user first
 burst watch --plain                # free: one line for each change of the newest wave, for people
+burst watch --wave WAVE --plain    # free: the same for one wave
 ```
 
 ## Package Map

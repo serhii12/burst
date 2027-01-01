@@ -18,7 +18,8 @@ const uiIdle = 30 * time.Minute
 func (a *app) ui(ctx context.Context, args []string) (int, error) {
 	f := a.flags("ui")
 	addr := f.String("addr", "127.0.0.1:0", "address on this machine, 127.0.0.1:PORT or [::1]:PORT")
-	wave := f.String("wave", "", "this wave, by default the one that runs or the newest")
+	var wave choice
+	f.Var(&wave, "wave", "this wave `ID`, by default the one that runs or the newest")
 	pos, tail, err := a.parse(ctx, f, args)
 	if err != nil {
 		return 0, err
@@ -30,7 +31,7 @@ func (a *app) ui(ctx context.Context, args []string) (int, error) {
 	if !ok {
 		return 0, badUsage("--addr must be 127.0.0.1:PORT or [::1]:PORT, because nobody else may reach the page")
 	}
-	r, id, err := a.viewer(ctx, *wave)
+	r, id, err := a.viewer(ctx, wave)
 	if err != nil {
 		return 0, err
 	}

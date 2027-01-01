@@ -113,7 +113,7 @@ func TestTheScreenIsGivenBack(t *testing.T) {
 	out := &output{}
 	a := &app{Env: h.env(nil, out, io.Discard), stdout: newOutlet(out, ctx.Done(), nil)}
 	a.Stdout, a.config = a.stdout, h.path("config.json")
-	r, wave, err := a.viewer(ctx, id)
+	r, wave, err := a.viewer(ctx, choice{id, true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestViewersRefuseWrongUse(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")
 	id, _, _ := h.liveWave("a")
-	for _, args := range [][]string{{"watch", "--json"}, {"watch", id, "--json"}, {"ui", "--json"}, {"ui", "--wave", id, "--json"}} {
+	for _, args := range [][]string{{"watch", "--json"}, {"watch", id, "--json"}, {"watch", "--wave", id, "--json"}, {"ui", "--json"}, {"ui", "--wave=", "--json"}, {"watch", "--wave=", "--json"}, {"ui", "--wave", id, "--json"}} {
 		code, out, _ := h.run(args...)
 		next := "burst status --json"
 		if strings.Contains(strings.Join(args, " "), id) {
@@ -201,6 +201,46 @@ func TestViewersRefuseWrongUse(t *testing.T) {
 	defer taken.Close()
 	if code, out, errs := h.run("ui", "--addr", taken.Addr().String()); code != 2 || out != "" || errs == "" {
 		t.Errorf("a port in use: %d %s%s", code, out, errs)
+	}
+}
+
+func TestWatchTakesTheWaveAsAFlag(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	if code, _, errs := h.run("wave", "--repo", h.repo, "--shards", "1", "--no-patch", "--", "echo", "hi"); code != 0 {
+		t.Fatalf("%d %s", code, errs)
+	}
+	id := h.leases()[0].Wave
+	if code, out, errs := h.run("watch", "--wave", id); code != 0 || !strings.Contains(out, "wave "+id) {
+		t.Errorf("%d %s%s", code, out, errs)
+	}
+	for _, args := range [][]string{{"watch", id, "--wave", id}, {"watch", "--wave=", id}} {
+		if code, out, errs := h.run(args...); code != 4 || out != "" || !strings.Contains(errs, "name the wave once") {
+			t.Errorf("%v: %d %s%s", args, code, out, errs)
+		}
+	}
+}
+
+func TestAnEmptyWaveIsNotTheNewestOne(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	h.liveWave("a")
+	tries := func(args ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if code, out, errs := h.runCtx(ctx, nil, args...); code != 4 || out != "" || !strings.Contains(errs, "no wave ID") {
+			t.Errorf("%q: %d %s%s", args, code, out, errs)
+		}
+	}
+	all := [][]string{{"ui", "--wave="}, {"ui", "--wave", ""}, {"ui", "--wave", "w1"}, {"watch", "--wave="}, {"watch", "--wave", "../x"}, {"watch", ""}}
+	for _, args := range all {
+		tries(args...)
+	}
+	// A config that nobody can read proves that the ID is checked before the config and the state.
+	os.WriteFile(h.path("config.json"), []byte("{"), 0o600)
+	for _, args := range all {
+		tries(args...)
 	}
 }
 
