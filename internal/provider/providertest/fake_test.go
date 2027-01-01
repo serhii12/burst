@@ -1076,3 +1076,33 @@ func TestDestroySparesStrangers(t *testing.T) {
 		t.Errorf("the stranger ended with %v", err)
 	}
 }
+
+// TestDestroyMissesAnOwnSession: a process that starts a session of its own has nothing left that
+// names its sandbox. Only the job runner writes down such a PID.
+func TestDestroyMissesAnOwnSession(t *testing.T) {
+	if _, err := exec.LookPath("perl"); err != nil {
+		t.Skip("no perl to start a session")
+	}
+	g := NewShellGuest(t)
+	g.killPIDOnly = true
+	noted, unknown := filepath.Join(g.WorkDir(), "pid"), filepath.Join(t.TempDir(), "pid")
+	copied := filepath.Join(t.TempDir(), "pid")
+	if _, err := g.spawn(t.Context(), []string{"bash", "-c", `mkdir burst; for f in "$1" "$2"; do perl -MPOSIX -e 'POSIX::setsid(); open F, ">", shift; print F $$; close F; exec qw(sleep 20)' "$f" >/dev/null 2>&1 & done
+until [ -s "$1" ] && [ -s "$2" ]; do sleep 0.01; done; cp "$1" "$3"`, "x", noted, unknown, copied}, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	g.Destroy()
+	for deadline := time.Now().Add(5 * time.Second); len(alive(t, copied)) != 0 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if left := alive(t, copied); len(left) != 0 {
+		t.Errorf("%d processes with a PID file live on", len(left))
+	}
+	left := alive(t, unknown)
+	for _, pid := range left {
+		syscall.Kill(pid, syscall.SIGKILL)
+	}
+	if len(left) != 1 {
+		t.Errorf("%d processes without a PID file live on, want the one that Destroy can't know", len(left))
+	}
+}
