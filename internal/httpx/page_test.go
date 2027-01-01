@@ -50,6 +50,36 @@ func TestUnambiguous(t *testing.T) {
 	}
 }
 
+func TestAnOpaqueValueIsPassedOver(t *testing.T) {
+	naming := func(path []string) Naming {
+		switch path[len(path)-1] {
+		case "raw":
+			return Opaque
+		case "mine":
+			return Exact
+		}
+		return Folded
+	}
+	for raw, ok := range map[string]bool{
+		`{"raw":{"a":1,"a":2},"b":1}`:            true,
+		`{"raw":[{"a":1,"A":2}],"b":{"raw":1}}`:  true,
+		`[{"raw":"x","b":1},{"raw":null}]`:       true,
+		`{"raw":{"a":1},"raw":{"a":1}}`:          false,
+		`{"raw":{},"Raw":{}}`:                    false,
+		`{"raw":{"a":1,"a":2},"b":1,"B":2}`:      false,
+		`{"raw":{"a":1},"b":{"c":1,"c":2}}`:      false,
+		`{"raw":{"a":}}`:                         false,
+		`{"raw":{}}{}`:                           false,
+		`{"mine":{"a":1,"A":2}}`:                 true,
+		`{"mine":{"a":1,"a":2}}`:                 false,
+		`{"mine":{"raw":{"a":1,"a":2},"RAW":1}}`: true,
+	} {
+		if err := UnambiguousBut([]byte(raw), naming); (err == nil) != ok {
+			t.Errorf("%s: %v", raw, err)
+		}
+	}
+}
+
 // TestNamesFoldLikeEncodingJSON walks through all letters that have a second form.
 func TestNamesFoldLikeEncodingJSON(t *testing.T) {
 	for r := range unicode.MaxRune {

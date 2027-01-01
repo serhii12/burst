@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -132,7 +133,8 @@ func (a *app) up(ctx context.Context, args []string) (int, error) {
 	var j jobFlags
 	ttl := span(engine.DefaultSession)
 	f := a.flags("up")
-	profile := f.String("profile", "", "the one profile to use")
+	var profile choice
+	f.Var(&profile, "profile", "the one profile `NAME` to use")
 	name := f.String("name", "", "name for ls and down, such as dev")
 	f.Var(&ttl, "ttl", "life of the session, 5m to 24h, or to 12h for an agent")
 	f.StringVar(&j.size, "size", "", "machine size: s, m or l")
@@ -148,7 +150,7 @@ func (a *app) up(ctx context.Context, args []string) (int, error) {
 	given := map[string]bool{}
 	f.Visit(func(x *flag.Flag) { given[x.Name] = true })
 	switch {
-	case len(pos)+len(tail) > 0 || *profile == "" || strings.Contains(*profile, ","):
+	case len(pos)+len(tail) > 0 || profile.id == "" || strings.Contains(profile.id, ","):
 		return 0, badUsage("want: burst up --profile NAME [--name NAME] [--ttl 4h] [--size s] [--upload] [--hook NAME], with exactly one profile")
 	case given["name"] && *name == "" || given["hook"] && *hook == "":
 		return 0, badUsage("--name and --hook need a value, or leave them out")
@@ -173,10 +175,15 @@ func (a *app) up(ctx context.Context, args []string) (int, error) {
 	if _, secret := source.HoldsToken(*name, rd.keys.all()); *name != "" && (secret || !validSessionName(*name)) {
 		return 0, badUsage("--name must be 1 to %d of a-z, 0-9 and -, start with a letter, and be no lease ID and no secret", maxSessionName)
 	}
-	spec := engine.SessionSpec{Name: *name, Profile: *profile, Size: size, TTL: time.Duration(ttl), Abort: a.Abort}
+	spec := engine.SessionSpec{Name: *name, Profile: profile.id, Size: size, TTL: time.Duration(ttl), Abort: a.Abort}
 	posture, err := rd.engine.CheckSession(spec.Profile, spec.TTL, 0)
 	if err != nil {
 		return 0, refuse(codeUsage, "", err)
+	}
+	if err := store.NameFree(c.Pool, *name); errors.Is(err, lease.ErrNameTaken) {
+		return 0, refuse(codeUsage, nextLs, err)
+	} else if err != nil {
+		return 0, refuse(codeConfig, "burst doctor", err)
 	}
 	if *hook != "" {
 		h, err := a.hook(ctx, rd, *hook, posture)
@@ -264,7 +271,7 @@ func (a *app) hook(ctx context.Context, rd ready, name string, posture provider.
 		return guest.Hook{}, errors.New("the config has no hook with this name")
 	}
 	h := hookConfig{Timeout: duration(hookTime)}
-	if err := strict(raw, &h); err != nil {
+	if err := errors.Join(strict(raw, &h), unambiguous(raw)); err != nil {
 		return guest.Hook{}, err
 	}
 	out := guest.Hook{Command: h.Command, Timeout: time.Duration(h.Timeout)}
@@ -324,6 +331,9 @@ func (a *app) ls(ctx context.Context, args []string) (int, error) {
 	}
 	c, err := a.settings(ctx, endsSessions)
 	if err != nil {
+		if coded, ok := errors.AsType[*codedError](err); ok && coded.code == codeConfig && !errors.Is(err, fs.ErrNotExist) {
+			err = refuse(codeConfig, coded.next, errors.New("the config is not valid, find out why with: burst doctor"))
+		}
 		return 0, err
 	}
 	var open []lease.Lease
@@ -336,7 +346,22 @@ func (a *app) ls(ctx context.Context, args []string) (int, error) {
 	default:
 		return 0, refuse(codeConfig, "burst doctor", err)
 	}
-	return engine.ExitOK, errors.Join(a.tellSessions(open...), err)
+	return engine.ExitOK, errors.Join(a.tellSessions(open...), unquoted(err))
+}
+
+// unquoted leaves out what stands in a damaged lease. It may be a key, and ls knows none that it could hide.
+func unquoted(err error) error {
+	if all, ok := err.(interface{ Unwrap() []error }); ok {
+		var errs []error
+		for _, one := range all.Unwrap() {
+			errs = append(errs, unquoted(one))
+		}
+		return errors.Join(errs...)
+	}
+	if d, ok := errors.AsType[*lease.Damaged](err); ok {
+		return fmt.Errorf("lease %s is damaged, find out why with: burst doctor", d.ID)
+	}
+	return err
 }
 
 func sessionsOf(s *lease.Store, pool string, all bool) ([]lease.Lease, error) {
@@ -368,7 +393,7 @@ func (a *app) down(ctx context.Context, args []string) (int, error) {
 	if *all {
 		targets, damage := sessionsOf(store, c.Pool, false)
 		code, err := a.close(ctx, c, store, targets, "")
-		if damage != nil { // an open session may be in there
+		if _, refused := errors.AsType[*usageError](err); refused || damage != nil { // an open session may be in there
 			code = engine.ExitDebt
 		}
 		if err = errors.Join(err, damage); err != nil && code == engine.ExitDebt {
@@ -382,6 +407,9 @@ func (a *app) down(ctx context.Context, args []string) (int, error) {
 			return 0, err
 		}
 		return engine.ExitDebt, err
+	}
+	if target.Phase.Terminal() {
+		return engine.ExitOK, a.tellSessions(target)
 	}
 	name := pos[0]
 	if name == target.ID {

@@ -447,3 +447,190 @@ func TestSessionsOnEveryCloud(t *testing.T) {
 		t.Errorf("help: %d", code)
 	}
 }
+
+func (h *host) damage(id, text string) {
+	h.t.Helper()
+	if err := os.WriteFile(h.store().Path(id, "lease.json"), []byte(text), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// TestADebtBeatsEveryUsageError: the code 4 says that nothing happened, and here a sandbox goes on costing money.
+func TestADebtBeatsEveryUsageError(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	h.up("--name", "a")
+	broken := h.up("--name", "b")
+	os.Remove(h.path("secrets", "reap-k1.key"))
+	check := func(name string) {
+		t.Helper()
+		code, out, errs := h.run("down", "--all", "--json")
+		if e := lastError(out); code != 3 || e.Exit != 3 || e.Code != codeDebt || e.Next != "burst down --all" || !strings.Contains(e.Message, "reap-k1.key") || len(h.fake.IDs()) != 2 {
+			t.Errorf("%s: %d, left %v\n%s%s", name, code, h.fake.IDs(), out, errs)
+		}
+		if code, _, _ := h.run("down", "--all"); code != 3 {
+			t.Errorf("%s, for people: %d", name, code)
+		}
+	}
+	check("no reap key")
+	h.damage(broken.Lease, "{")
+	check("no reap key and a damaged lease")
+	a := &app{Env: h.env(nil, io.Discard, io.Discard), json: true}
+	if code := a.conclude(t.Context(), "down", engine.ExitDebt, badUsage("x")); code != engine.ExitDebt {
+		t.Errorf("conclude: %d", code)
+	}
+	if code := a.conclude(t.Context(), "down", engine.ExitInfra, badUsage("x")); code != engine.ExitUsage {
+		t.Errorf("conclude without a debt: %d", code)
+	}
+}
+
+// TestABrokenHookStopsOnlyItself: no other command may fail for a hook that it never runs, above all no reaper.
+func TestABrokenHookStopsOnlyItself(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	base, err := os.ReadFile(h.path("config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(hooks string) {
+		t.Helper()
+		text := strings.Replace(string(base), `{`, `{`+hooks+`,`, 1)
+		if err := os.WriteFile(h.path("config.json"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, broken := range []string{`{"command":"true","command":"false"}`, `{"command":"true","Command":"false"}`, `{"command":"true","env":{"a":1,"a":2}}`} {
+		for _, key := range []string{"hooks", "Hooks"} {
+			write(`"` + key + `":{"ok":{"command":"true"},"broken":` + broken + `}`)
+			for _, args := range [][]string{{"reap"}, {"run", "--repo", h.repo, "--no-patch", "--", "true"}, {"up", "--profile", "fake", "--hook", "ok"}, {"down", "--all"}} {
+				if code, _, errs := h.run(args...); code != 0 {
+					t.Errorf("%s, %v: %d %s", broken, args, code, errs)
+				}
+			}
+			calls := h.cloudCalls()
+			if code, out, _ := h.run("up", "--json", "--profile", "fake", "--hook", "broken"); code != 4 || lastError(out).Code != codeConfig || h.cloudCalls() != calls {
+				t.Errorf("%s: %d, %d cloud calls\n%s", broken, code, h.cloudCalls()-calls, out)
+			}
+		}
+	}
+	for _, hooks := range []string{
+		`"hooks":{"ok":{"command":"true"},"ok":{"command":"true"}}`, `"hooks":{"ok":{"command":"true"},"OK":{"command":"true"}}`,
+		`"hooks":{},"hooks":{}`, `"hooks":{},"Hooks":{}`, `"hooks":{},"policy":{"require_native_delete":true,"Require_Native_Delete":false}`,
+	} {
+		write(hooks)
+		for _, args := range [][]string{{"reap"}, {"up", "--profile", "fake", "--hook", "ok"}} {
+			if code, _, errs := h.run(args...); code != 4 || !strings.Contains(errs, "the same name twice") {
+				t.Errorf("%s, %v: %d %s", hooks, args, code, errs)
+			}
+		}
+	}
+}
+
+func TestUpTakesOneProfile(t *testing.T) {
+	t.Parallel()
+	h := withAgents(t)
+	for _, tt := range []struct {
+		blame string
+		args  []string
+	}{
+		{"--profile has", []string{"--profile", "agent", "--profile=fake"}},
+		{"--profile has", []string{"--profile", "fake", "--profile", "fake"}},
+		{"--profile has", []string{"--profile=", "--profile", "fake"}},
+		{"--profile has", []string{"--profile", "fake", "--name", "a", "-profile", "agent"}},
+		{"argument 4 is", []string{"--profile", "fake", "--nope"}},
+		{"--ttl has", []string{"--profile", "fake", "--ttl", "soon"}},
+		{"--name needs", []string{"--profile", "fake", "--name"}},
+	} {
+		code, out, _ := h.run(append([]string{"up", "--json"}, tt.args...)...)
+		if code != 4 || lastError(out).Code != codeUsage || !strings.Contains(lastError(out).Message, tt.blame) {
+			t.Errorf("%v: %d %s", tt.args, code, out)
+		}
+	}
+	if n := h.cloudCalls() + h.agent.Calls("preflight") + h.agent.Calls("create"); n != 0 || len(h.leases()) != 0 {
+		t.Errorf("%d cloud calls, %d leases", n, len(h.leases()))
+	}
+}
+
+func TestUpLooksForItsNameBeforeTheCloud(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	s := h.up("--name", "dev")
+	calls := h.cloudCalls()
+	code, out, _ := h.run("up", "--json", "--profile", "fake", "--name", "dev")
+	if e := lastError(out); code != 4 || e.Code != codeUsage || e.Next != "burst ls" || !strings.Contains(e.Message, s.Lease) || h.cloudCalls() != calls {
+		t.Errorf("a name that is taken: %d, %d cloud calls\n%s", code, h.cloudCalls()-calls, out)
+	}
+	h.damage(s.Lease, "{")
+	code, out, _ = h.run("up", "--json", "--profile", "fake", "--name", "other")
+	if e := lastError(out); code != 4 || e.Code != codeConfig || e.Next != "burst doctor" || !strings.Contains(e.Message, s.Lease) || h.cloudCalls() != calls {
+		t.Errorf("next to a damaged lease: %d, %d cloud calls\n%s", code, h.cloudCalls()-calls, out)
+	}
+}
+
+// TestLsReadsNoKey: hidden has each key that the process has read.
+func TestLsReadsNoKey(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	s := h.up("--name", "dev")
+	ls := func(args ...string) (int, string) {
+		t.Helper()
+		var out, errs output
+		a := &app{Env: h.env(append([]string{"ls"}, args...), &out, &errs)}
+		code, err := a.ls(t.Context(), args)
+		code = a.conclude(t.Context(), "ls", code, err)
+		if len(a.hidden) != 0 {
+			t.Errorf("ls %v has read %d keys", args, len(a.hidden))
+		}
+		if all := out.String() + errs.String(); strings.Contains(all, providertest.Key) {
+			t.Errorf("ls %v printed a key: %s", args, all)
+		}
+		return code, out.String() + errs.String()
+	}
+	if code, text := ls("--bad"); code != 4 || !strings.Contains(text, "argument 1") {
+		t.Errorf("%d %s", code, text)
+	}
+	other := h.up("--name", "other")
+	good, _ := os.ReadFile(h.store().Path(s.Lease, "lease.json"))
+	for _, text := range []string{
+		"{", strings.Replace(string(good), `"ready"`, `"`+providertest.Key+`"`, 1), strings.Replace(string(good), `"created": "`, `"created": "`+providertest.Key, 1),
+		strings.Replace(string(good), s.Lease, providertest.Key, 1),
+	} {
+		h.damage(s.Lease, text)
+		h.damage(other.Lease, text)
+		for _, args := range [][]string{nil, {"--json"}, {"--all"}} {
+			if code, got := ls(args...); code != 1 || !strings.Contains(got, s.Lease) || !strings.Contains(got, other.Lease) || !strings.Contains(got, "damaged") {
+				t.Errorf("ls %v: %d %s", args, code, got)
+			}
+		}
+	}
+	h.edit(func(c map[string]any) { c[providertest.Key] = 1 })
+	if code, text := ls("--json"); code != 4 || !strings.Contains(text, "burst doctor") {
+		t.Errorf("a broken config: %d %s", code, text)
+	}
+	os.Remove(h.path("config.json"))
+	if code, text := ls("--json"); code != 4 || !strings.Contains(text, "burst init") {
+		t.Errorf("no config: %d %s", code, text)
+	}
+}
+
+func TestDownOfAnEndedSessionNeedsNoKey(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	s, open := h.up("--name", "dev"), h.up("--name", "open")
+	if code, _, errs := h.run("down", "dev"); code != 0 {
+		t.Fatal(code, errs)
+	}
+	calls := h.cloudCalls()
+	os.Remove(h.path("secrets", "reap-k1.key"))
+	os.Remove(h.path("secrets", "fake.key"))
+	code, out, errs := h.run("down", s.Lease, "--json")
+	if got := sessionIn(t, out); code != 0 || errs != "" || strings.Count(out, "\n") != 1 || got.Lease != s.Lease || got.Phase != lease.Deleted || got.Debt || h.cloudCalls() != calls {
+		t.Errorf("%d, %d cloud calls\n%s%s", code, h.cloudCalls()-calls, out, errs)
+	}
+	if code, out, errs := h.run("down", s.Lease); code != 0 || !strings.Contains(out, "deleted") {
+		t.Errorf("for people: %d %s%s", code, out, errs)
+	}
+	if code, out, _ := h.run("down", open.Lease, "--json"); code == 0 || len(h.fake.IDs()) != 1 {
+		t.Errorf("an open one: %d %s", code, out)
+	}
+}

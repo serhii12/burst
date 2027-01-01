@@ -34,7 +34,8 @@ func InterruptNotice(args []string) string {
 	return "burst: stopping, sandboxes are being deleted. Press Ctrl-C again to give up\n"
 }
 
-// choice tells --wave= from no --wave at all, or a script with an empty variable gets some other wave.
+// choice takes one value, and tells --wave= from no --wave at all, or a script with an empty variable gets some
+// other wave.
 type choice struct {
 	id  string
 	set bool
@@ -44,7 +45,7 @@ func (c *choice) String() string { return c.id }
 
 func (c *choice) Set(text string) error {
 	if c.set {
-		return errors.New("name the wave once")
+		return errors.New("want it once")
 	}
 	*c = choice{text, true}
 	return nil

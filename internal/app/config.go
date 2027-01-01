@@ -168,10 +168,16 @@ const (
 )
 
 // The decoder ignores the case of a field and takes the last of two, so a second "Protected_IDs" would
-// open what the first one closes. Only accounts, profiles, hooks and reap keys have names of the user.
+// open what the first one closes. The body of a hook waits for the burst up that names it.
 func unambiguous(raw []byte) error {
-	return httpx.UnambiguousBut(raw, func(path []string) bool {
-		return len(path) == 1 && (path[0] == "accounts" || path[0] == "profiles" || path[0] == "hooks") || slices.Equal(path, []string{"reap_keys", "files"})
+	return httpx.UnambiguousBut(raw, func(path []string) httpx.Naming {
+		switch {
+		case len(path) == 2 && strings.EqualFold(path[0], "hooks"):
+			return httpx.Opaque
+		case len(path) == 1 && (path[0] == "accounts" || path[0] == "profiles"), slices.Equal(path, []string{"reap_keys", "files"}):
+			return httpx.Exact // these are names of the user
+		}
+		return httpx.Folded
 	})
 }
 

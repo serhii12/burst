@@ -465,14 +465,14 @@ func (a *app) problem(name string, exit int, err error) {
 
 func (a *app) conclude(ctx context.Context, name string, code int, err error) int {
 	if err != nil {
-		if name != "demo" {
+		if name != "demo" && name != "ls" {
 			a.recall()
 		}
 		_, usage := errors.AsType[*usageError](err)
 		switch {
 		case code == engine.ExitOK && errors.Is(err, context.Canceled):
 			code = engine.ExitInterrupted
-		case usage:
+		case usage && code != engine.ExitDebt:
 			code = engine.ExitUsage
 		default:
 			code = combineExit(code, engine.ExitJobFailed)
