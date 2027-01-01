@@ -465,6 +465,9 @@ func (c *Daytona) inside(next func(http.ResponseWriter, *http.Request, *simVM)) 
 		route := strings.TrimPrefix(r.URL.Path, "/toolbox/"+id)
 		body, _ := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(bytes.NewReader(body))
+		if int64(len(body)) != r.ContentLength {
+			return // the client has given up in the middle
+		}
 		for _, p := range c.tools.CheckRequest(r, route, body) {
 			c.T.Errorf("daytona toolbox: %s %s: %s", r.Method, route, p)
 		}

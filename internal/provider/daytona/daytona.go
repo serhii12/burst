@@ -72,6 +72,8 @@ type Adapter struct {
 	admitted map[string]admission
 }
 
+var _ provider.Provider = (*Adapter)(nil)
+
 func New(c Config) (*Adapter, error) {
 	if c.ControlURL == "" {
 		c.ControlURL = controlURL

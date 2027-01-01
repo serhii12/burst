@@ -2,6 +2,8 @@ package daytona
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -166,6 +168,9 @@ func TestOtherProjectKeySendsNothing(t *testing.T) {
 		"inspect":   func() error { _, err := a.Inspect(t.Context(), ref); return err },
 		"delete":    func() error { _, err := a.Delete(t.Context(), ref, "k"); return err },
 		"list":      list,
+		"exec":      func() error { _, err := a.Exec(t.Context(), ref, command("true")); return err },
+		"put":       func() error { return a.Put(t.Context(), ref, "/work/burst/a", strings.NewReader(""), 0) },
+		"get":       func() error { _, err := a.Get(t.Context(), ref, "/work/burst/a", &strings.Builder{}, 1); return err },
 	} {
 		err := call()
 		same(t, op, provider.AsFault(err), provider.FaultConfig, sure, "wrong_project")
@@ -407,6 +412,29 @@ func TestPreflight(t *testing.T) {
 	before := len(c.Requests("", ""))
 	if info, err = adapter(t, c, func(c *Config) { c.ReaperOnly, c.AllowUncapped, c.Image = true, false, "" }).Preflight(t.Context()); err != nil || len(c.Requests("", "")) != before+1 {
 		t.Errorf("a reaper needs no more than its key: %+v %v", info, err)
+	}
+}
+
+// TestNothingOfTheKeyIsShown prints all that the engine and the logs can get hold of.
+func TestNothingOfTheKeyIsShown(t *testing.T) {
+	c := providertest.NewDaytona(t, false)
+	a := adapter(t, c, nil)
+	ref := admitted(t, a)
+	if _, err := a.Exec(t.Context(), ref, command("true")); err != nil {
+		t.Fatal(err)
+	}
+	adm, _ := a.admission(ref.ID)
+	minted := token{reveal: func() string { return "minted_" + ref.ID }}
+	raw, err := json.Marshal(struct{ T token }{minted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []any{a, adm, *adm.client, a.bound.Load(), *a.bound.Load(), minted, string(raw), errors.Join(a.bound.Load().may("x", "y"))} {
+		for _, verb := range []string{"%v", "%+v", "%#v"} {
+			if text := fmt.Sprintf(verb, v); strings.Contains(text, providertest.Key) || strings.Contains(text, "minted_") || strings.Contains(text, "broad_") {
+				t.Errorf("%s of %T shows a credential", verb, v)
+			}
+		}
 	}
 }
 

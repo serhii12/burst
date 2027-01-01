@@ -29,6 +29,13 @@ func inner(t *testing.T, of map[string]any, name string) map[string]any {
 	return v
 }
 
+func TestAnUnclearErrorProvesNothing(t *testing.T) {
+	c := providertest.NewDaytona(t, false)
+	providertest.ProvesNothing(t, adapter(t, c, nil), provider.Ref{ID: "sbx_1"}, "CONFLICT", "NOT_FOUND", func(status int, body string) {
+		says(c, "", status, body)
+	})
+}
+
 // TestNoRefusalIsADeletion: these replies are clear, and still none of them says that the sandbox is gone.
 func TestNoRefusalIsADeletion(t *testing.T) {
 	c := providertest.NewDaytona(t, false)
@@ -168,6 +175,8 @@ func TestSandboxIDsStayOutOfPaths(t *testing.T) {
 		same(t, "inspect "+id, provider.AsFault(err), provider.FaultTerminal, sure, "")
 		_, err = a.Delete(t.Context(), provider.Ref{ID: id}, "k")
 		same(t, "delete "+id, provider.AsFault(err), provider.FaultTerminal, sure, "")
+		_, err = a.Exec(t.Context(), provider.Ref{ID: id}, command("true"))
+		same(t, "exec "+id, provider.AsFault(err), provider.FaultTerminal, sure, "")
 	}
 	if n := len(c.Requests("", "")); n != 0 {
 		t.Errorf("%d requests", n)
@@ -373,8 +382,9 @@ func flawed(t *testing.T, a *Adapter, ref provider.Ref, o provider.Owner, kind p
 	if obs.Phase == provider.PhaseReady || obs.Owner != o || obs.Ref != ref {
 		t.Errorf("%s: %+v", code, obs)
 	}
-	if _, ok := a.admission(ref.ID); ok {
-		t.Errorf("%s: admitted", code)
+	ref.WorkDir = "/work/burst"
+	if _, err := a.Exec(t.Context(), ref, command("true")); provider.AsFault(err) == nil || provider.AsFault(err).Kind != provider.FaultIsolation || provider.AsFault(err).Effect != sure {
+		t.Errorf("%s: a command after it: %v", code, err)
 	}
 }
 
@@ -615,6 +625,9 @@ func TestForkedOrImportedSandboxRejected(t *testing.T) {
 					t.Errorf("%s, %s: %+v %v", code, status, sb, err)
 				}
 			}
+			if _, ok, err := provider.Find(t.Context(), a, pool, s.Owner.Lease); !ok || err != nil {
+				t.Errorf("%s, %s: the row is hidden: %v", code, status, err)
+			}
 		}
 	}
 	c.Detail = func(s map[string]any) {
@@ -672,6 +685,9 @@ func TestADeletionShowsNoFlaw(t *testing.T) {
 	if obs, err := a.Inspect(t.Context(), ref); err != nil || obs.Phase != provider.PhasePending || obs.Owner != s.Owner || len(c.Requests("", ""))-before != 1 {
 		t.Errorf("%+v %v after %d requests", obs, err, len(c.Requests("", ""))-before)
 	}
+	ref.WorkDir = "/work/burst"
+	_, err := a.Exec(t.Context(), ref, command("true"))
+	same(t, "a command after a delete", provider.AsFault(err), provider.FaultInactive, sure, "sandbox_ended")
 }
 
 func TestATombstoneThatIsGoneStaysADebt(t *testing.T) {

@@ -354,9 +354,10 @@ func stranger(ref provider.Ref, m machine) provider.Observation {
 }
 
 type admission struct {
-	end   time.Time
-	ended bool // somebody has asked to delete it
-	since time.Time
+	end    time.Time
+	ended  bool // somebody has asked to delete it
+	since  time.Time
+	client *guest
 }
 
 func (a *Adapter) admit(id string, end time.Time) {
@@ -366,7 +367,7 @@ func (a *Adapter) admit(id string, end time.Time) {
 	if old.ended {
 		return
 	}
-	a.keep(id, admission{end: end, since: time.Now()})
+	a.keep(id, admission{end: end, since: time.Now(), client: old.client})
 }
 
 // keep runs under the lock. What has ended goes first, and then what has been here the longest.
