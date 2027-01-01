@@ -50,6 +50,11 @@ func TestRulesOnFixtures(t *testing.T) {
 	const asks = "asks the parameter v for its type at run time, take a named type instead"
 	const copied = "acc is copied on every pass of the loop, append to it instead"
 	groups := map[string][]fixture{
+		"no-login-travels": {
+			{name: "another upload", pkg: "internal/engine", file: "run.go", src: "package engine\ntype run struct{}\nfunc (run) put(a int, name string) {}\nfunc f(r run) { r.put(1, \"token\") }", want: "uploads something other"},
+			{name: "a login", src: code + "const home = \"/.codex/auth.json\"", want: "names a login"},
+			{name: "a word with auth", src: code + "const name = \"author.json\""},
+		},
 		"no-shape-in-symbol-names": {
 			{name: "function", src: code + "func shapeOf() {}", want: "not as a shape"},
 			{name: "type", src: code + "type VMShape struct{}", want: "not as a shape"},

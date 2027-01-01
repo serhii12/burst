@@ -146,7 +146,7 @@ func (u *unit) check() []string {
 	if !u.typed() {
 		u.failf(u.file.Name, "nothing has checked the types of this file")
 	}
-	for _, rule := range []func(){u.imports, u.names, u.opening, u.comments, u.docs, u.weakTypes, u.assertions, u.globals, u.writes, u.contexts, u.waits, u.calls, u.copies, u.widens, u.narrows} {
+	for _, rule := range []func(){u.imports, u.names, u.opening, u.comments, u.docs, u.weakTypes, u.assertions, u.globals, u.writes, u.contexts, u.waits, u.calls, u.copies, u.widens, u.narrows, u.uploads, u.logins} {
 		rule()
 	}
 	return u.bad
@@ -851,6 +851,41 @@ func (u *unit) calls() {
 			if u.pkg != "cmd/burst" && !support {
 				u.failf(n, "starts a root context")
 			}
+		}
+		return true
+	})
+}
+
+// uploads lets the engine send three files and no other, so no login can ride along.
+func (u *unit) uploads() {
+	if u.pkg != "internal/engine" || u.test() {
+		return
+	}
+	ast.Inspect(u.file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) < 2 {
+			return true
+		}
+		if sel, ok := call.Fun.(*ast.SelectorExpr); !ok || sel.Sel.Name != "put" {
+			return true
+		}
+		from, name := u.selects(call.Args[1])
+		if from != module+"internal/guest" || !slices.Contains([]string{"SourceFile", "ScriptFile", "EnvFile"}, name) {
+			u.failf(call, "uploads something other than the source, the script or the variables of the job")
+		}
+		return true
+	})
+}
+
+// logins keeps the code away from the logins of this machine. Only the lists of what may never travel,
+// and the scan inside of a sandbox, name them.
+func (u *unit) logins() {
+	if u.test() || slices.Contains([]string{"internal/guest", "internal/gitx", "internal/patch"}, u.pkg) {
+		return
+	}
+	ast.Inspect(u.file, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING && regexp.MustCompile(`\.claude|\.codex|\.credentials\.json|auth\.json|Keychain`).MatchString(lit.Value) {
+			u.failf(lit, "names a login of this machine")
 		}
 		return true
 	})
