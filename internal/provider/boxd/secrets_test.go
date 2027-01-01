@@ -454,6 +454,47 @@ func TestALateApprovalIsNone(t *testing.T) {
 	}
 }
 
+// TestALateFaultOfAPreflightStopsTheNextCommand: its own look at the secrets was good, but they can go
+// away after it.
+func TestALateFaultOfAPreflightStopsTheNextCommand(t *testing.T) {
+	for name, tt := range map[string]struct {
+		method, code string
+		reply        func(c *cluster) *answer
+	}{
+		"a directory of another org": {"ListRegions", "wrong_org", func(c *cluster) *answer { return c.good("ListRegionsResponse", node{"org_id": "x"}) }},
+		"the limit of another org": {"GetOrgMachineLimit", "wrong_org", func(c *cluster) *answer {
+			return c.good("GetOrgMachineLimitResponse", node{"org_id": "x", "max_vms": 9})
+		}},
+		"sizes that nobody shows": {"GetOrgMachineDefaults", "permission_denied", func(c *cluster) *answer { return c.refuse(7, "", "") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := agentCluster(t)
+			c.guests = true
+			a := c.adapter(agentConfig)
+			if _, err := a.Preflight(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			_, ref := booted(t, a)
+			a.Inspect(t.Context(), ref)
+			if _, err := a.Exec(t.Context(), ref, command(time.Minute)); err != nil || !a.approved(ref.ID) {
+				t.Fatalf("the machine is not approved: %v", err)
+			}
+			c.over[tt.method] = func(request) *answer { return tt.reply(c) }
+			c.forget()
+			if _, err := a.Preflight(t.Context()); provider.AsFault(err) == nil || provider.AsFault(err).Code != tt.code || len(c.calls("ListVars")) != 4 {
+				t.Fatalf("the preflight: %v, want %s after a good look at the secrets", err, tt.code)
+			}
+			delete(c.over, tt.method)
+			c.vars = map[string][]node{}
+			c.forget()
+			_, err := a.Exec(t.Context(), ref, command(time.Minute))
+			if f := provider.AsFault(err); f == nil || f.Code != "secret_missing" || f.Effect != provider.EffectRejected || len(c.calls("ListVars")) == 0 || len(c.calls("Exec")) != 0 {
+				t.Errorf("%v after %d looks at the variables and %d commands", err, len(c.calls("ListVars")), len(c.calls("Exec")))
+			}
+		})
+	}
+}
+
 // TestAGoodPreflightStopsNoCheck: the gate asks again while jobs run.
 func TestAGoodPreflightStopsNoCheck(t *testing.T) {
 	c := agentCluster(t)

@@ -121,8 +121,14 @@ func boxSize(s provider.Size) (string, machineSize, bool) {
 	return "", machineSize{}, false
 }
 
-func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
-	info, e, id := provider.AccountInfo{Account: a.c.Account}, errand{op: "preflight"}, a.c.Account.AccountID
+func (a *Adapter) Preflight(ctx context.Context) (info provider.AccountInfo, err error) {
+	defer func() {
+		if err != nil {
+			a.revoke() // a good look at the secrets must not outlive a later fault
+		}
+	}()
+	info.Account = a.c.Account
+	e, id := errand{op: "preflight"}, a.c.Account.AccountID
 	if _, err := a.member(ctx, e); err != nil {
 		return info, err
 	}
