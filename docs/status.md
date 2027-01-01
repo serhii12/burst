@@ -12,7 +12,7 @@ Each provider below passed its contract test, a complete job run, and a timed se
 |---|---|---|---|
 | [Boat](providers/boat.md) | 2027-01-01 | `TestLiveConformance/boat` | `burst run`, `burst apply`, `burst up`, `burst down`, then `burst reap` |
 | [boxd](providers/boxd.md), built with `-tags experimental_adapters` | 2027-01-01 | `TestLiveConformance/boxd` | `burst run`, `burst apply`, `burst up`, `burst down`, then `burst reap` |
-| [E2B](providers/e2b.md), built with `-tags experimental_adapters` | 2027-01-01 | `TestLiveConformance` with the network open, with `deny_egress`, and with `egress` and `dns` | `burst run`, `burst apply`, `burst up`, `burst down`, `burst wave`, `burst collect`, then `burst reap` and `burst reap --stateless` |
+| [E2B](providers/e2b.md), built with `-tags experimental_adapters` | 2027-01-01 | `TestLiveConformance` with the network open, with `deny_egress`, and with `egress` and `dns` | `burst run`, `burst apply`, `burst up`, `burst down`, `burst wave`, `burst collect`, then `burst reap`. `burst reap --stateless` deleted an expired session from a host with an empty state directory |
 | [Heaven](providers/heaven.md) | 2027-01-01 | `TestLiveConformance/heaven` | `burst run`, `burst apply`, `burst up`, `burst down`, then `burst reap` |
 
 The contract test is in [internal/app/live_test.go](../internal/app/live_test.go). To run it on your account, see [Live checks](../README.md#live-checks-make-live).

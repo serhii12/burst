@@ -170,9 +170,11 @@ A normal `burst` doesn't know E2B and answers `provider "e2b" is unknown`. Build
 go build -tags experimental_adapters -o burst ./cmd/burst
 ```
 
-**Verified live 2027-01-01** with the custom template `burst-base` (the E2B base image and Git, 2 vCPUs, 4096 MiB, `--size small`). `TestLiveConformance` passed with the network open, with `deny_egress`, and with `egress` and `dns`. `burst run`, `burst apply`, `burst up`, `burst down`, `burst wave`, `burst collect` after a killed `burst`, `burst reap` and `burst reap --stateless` passed too. A job with `deny_egress` reached neither of two public sites, and a job with `egress` reached the listed one and not the other.
+**Verified live 2027-01-01** with the custom template `burst-base` (the E2B base image and Git, 2 vCPUs, 4096 MiB, `--size small`). `TestLiveConformance` passed with the network open, with `deny_egress`, and with `egress` and `dns`. `burst run`, `burst apply`, `burst up`, `burst down`, `burst wave`, `burst collect` after a killed `burst`, `burst reap` and `burst reap --stateless` passed too. `burst reap --stateless` also deleted an expired session from a second host with an empty state directory.
 
-Not tested live: the sizes `medium` and `large`, and the deletion by E2B itself at the deadline. The automatic `Sealed` check doesn't cover E2B yet.
+The automated `Sealed` check of the network isn't wired for E2B. Jobs started by hand gave this result for two public sites: the open network reached both, `deny_egress` reached none, and `egress` with `dns` reached only the listed one.
+
+Not tested live: the sizes `medium` and `large`, and the deletion by E2B itself at the deadline.
 
 | | |
 |---|---|
@@ -190,7 +192,7 @@ Not tested live: the sizes `medium` and `large`, and the deletion by E2B itself 
 - `template` is required to run jobs. It takes the ID or the name of a template. A host that only reaps needs none.
 - A sandbox inherits the size of its template, so build one template for each `--size`. A resizable template serves only the size of its build. `burst doctor` checks that the two match.
 - The template needs envd 0.12.0 or newer, the user `user` with the home `/home/user`, `bash` and `/bin/sh`. Build an old template again to get a new envd.
-- At the limit of a guest command, E2B would end only one process. `burst` ends the whole process group, and the command gives exit code `124`.
+- At the limit of a guest command, E2B would end only one process. `burst` ends the whole process group, and the command gives exit code `124`. A command that ends in time can leave a process running, such as a server that a hook starts. `burst` doesn't end it, so it goes on until the sandbox is deleted. Only after a job does `burst` end what is left in the process group of the job.
 - A `SHELLOPTS` or `BASHOPTS` of the template doesn't reach your job.
 - The network is open by default. `"deny_egress": true` closes it. `"egress"` takes domains, `*.domains`, IPv4 addresses and IPv4 ranges.
 - A domain in `egress` also needs `dns`, one to ten IPv4 resolvers matching what the guest queries (e.g. `8.8.8.8`). E2B opens **all** traffic to these addresses, not only DNS. Without the list it would quietly open `8.8.8.8`, so `burst` refuses that.
