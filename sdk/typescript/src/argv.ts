@@ -164,7 +164,7 @@ function whole(name: string, value: unknown): number {
 }
 
 // An ID often comes from somewhere else. One with a dash in front would be a flag.
-function leaseID(id: string): string {
+function leaseID(id: unknown): string {
   return word("a lease ID", id);
 }
 
@@ -262,15 +262,18 @@ export function ls(o: LsOptions): Invocation {
   return { args: ["ls", "--json", ...on("all", o.all)] };
 }
 
+const DOWN = "down takes one of a name, a lease, or { all: true }";
+
 export function down(target: DownTarget): Invocation {
-  const given = Object.entries(target).filter(([, value]) => value !== undefined);
+  if (typeof target !== "object" || target === null || Array.isArray(target)) throw new BurstError(DOWN);
+  const given = Object.entries<unknown>({ ...target }).filter(([, value]) => value !== undefined);
   const [[key, value] = [], ...more] = given;
   if (more.length === 0) {
     if (key === "lease") return { args: ["down", "--json", leaseID(value)] };
     if (key === "name") return { args: ["down", "--json", word("a name", value)] };
     if (key === "all" && value === true) return { args: ["down", "--json", "--all"] };
   }
-  throw new BurstError("down takes one of a name, a lease, or { all: true }");
+  throw new BurstError(DOWN);
 }
 
 export function reap(o: ReapOptions): Invocation {

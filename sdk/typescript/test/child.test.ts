@@ -337,6 +337,24 @@ test("an up or a down that doesn't tell its whole end may cost money", async (t)
   assert.deepEqual([listed.exit, listed.debt], [130, false]);
 });
 
+test("a signal after the error record leaves it open what became of the sandbox", async (t) => {
+  const error = (exit: number): string => `await print({ event: "error", exit: ${exit}, code: "infra", message: "m" });`;
+  for (const [signal, exits] of [["SIGTERM", [1, 2, 4]], ["SIGKILL", [2]]] as const) {
+    const die = `process.removeAllListeners("SIGTERM"); process.kill(process.pid, "${signal}"); await new Promise((r) => setTimeout(r, 10_000));`;
+    for (const exit of exits) {
+      const b = client(t, SESSION + error(exit) + die);
+      for (const call of [b.up({ profile: "fast" }), b.down({ name: "dev" }), b.down({ all: true }), b.run(["x"]), b.wave({ shards: 1, command: ["x"] }), b.collect("l1"), b.reap()]) {
+        const got = await call;
+        assert.deepEqual([got.exit, got.debt, got.problem?.code, got.problem?.message], [exit, true, "infra", "m"]);
+      }
+    }
+    const listed = await client(t, SESSION + error(1) + die).ls();
+    assert.deepEqual([listed.exit, listed.debt], [1, false]);
+    const settled = await client(t, `${error(2)} await print({ event: "done", wave: "w", exit: 2 }); ${die}`).run(["x"]);
+    assert.deepEqual([settled.exit, settled.debt], [2, false]);
+  }
+});
+
 test("a whole end of up and down is an answer", async (t) => {
   const open = await client(t, `${SESSION} await session();`).up({ profile: "fast" });
   assert.deepEqual([open.exit, open.debt, open.session?.lease], [0, false, "l1"]);

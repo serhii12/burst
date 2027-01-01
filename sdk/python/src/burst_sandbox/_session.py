@@ -191,14 +191,17 @@ class Session:
 
     def _debt(self, returncode: int) -> bool:
         exit = self._exit(returncode)
-        return exit == 3 or self.seen.debt or self.command in HOLDS and not self.seen.settled and exit in (None, 2) or self.command in SILENT and self._unsure(returncode)
+        # An error record alone is no whole end: the signal may have come before the cleanup was over.
+        cut = returncode < 0 and self.seen.problem is not None and self.seen.done is None and self.seen.report is None
+        holds = self.command in HOLDS and (cut or not self.seen.settled and exit in (None, 2))
+        return exit == 3 or self.seen.debt or holds or self.command in SILENT and self._unsure(returncode)
 
     def _unsure(self, returncode: int) -> bool:
         """Whether burst didn't tell its whole end."""
         exit = self._exit(returncode)
         if exit is None or self._broken or self._lines.rest > 0 or self.seen.contradiction(exit):
             return True
-        return self.seen.problem is None and (returncode < 0 or not self.seen.explains(exit))
+        return returncode < 0 or not self.seen.explains(exit)
 
     def _error(self, message: str, returncode: int, debt: bool = False) -> BurstError:
         return BurstError(message, exit=self._exit(returncode), debt=debt or self._debt(returncode), results=tuple(self.seen.results), sessions=tuple(self.seen.sessions), problem=self.seen.problem, stderr_tail=self.tail.text())

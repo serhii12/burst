@@ -188,6 +188,7 @@ test("wrong arguments never start burst", () => {
   }
   for (const o of [undefined, null, {}, { profile: 7 }, { profile: ["a"] }, { profile: "a", upload: 1 }, { profile: "a", include: "x" }, { profile: "a", ttl: 5 }]) assert.throws(() => argv.up(o as never), BurstError, JSON.stringify(o));
   for (const target of [{}, { all: false }, { all: 1 }, { name: "a", lease: "l1" }, { name: "a", all: true }, { name: undefined }, { id: "x" }]) assert.throws(() => argv.down(target as never), BurstError, JSON.stringify(target));
+  for (const target of [undefined, null, [], [["lease", "l1"]], ["l1"], "l1", "", 7, true, () => {}, { lease: 7 }, { lease: null }, { name: ["a"] }]) assert.throws(() => argv.down(target as never), BurstError, String(target));
   assert.throws(() => argv.run([], {}), /empty/);
   assert.throws(() => argv.run(["x"], { attempts: 1.5 }), /whole/);
   for (const o of [

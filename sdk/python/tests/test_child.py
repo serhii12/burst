@@ -249,6 +249,29 @@ write(2, b"the end"); say(b"nonsense\\n"); signals(1); done(0)"""
             for got in self.sessions(silent, call):
                 self.assertEqual((got.exit, got.debt), (130, debt))
 
+    def test_a_signal_after_the_error_record_leaves_it_open_what_became_of_the_sandbox(self) -> None:
+        calls: list[Callable[[Any], Any]] = [
+            lambda b: b.up(profile="fast"),
+            lambda b: b.down(name="dev"),
+            lambda b: b.down(all=True),
+            lambda b: b.run(["x"]),
+            lambda b: b.wave(shards=1, command=["x"]),
+            lambda b: b.collect("l1"),
+            lambda b: b.reap(),
+        ]
+        for name, exits in (("SIGTERM", (1, 2, 4)), ("SIGKILL", (2,))):
+            die = f"signal.signal(signal.SIGTERM, signal.SIG_DFL); os.kill(os.getpid(), signal.{name}); time.sleep(10)"
+            for exit in exits:
+                for n, call in enumerate(calls):
+                    for got in self.sessions(f"tell({exit}); {die}", call):
+                        with self.subTest(signal=name, exit=exit, call=n):
+                            self.assertNotIsInstance(got, BurstError)
+                            self.assertEqual((got.exit, got.debt, got.problem["code"], got.problem["message"]), (exit, True, "infra", "m"))
+            for got in self.sessions(f"tell(1); {die}", lambda b: b.ls()):
+                self.assertEqual((got.exit, got.debt), (1, False))
+            for got in self.sessions(f'tell(2); say({{"event": "done", "wave": "w", "exit": 2}}); {die}', lambda b: b.run(["x"])):
+                self.assertEqual((got.exit, got.debt), (2, False))
+
     def test_a_whole_end_of_up_and_down_is_an_answer(self) -> None:
         for got in self.sessions("session(); os._exit(0)", lambda b: b.up(profile="fast")):
             self.assertEqual((got.exit, got.debt, got.session["lease"], got.problem), (0, False, "l1", None))

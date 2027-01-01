@@ -133,8 +133,10 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
     const message = seen.contradiction(exit) ?? (killed === null && !seen.explains(exit) ? `burst ended with ${exit} and never said why` : undefined);
     if (message !== undefined) failure = { message, cause: undefined };
   }
-  const silent = SILENT.includes(command) && (failure !== undefined || (killed !== null && seen.problem === undefined));
-  const debt = exit === 3 || seen.debt || silent || (holds && !seen.settled && (exit === undefined || exit === 2));
+  const silent = SILENT.includes(command) && (failure !== undefined || killed !== null);
+  // An error record alone is no whole end: the signal may have come before the cleanup was over.
+  const cut = killed !== null && seen.problem !== undefined && seen.done === undefined && seen.report === undefined;
+  const debt = exit === 3 || seen.debt || silent || (holds && (cut || (!seen.settled && (exit === undefined || exit === 2))));
   if (failure !== undefined || exit === undefined) {
     const known: Known = { debt, results: seen.results, sessions: seen.sessions, stderrTail: tail.text(), ...(exit !== undefined && { exit }), ...(seen.problem && { problem: seen.problem }) };
     throw new BurstError(failure?.message ?? "burst ended without an exit code", known, failure?.cause);
