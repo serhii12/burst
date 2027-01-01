@@ -51,7 +51,7 @@ interface Kinds {
   DemoRecord: DemoRecord;
 }
 
-type Named = { [K in keyof Kinds]: { readonly kind: K; readonly record: Kinds[K] } }[keyof Kinds];
+export type Named = { [K in keyof Kinds]: { readonly kind: K; readonly record: Kinds[K] } }[keyof Kinds];
 
 const BY_EVENT: Readonly<Record<string, keyof Kinds>> = {
   result: "ResultRecord",
@@ -123,11 +123,12 @@ export function decode(line: string): Named {
 }
 
 const SUMMED = ["EventRecord*", "ResultRecord*", "ErrorRecord", "DoneRecord"] as const;
+const STREAMED = ["EventRecord|ResultRecord*", "ErrorRecord", "DoneRecord"] as const; // one job ends while others run
 
 /** The records of each command in their order. One with a star may come many times. */
 const ORDER: Readonly<Record<string, readonly string[]>> = {
   run: SUMMED,
-  wave: SUMMED,
+  wave: STREAMED,
   collect: SUMMED,
   status: ["StatusRecord*", "ErrorRecord"],
   apply: ["VerdictRecord", "ErrorRecord"],
@@ -161,18 +162,17 @@ export class Seen {
     return this.done !== undefined || this.problem !== undefined || this.report !== undefined;
   }
 
-  /** Takes one record. It returns an event for the observer. */
-  add(line: string): EventRecord | undefined {
-    const { kind, record } = decode(line);
+  /** Takes one record. It returns it for the observers. */
+  add(line: string): Named {
+    const told = decode(line);
+    const { kind, record } = told;
     this.any = true;
     if ((kind === "DoneRecord" || kind === "ErrorRecord") && record.exit === 3) this.debt = true;
     const order = ORDER[this.#command] ?? [];
-    const place = order.findIndex((name, i) => i >= this.#at && name.replace("*", "") === kind);
+    const place = order.findIndex((name, i) => i >= this.#at && name.replace("*", "").split("|").includes(kind));
     if (place < 0) throw new Error(`a ${kind} has no place here in the output of ${this.#command}`);
     this.#at = order[place]?.endsWith("*") ? place : place + 1;
     switch (kind) {
-      case "EventRecord":
-        return record;
       case "ResultRecord":
         this.results.push(record);
         break;
@@ -194,7 +194,12 @@ export class Seen {
       case "ErrorRecord":
         this.problem = record;
     }
-    return undefined;
+    return told;
+  }
+
+  /** Puts the results into the order of the jobs. They came as the jobs ended. */
+  arrange(): void {
+    this.results.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
   }
 
   /** Says which record doesn't fit the exit code, or nothing. */

@@ -15,7 +15,7 @@ from ._argv import ApplyOptions, CollectOptions, DoctorOptions, Invocation, Reap
 from ._binary import environment, find_binary, given_binary
 from ._errors import BurstError
 from ._lifecycle import Happening, State, step
-from ._records import EventRecord, JobInput
+from ._records import EventRecord, JobInput, ResultRecord
 from ._session import (
     MAX_WAITING_BYTES,
     MAX_WAITING_EVENTS,
@@ -31,6 +31,7 @@ from ._session import (
 )
 
 OnEvent = Callable[[EventRecord], object]
+OnResult = Callable[[ResultRecord], object]
 _CHUNK: Final = 64 * 1024
 
 
@@ -94,11 +95,18 @@ class Burst:
         shards: int | None = None,
         command: Sequence[str] | None = None,
         on_event: OnEvent | None = None,
+        on_result: OnResult | None = None,
         stop: Stop | None = None,
         **options: Unpack[WaveOptions],
     ) -> WaveOutcome:
-        """Runs many jobs, or one command many times with {i} and {n} in it, each in a sandbox of its own."""
-        return self._call(_argv.wave(jobs, shards, command, options), on_event, stop).many()
+        """Runs many jobs, or one command many times with {i} and {n} in it, each in a sandbox of its own.
+
+        on_result sees the result of each job as soon as that job has ended and its sandbox is
+        settled, while the others still run. It runs in a thread of its own, one result after the
+        other, so a slow one holds up no event. The call waits for the last one. When it raises,
+        the jobs are stopped.
+        """
+        return self._call(_argv.wave(jobs, shards, command, options), on_event, stop, on_result).many()
 
     def collect(self, lease: str, *, on_event: OnEvent | None = None, stop: Stop | None = None, **options: Unpack[CollectOptions]) -> RunOutcome:
         """Finishes a job whose process died."""
@@ -124,7 +132,7 @@ class Burst:
         """Checks this machine and every account."""
         return self._call(_argv.doctor(options)).doctor()
 
-    def _call(self, call: Invocation, on_event: OnEvent | None = None, stop: Stop | None = None) -> Ended:
+    def _call(self, call: Invocation, on_event: OnEvent | None = None, stop: Stop | None = None, on_result: OnResult | None = None) -> Ended:
         inbox: SimpleQueue[Happening] = SimpleQueue()
         session = Session(call)
         with (stop or Stop())._heard_by(inbox) as early:
@@ -132,7 +140,7 @@ class Burst:
                 return Ended(130, False, session.seen)
             argv = [find_binary() if self._binary is None else given_binary(self._binary), call.args[0], *([f"--config={self._config}"] if self._config is not None else []), *call.args[1:]]
             with _signals(inbox if self._handle_signals else None):
-                return _Child(session, inbox, argv, self._cwd, call.stdin, on_event).wait()
+                return _Child(session, inbox, argv, self._cwd, call.stdin, on_event, on_result).wait()
 
 
 @contextmanager
@@ -158,14 +166,15 @@ class _Child:
     """One burst and the threads around it.
 
     One reads stdout and then waits for the end, one keeps the tail of stderr, one writes stdin,
-    and one owns the lifecycle and sends the signals. The caller runs on_event.
+    one runs on_result, and one owns the lifecycle and sends the signals. The caller runs on_event.
     """
 
-    def __init__(self, session: Session, inbox: SimpleQueue[Happening], argv: list[str], cwd: str | os.PathLike[str] | None, stdin: bytes | None, on_event: OnEvent | None) -> None:
+    def __init__(self, session: Session, inbox: SimpleQueue[Happening], argv: list[str], cwd: str | os.PathLike[str] | None, stdin: bytes | None, on_event: OnEvent | None, on_result: OnResult | None) -> None:
         self._session = session
         self._inbox = inbox
         self._on_event = on_event
         self._events: SimpleQueue[tuple[EventRecord, int] | None] = SimpleQueue()
+        self._results: SimpleQueue[ResultRecord | None] = SimpleQueue()
         # Each counter has one writer, so the two need no lock.
         self._offered = self._taken = 0
         self._watching = on_event is not None
@@ -174,6 +183,8 @@ class _Child:
         work: dict[str, Callable[[subprocess.Popen[bytes]], None]] = {"stderr": self._read_stderr, "stdout": self._read_stdout, "steer": self._steer}
         if stdin is not None:
             work["stdin"] = lambda popen: _write(popen, stdin)
+        if on_result is not None:
+            work["result"] = lambda _: self._show(on_result)
         self._threads = {name: threading.Thread(target=self._serve, args=(target,), name=f"burst-{name}", daemon=True) for name, target in work.items()}
         started: list[threading.Thread] = []
         try:
@@ -219,8 +230,11 @@ class _Child:
                 self._watching = False
                 interrupt = cause
                 self._inbox.put("interrupt")
-        for thread in self._threads.values():
-            thread.join()
+        try:
+            for thread in self._threads.values():
+                thread.join()
+        except BaseException as cause:  # a Ctrl-C that gives up on on_result, after the end of burst
+            interrupt = interrupt or cause
         assert self._popen is not None
         if interrupt is not None:
             raise self._session.owed(self._popen.returncode) or interrupt from interrupt
@@ -239,17 +253,29 @@ class _Child:
 
     def _take(self, chunk: bytes) -> None:
         failed = self._session.failed
-        for event, size in self._session.feed(chunk):
+        for record, size in self._session.feed(chunk):
+            if record["event"] == "result":
+                self._results.put(record)
+                continue
             if not self._watching:
-                break
+                continue
             if self._events.qsize() >= MAX_WAITING_EVENTS or self._offered - self._taken + size > MAX_WAITING_BYTES:
                 self._watching = False
                 self._session.fail("on_event failed, so the jobs were stopped", BufferError("on_event is too slow for the events of this call"))
-                break
+                continue
             self._offered += size
-            self._events.put((event, size))
+            self._events.put((record, size))
         if self._session.failed and not failed:
             self._inbox.put("stop")
+
+    def _show(self, on_result: OnResult) -> None:
+        while (result := self._results.get()) is not None:
+            try:
+                on_result(result)
+            except BaseException as cause:  # a SystemExit would only end this thread
+                self._session.fail("on_result failed, so the jobs were stopped", cause)
+                self._inbox.put("stop")
+                return
 
     def _read_stderr(self, popen: subprocess.Popen[bytes]) -> None:
         assert popen.stderr is not None
@@ -271,6 +297,7 @@ class _Child:
             if action.wake_in is not None:
                 wake = time.monotonic() + action.wake_in
         self._events.put(None)
+        self._results.put(None)
 
 
 def _write(popen: subprocess.Popen[bytes], data: bytes) -> None:

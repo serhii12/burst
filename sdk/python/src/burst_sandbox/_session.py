@@ -36,7 +36,7 @@ class RunOutcome(CallOutcome):
 @dataclass(frozen=True)
 class WaveOutcome(CallOutcome):
     wave: str | None = None
-    #: One for each job, in the order of the jobs.
+    #: One for each job, in the order of the jobs. on_result has each one earlier.
     results: tuple[ResultRecord, ...] = ()
 
 
@@ -118,23 +118,24 @@ class Session:
     def failed(self) -> bool:
         return self._failure is not None
 
-    def feed(self, chunk: bytes) -> list[tuple[EventRecord, int]]:
-        """Takes bytes of stdout. It returns events with their sizes, and fails on what is no record."""
-        events: list[tuple[EventRecord, int]] = []
+    def feed(self, chunk: bytes) -> list[tuple[EventRecord | ResultRecord, int]]:
+        """Takes bytes of stdout. It returns events and results with their sizes, and fails on what is no record."""
+        told: list[tuple[EventRecord | ResultRecord, int]] = []
         if self._broken:
-            return events  # keep reading, or burst waits for the pipe and not for its sandboxes
+            return told  # keep reading, or burst waits for the pipe and not for its sandboxes
         try:
             for line in self._lines.push(chunk):
-                event = self.seen.add(line)
-                if event is not None:
-                    events.append((event, len(line.encode())))
+                record = self.seen.add(line)
+                if record is not None:
+                    told.append((record, len(line.encode())))
         except Exception as cause:  # also a RecursionError of json
             self._broken = True
             self.fail("burst printed something that is no record", cause)
-        return events
+        return told
 
     def end(self, returncode: int) -> Ended:
         """Judges the end of burst. A return code below 0 is a signal, as in package subprocess."""
+        self.seen.arrange()
         exit = self._exit(returncode)
         if not self._broken and self._lines.rest > 0:
             self.fail("the last record of burst was cut")
@@ -151,6 +152,7 @@ class Session:
 
     def owed(self, returncode: int) -> BurstError | None:
         """What a canceled call has to raise in place of the cancel. A debt costs money, so it comes first."""
+        self.seen.arrange()
         exit = self._exit(returncode)
         return self._error("the call was canceled, and a sandbox may still exist", exit) if self._debt(exit) else None
 

@@ -128,11 +128,13 @@ def decode(line: str) -> tuple[str, dict[str, object]]:
 
 
 _SUMMED: Final = ("EventRecord*", "ResultRecord*", "ErrorRecord", "DoneRecord")
+#: In a wave, one job ends while others run.
+_STREAMED: Final = ("EventRecord|ResultRecord*", "ErrorRecord", "DoneRecord")
 
 #: The records of each command in their order. One with a star may come many times.
 _ORDER: Final[dict[str, tuple[str, ...]]] = {
     "run": _SUMMED,
-    "wave": _SUMMED,
+    "wave": _STREAMED,
     "collect": _SUMMED,
     "status": ("StatusRecord*", "ErrorRecord"),
     "apply": ("VerdictRecord", "ErrorRecord"),
@@ -165,13 +167,13 @@ class Seen:
         """Whether burst told its end itself. A crash looks like exit code 2 and tells nothing."""
         return self.done is not None or self.problem is not None or self.report is not None
 
-    def add(self, line: str) -> EventRecord | None:
-        """Takes one record. It returns an event for the observer."""
+    def add(self, line: str) -> EventRecord | ResultRecord | None:
+        """Takes one record. It returns an event or a result for its observer."""
         kind, record = decode(line)
         self.any = True
         if kind in ("DoneRecord", "ErrorRecord") and record["exit"] == 3:
             self.debt = True
-        place = next((n for n, name in enumerate(self._order) if name.removesuffix("*") == kind), None)
+        place = next((n for n, name in enumerate(self._order) if kind in name.removesuffix("*").split("|")), None)
         if place is None:
             raise ValueError(f"a {kind} has no place here in the output of {self._command}")
         self._order = self._order[place if self._order[place].endswith("*") else place + 1 :]
@@ -180,6 +182,7 @@ class Seen:
                 return cast(EventRecord, record)
             case "ResultRecord":
                 self.results.append(cast(ResultRecord, record))
+                return self.results[-1]
             case "StatusRecord":
                 self.leases.append(cast(StatusRecord, record))
             case "CheckRecord":
@@ -193,6 +196,10 @@ class Seen:
             case "ErrorRecord":
                 self.problem = cast(ErrorRecord, record)
         return None
+
+    def arrange(self) -> None:
+        """Puts the results into the order of the jobs. They came as the jobs ended."""
+        self.results.sort(key=lambda result: result.get("index", 0))
 
     def told(self) -> ExitCode | None:
         """The exit code in the last record."""

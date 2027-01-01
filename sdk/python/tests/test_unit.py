@@ -140,8 +140,13 @@ class Stream(Case):
     def test_each_command_has_its_own_records_in_one_order(self) -> None:
         for command in ("run", "wave", "collect"):
             after(command, EVENT, EVENT, RESULT, RESULT, error(2), done(2))
+            if command == "wave":
+                after(command, EVENT, RESULT, EVENT, RESULT, EVENT, error(2), done(2))
+            else:
+                with self.assertRaisesRegex(ValueError, "no place"):
+                    after(command, RESULT, EVENT)
             after(command, error(4))
-            for lines in ((RESULT, EVENT), (done(0), done(0)), (error(2), error(2)), (done(0), RESULT), (REPORT,), (check("ok"),)):
+            for lines in ((done(0), EVENT), (error(2), RESULT), (done(0), done(0)), (error(2), error(2)), (done(0), RESULT), (REPORT,), (check("ok"),)):
                 with self.assertRaisesRegex(ValueError, "no place"):
                     after(command, *lines)
         after("reap", REPORT, error(1))
@@ -195,8 +200,8 @@ class Stream(Case):
 class Arguments(Case):
     def test_options_become_flags_and_a_value_never_becomes_a_flag(self) -> None:
         self.assertEqual(
-            _argv.run(["bash", "-c", "--json"], {"name": "--all", "profiles": ["a", "b"], "reports": ["x", "y"], "strict": True, "no_collect_on_cancel": False, "max_log": 5}).args,
-            ("run", "--json", "--profile=a,b", "--strict", "--report=x", "--report=y", "--max-log=5", "--name=--all", "--", "bash", "-c", "--json"),
+            _argv.run(["bash", "-c", "--json"], {"name": "--all", "profiles": ["a", "b"], "reports": ["x", "y"], "strict": True, "no_collect_on_cancel": False, "max_log": 5, "max_report": 6}).args,
+            ("run", "--json", "--profile=a,b", "--strict", "--report=x", "--report=y", "--max-log=5", "--max-report=6", "--name=--all", "--", "bash", "-c", "--json"),
         )
         self.assertEqual(
             _argv.wave(None, 3, ["t", "{i}"], {"parallel": 2, "size": "s"}).args, ("wave", "--json", "--size=s", "--parallel=2", "--shards=3", "--", "t", "{i}")

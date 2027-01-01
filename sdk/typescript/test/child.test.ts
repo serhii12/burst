@@ -234,3 +234,46 @@ test("a burst that can't start is an error without a debt", async () => {
     assert.deepEqual([err.exit, err.debt], [undefined, false]);
   }
 });
+
+const LINE = `const line = (index, more = {}) => print({ event: "result", index, task: "t" + index, outcome: "ok", cleanup: "confirmed", ...more });`;
+
+test("each result arrives while the other jobs still run, and the outcome has the order of the jobs", async (t) => {
+  let open = (): void => {};
+  const first = new Promise<void>((r) => (open = r));
+  const stop = new AbortController();
+  const seen: (number | undefined)[] = [];
+  // This burst goes on only after a signal, so without the live result the call would never end.
+  const call = client(t, `${LINE} await event("a"); await line(2, { posture: "agent_proxy" }); await event("b"); await signals(1); await line(0); await line(1); await done(130);`)
+    .wave({ shards: 3, command: ["x"] }, { signal: stop.signal, onResult: (r) => (seen.push(r.index), open()) });
+  await first;
+  assert.deepEqual(seen, [2]);
+  stop.abort();
+  const got = await call;
+  assert.deepEqual(seen, [2, 0, 1]);
+  assert.deepEqual(got.results.map((r) => [r.index, r.task, r.posture]), [[0, "t0", undefined], [1, "t1", undefined], [2, "t2", "agent_proxy"]]);
+});
+
+test("a slow onResult holds up no event, and the call waits for the last one", async (t) => {
+  const order: string[] = [];
+  const got = await client(t, `${LINE} await line(1); for (let i = 0; i < 5000; i++) await event("e"); await line(0); await done(0);`).wave({ shards: 2, command: ["x"] }, {
+    onEvent: () => void (order.at(-1) !== "event" && order.push("event")),
+    onResult: async (r) => {
+      order.push(`begin ${r.index}`);
+      await new Promise((end) => setTimeout(end, 700));
+      order.push(`end ${r.index}`);
+    },
+  });
+  assert.equal(got.exit, 0);
+  assert.deepEqual(order, ["begin 1", "event", "end 1", "begin 0", "end 0"]);
+});
+
+test("an onResult that throws stops the jobs, and one that hangs can't hold a stopped call", { timeout: 20_000 }, async (t) => {
+  for (const onResult of [() => { throw new Error("mine"); }, () => Promise.reject(new Error("mine"))]) {
+    const err = await failure(client(t, `${LINE} await line(1); await signals(1); await line(0); await done(3);`).wave({ shards: 2, command: ["x"] }, { onResult }));
+    assert.match(err.message, /onResult failed/);
+    assert.deepEqual([err.exit, err.debt, err.results.map((r) => r.index), (err.cause as Error).message], [3, true, [0, 1], "mine"]);
+  }
+  const stop = new AbortController();
+  const got = await client(t, `${LINE} await line(0); await signals(1); await done(3);`).wave({ shards: 1, command: ["x"] }, { signal: stop.signal, onResult: () => (stop.abort(), new Promise(() => {})) });
+  assert.deepEqual([got.exit, got.debt, got.results.length], [3, true, 1]);
+});

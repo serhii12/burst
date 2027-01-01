@@ -16,7 +16,7 @@ from unittest import mock
 
 from support import Case
 
-from burst_sandbox import AsyncBurst, Burst, BurstError, EventRecord, RunOutcome, Stop
+from burst_sandbox import AsyncBurst, Burst, BurstError, EventRecord, ResultRecord, RunOutcome, Stop, WaveOutcome
 from burst_sandbox import _async
 from burst_sandbox._session import MAX_WAITING_BYTES
 from burst_sandbox._stream import MAX_LINE, MAX_STDERR
@@ -218,6 +218,95 @@ write(2, b"the end"); say(b"nonsense\\n"); signals(1); done(0)"""
                 with self.assertRaisesRegex(BurstError, "can't start") as caught:
                     start()
                 self.assertEqual((caught.exception.exit, caught.exception.debt), (None, False))
+
+
+LINE = 'line = lambda index, exit="ok": say({"event": "result", "index": index, "task": f"t{index}", "outcome": exit, "cleanup": "confirmed"})\n'
+
+
+class Results(Clean):
+    """What on_result sees of a wave, through both Adapters."""
+
+    def waves(self, body: str, on_result: Callable[[ResultRecord], object], slow: Callable[[ResultRecord], Any] | None = None, on_event: OnEvent | None = None) -> list[WaveOutcome | BurstError]:
+        out: list[WaveOutcome | BurstError] = []
+        starts: list[Callable[[], WaveOutcome]] = [
+            lambda: Burst(binary=self.fake(LINE + body)).wave(shards=3, command=["x"], on_event=on_event, on_result=on_result),
+            lambda: asyncio.run(AsyncBurst(binary=self.fake(LINE + body)).wave(shards=3, command=["x"], on_event=on_event, on_result=slow or on_result)),
+        ]
+        for start in starts:
+            try:
+                out.append(start())
+            except BurstError as err:
+                out.append(err)
+        return out
+
+    def test_each_result_arrives_while_the_other_jobs_still_run(self) -> None:
+        seen: list[int] = []
+
+        def on_result(result: ResultRecord) -> None:
+            seen.append(result["index"])
+            if result["index"] == 2:  # burst waits for this signal, so only a live result ends the call
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        body = 'line(2); event("b"); signals(1); line(0); line(1); done(130)'
+        got = Burst(binary=self.fake(LINE + body)).wave(shards=3, command=["x"], on_result=on_result)
+        self.assertEqual((got.exit, seen, [r["index"] for r in got.results]), (130, [2, 0, 1], [0, 1, 2]))
+
+        async def main() -> list[int]:
+            live: list[int] = []
+            first = asyncio.Event()
+
+            def on_first(result: ResultRecord) -> None:
+                live.append(result["index"])
+                first.set()
+
+            task = asyncio.create_task(AsyncBurst(binary=self.fake(LINE + body)).wave(shards=3, command=["x"], on_result=on_first))
+            await first.wait()
+            self.assertFalse(task.done())
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            return live
+
+        self.assertEqual(asyncio.run(main()), [2])
+
+    def test_a_slow_on_result_holds_up_no_event_and_the_call_waits_for_the_last_one(self) -> None:
+        order: list[str] = []
+
+        def slow(result: ResultRecord) -> None:
+            order.append(f"begin {result['index']}")
+            time.sleep(1.5)
+            order.append(f"end {result['index']}")
+
+        async def slow_too(result: ResultRecord) -> None:
+            order.append(f"begin {result['index']}")
+            await asyncio.sleep(1.5)
+            order.append(f"end {result['index']}")
+
+        def on_event(e: EventRecord) -> None:
+            if e.get("text") == "last":
+                order.append("events")
+
+        with mock.patch.object(_async, "MAX_LAST", 0.1):
+            for got in self.waves('line(1)\nfor i in range(4000): event("e")\nevent("last"); line(0); done(0)', slow, slow_too, on_event):
+                self.assertIsInstance(got, WaveOutcome, got)
+        self.assertEqual(order, ["begin 1", "events", "end 1", "begin 0", "end 0"] * 2)
+
+    def test_an_on_result_that_raises_stops_the_jobs(self) -> None:
+        for cause in (RuntimeError("mine"), SystemExit("mine")):
+
+            def on_result(_: ResultRecord) -> None:
+                raise cause
+
+            for adapter, err in zip(("sync", "async"), self.waves("line(1); signals(1); line(0); done(3)", on_result) if isinstance(cause, Exception) else [self.sync_only(on_result)]):
+                with self.subTest(f"{adapter} {type(cause).__name__}"):
+                    assert isinstance(err, BurstError)
+                    self.assertIn("on_result failed", str(err))
+                    self.assertEqual((err.exit, err.debt, [r["index"] for r in err.results], str(err.__cause__)), (3, True, [0, 1], "mine"))
+
+    def sync_only(self, on_result: Callable[[ResultRecord], object]) -> BurstError:
+        with self.assertRaises(BurstError) as caught:
+            Burst(binary=self.fake(LINE + "line(1); signals(1); line(0); done(3)")).wave(shards=2, command=["x"], on_result=on_result)
+        return caught.exception
 
 
 LOOP = 'event("up"); signals(1); result("a"); done(130)'
