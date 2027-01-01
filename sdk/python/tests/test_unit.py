@@ -49,6 +49,17 @@ def after(command: str, *lines: str) -> Seen:
     return seen
 
 
+def session(**more: object) -> str:
+    record = {
+        "event": "session", "lease": "l1", "pool": "p", "account": {"provider": "fake", "account_id": "a"}, "profile": "fast", "phase": "ready", "created": "t", "updated": "t", "expires": "t", "opened_at": "t",
+        "cleanup": "pending", "managed": True, "debt": False,
+    }  # fmt: skip
+    return json.dumps({k: v for k, v in {**record, **more}.items() if v is not None})
+
+
+ENDED = session(phase="deleted", managed=False)
+
+
 class Package(Case):
     def test_every_word_and_record_of_a_call_has_a_public_name(self) -> None:
         # These belong to commands that the SDK doesn't have.
@@ -70,7 +81,7 @@ class Stream(Case):
         kinds = [decode(line)[0] for line in whole]
         self.assertEqual(
             list(dict.fromkeys(kinds)),
-            ["EventRecord", "ResultRecord", "DoneRecord", "StatusRecord", "VerdictRecord", "ReapReportRecord", "CheckRecord", "ErrorRecord", "VersionRecord", "DemoRecord"],
+            ["EventRecord", "ResultRecord", "DoneRecord", "StatusRecord", "SessionRecord", "VerdictRecord", "ReapReportRecord", "CheckRecord", "ErrorRecord", "VersionRecord", "DemoRecord"],
         )
         for size in (1, 2, 3, 7, 1000):
             lines = Lines()
@@ -154,6 +165,35 @@ class Stream(Case):
             self.assertEqual(tuple(exit for exit in (0, 1, 2, 3, 4, 130) if seen.explains(cast(Any, exit))), good, (command, lines))
         self.assertTrue(after("run", done(0)).explains(0) and after("collect", error(2)).explains(2))
 
+    def test_one_session_that_has_ended_says_nothing_about_the_others(self) -> None:
+        cases: list[tuple[str, bool, tuple[str, ...], tuple[int, ...]]] = [
+            ("up", False, (), ()),
+            ("up", False, (session(),), (0,)),
+            ("up", False, (session(opened_at=None),), ()),
+            ("ls", False, (), (0,)),
+            ("ls", True, (session(), ENDED), (0,)),
+            ("down", False, (), ()),
+            ("down", False, (ENDED,), (0,)),
+            ("down", False, (session(),), ()),
+            ("down", False, (ENDED, ENDED), ()),
+            ("down", True, (), (0,)),
+            ("down", True, (ENDED, ENDED), (0,)),
+            ("down", True, (ENDED, session()), ()),
+        ]
+        for command, many, lines, good in cases:
+            seen = Seen(command, many)
+            for line in lines:
+                seen.add(line)
+            self.assertEqual(tuple(exit for exit in (0, 1, 2, 3, 4, 130) if seen.explains(cast(Any, exit))), good, (command, lines))
+            self.assertFalse(seen.settled)
+        self.assertTrue(after("down", ENDED, session(debt=True), ENDED).debt)
+        after("up", session(), error(3))
+        after("down", ENDED, ENDED, error(3))
+        wrongs: list[tuple[str, ...]] = [("up", session(), session()), ("up", EVENT), ("down", EVENT), ("ls", done(0)), ("status", session()), ("run", session())]
+        for command, *rest in wrongs:
+            with self.assertRaisesRegex(ValueError, "no place"):
+                after(command, *rest)
+
     def test_each_command_has_its_own_records_in_one_order(self) -> None:
         for command in ("run", "wave", "collect"):
             after(command, EVENT, EVENT, RESULT, RESULT, error(2), done(2))
@@ -231,19 +271,28 @@ class Arguments(Case):
         self.assertEqual(_argv.cancel(None, None, True).args, ("cancel", "--json", "--all"))
         self.assertEqual(_argv.reap({"dry_run": True, "stateless": True}).args, ("reap", "--json", "--dry-run", "--stateless"))
         self.assertEqual(_argv.doctor({"reaper": True}).args, ("doctor", "--json", "--reaper"))
+        self.assertEqual(
+            _argv.up("a", {"name": "--all", "ttl": "1h", "size": "s", "upload": True, "repo": "r", "include": ["-x", "y"], "hook": "dev"}).args,
+            ("up", "--json", "--profile=a", "--name=--all", "--ttl=1h", "--size=s", "--upload", "--repo=r", "--include=-x", "--include=y", "--hook=dev"),
+        )
+        self.assertEqual(_argv.up("a", {"upload": False, "include": ()}).args, ("up", "--json", "--profile=a"))
+        self.assertEqual((_argv.ls(False).args, _argv.ls(True).args), (("ls", "--json"), ("ls", "--json", "--all")))
+        self.assertEqual([_argv.down(*c).args[2:] for c in (("dev", None, False), (None, "l1", False), (None, None, True))], [("dev",), ("l1",), ("--all",)])
 
     def test_both_sdks_know_the_same_flags(self) -> None:
         typescript = (ROOT / "sdk" / "typescript" / "src" / "argv.ts").read_text()
         words = {"switch": "on", "count": "count", "text": "text", "each": "each", "joined": "joined"}
         for flag, kind in _argv._JOB.values():
             self.assertRegex(typescript, rf'\n    \.\.\.{words[kind]}\("{flag}", o\.')
+        for flag in ("profile", "name", "ttl", "size", "upload", "repo", "include", "hook"):
+            self.assertRegex(typescript, rf'"up", "--json"[\s\S]*\("{flag}", o\.')
         passed = re.search(r"PASSED = \[(.*)\]", (ROOT / "sdk" / "typescript" / "src" / "binary.ts").read_text())
         assert passed is not None
         self.assertEqual(tuple(json.loads(f"[{passed[1]}]")), _binary.PASSED)
 
     def test_wrong_arguments_never_start_burst(self) -> None:
         for id in ("--all", "-h", ""):
-            calls: list[Callable[[], object]] = [lambda: _argv.apply(id, {}), lambda: _argv.collect(id, {}), lambda: _argv.status(id, None), lambda: _argv.cancel(id, None, False)]
+            calls: list[Callable[[], object]] = [lambda: _argv.apply(id, {}), lambda: _argv.collect(id, {}), lambda: _argv.status(id, None), lambda: _argv.cancel(id, None, False), lambda: _argv.down(id, None, False), lambda: _argv.down(None, id, False)]
             for call in calls:
                 with self.subTest(id), self.assertRaises(BurstError):
                     call()
@@ -255,6 +304,13 @@ class Arguments(Case):
             lambda: _argv.status("l1", "w1"),
             lambda: _argv.cancel(None, None, False),
             lambda: _argv.cancel("l1", None, True),
+            lambda: _argv.down(None, None, False),
+            lambda: _argv.down("a", "l1", False),
+            lambda: _argv.down("a", None, True),
+            lambda: _argv.up(cast(Any, None), {}),
+            lambda: _argv.up(cast(Any, ["a"]), {}),
+            lambda: _argv.up("a", {"include": "x"}),
+            lambda: _argv.up("a", {"ttl": 5}),
             lambda: _argv.wave(None, None, None, {}),
             lambda: _argv.wave([{"argv": ["x"]}], 2, None, {}),
             *(partial(_argv.wave, None, n, ["x"], {}) for n in (0, -1, 10_001, True)),
@@ -286,6 +342,9 @@ class Arguments(Case):
             lambda: _argv.collect(f"-{secret}", {}),
             lambda: _argv.status(None, [secret]),  # type: ignore[arg-type]
             lambda: _argv.cancel(None, None, secret),
+            lambda: _argv.down(None, None, secret),
+            lambda: _argv.down(f"-{secret}", None, False),
+            lambda: _argv.up([secret], {}),  # type: ignore[arg-type]
             lambda: _argv.wave(None, secret, ["x"], {}),
             *(partial(_argv.run, ["x"], {name: value}) for name, value in (("reports", [secret, None]), ("profiles", secret), ("strict", secret), ("attempts", secret), ("ttl", [secret]))),
         ]
@@ -307,6 +366,7 @@ class Arguments(Case):
             *((partial(_argv.apply, "l1"), name) for name in ("check", "force", "three_way")),
             *((_argv.reap, name) for name in ("dry_run", "stateless")),
             (_argv.doctor, "reaper"),
+            (partial(_argv.up, "a"), "upload"),
         ]
         for start, name in switches:
             for value in (1, 0, "yes"):

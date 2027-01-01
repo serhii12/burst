@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from queue import Empty, SimpleQueue
-from typing import Any, Final, Unpack
+from typing import Any, Final, Literal, Unpack
 
 from . import _argv
 from ._argv import ApplyOptions, CollectOptions, DoctorOptions, Invocation, ReapOptions, RunOptions, WaveOptions
@@ -27,7 +27,9 @@ from ._session import (
     ReapOutcome,
     RunOutcome,
     Session,
+    SessionsOutcome,
     StatusOutcome,
+    UpOutcome,
     WaveOutcome,
 )
 
@@ -127,6 +129,34 @@ class Burst:
     def apply(self, lease: str, **options: Unpack[ApplyOptions]) -> ApplyOutcome:
         """Puts a reviewed patch into the working tree. It never stages and never commits."""
         return self._call(_argv.apply(lease, options)).apply()
+
+    def up(
+        self,
+        *,
+        profile: str,
+        name: str | None = None,
+        ttl: str | None = None,
+        size: Literal["s", "m", "l"] | None = None,
+        upload: bool = False,
+        repo: str | None = None,
+        include: Sequence[str] = (),
+        hook: str | None = None,
+        stop: Stop | None = None,
+    ) -> UpOutcome:
+        """Opens one sandbox that outlives this call, and costs money until its ttl or down.
+
+        upload sends the working tree, and without it the sandbox is empty. hook is the name of one
+        in the config. Nothing repeats this call: after a BurstError with debt=True, look at ls first.
+        """
+        return self._call(_argv.up(profile, {"name": name, "ttl": ttl, "size": size, "upload": upload, "repo": repo, "include": include, "hook": hook}), None, stop).up()
+
+    def ls(self, *, all: bool = False) -> SessionsOutcome:
+        """Lists the open sessions of this machine, and with all=True the ended ones too. It asks no cloud."""
+        return self._call(_argv.ls(all)).sessions()
+
+    def down(self, *, name: str | None = None, lease: str | None = None, all: bool = False, stop: Stop | None = None) -> SessionsOutcome:
+        """Ends one session or all of them, and deletes their sandboxes."""
+        return self._call(_argv.down(name, lease, all), None, stop).sessions()
 
     def reap(self, *, on_event: OnEvent | None = None, stop: Stop | None = None, **options: Unpack[ReapOptions]) -> ReapOutcome:
         """Deletes what is expired or orphaned."""

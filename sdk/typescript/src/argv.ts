@@ -68,6 +68,32 @@ export interface StatusOptions {
 
 export type CancelTarget = { readonly lease: string } | { readonly wave: string } | { readonly all: true };
 
+/** burst up makes a sandbox that stays and costs money until its ttl, or until down. */
+export interface UpOptions {
+  /** Exactly one profile. */
+  readonly profile: string;
+  /** Short name for ls and down, such as "dev". One open session has it at a time. */
+  readonly name?: string;
+  /** Life of the session, "5m" to "24h", or to "12h" for an agent. Default: "4h". */
+  readonly ttl?: string;
+  readonly size?: "s" | "m" | "l";
+  /** Send the working tree too. Without it the sandbox is empty. */
+  readonly upload?: boolean;
+  /** Top directory of the Git working tree, only with upload. Default: the working directory. */
+  readonly repo?: string;
+  /** Untracked paths to send too, only with upload. */
+  readonly include?: readonly string[];
+  /** Name of a hook in the config. It runs once, before the session opens. */
+  readonly hook?: string;
+}
+
+export interface LsOptions {
+  /** Show the ended sessions too. */
+  readonly all?: boolean;
+}
+
+export type DownTarget = { readonly name: string } | { readonly lease: string } | { readonly all: true };
+
 export interface ApplyOptions {
   /** Change nothing, only say what would happen. */
   readonly check?: boolean;
@@ -139,8 +165,12 @@ function whole(name: string, value: unknown): number {
 
 // An ID often comes from somewhere else. One with a dash in front would be a flag.
 function leaseID(id: string): string {
-  if (typeof id !== "string" || id === "" || id.startsWith("-")) throw new BurstError("a lease ID must be a string that is not empty and starts with no dash");
-  return id;
+  return word("a lease ID", id);
+}
+
+function word(what: string, value: unknown): string {
+  if (typeof value !== "string" || value === "" || value.startsWith("-")) throw new BurstError(`${what} must be a string that is not empty and starts with no dash`);
+  return value;
 }
 
 function guest(command: readonly string[]): string[] {
@@ -216,6 +246,31 @@ export function apply(lease: string, o: ApplyOptions): Invocation {
   return {
     args: ["apply", "--json", ...on("check", o.check), ...on("force", o.force), ...on("3way", o.threeWay), ...text("repo", o.repo), ...each("allow-path", o.allowPaths), leaseID(lease)],
   };
+}
+
+export function up(o: UpOptions): Invocation {
+  if (typeof o !== "object" || o === null || o.profile === undefined) throw new BurstError("up needs one profile");
+  return {
+    args: [
+      "up", "--json", ...text("profile", o.profile), ...text("name", o.name), ...text("ttl", o.ttl), ...text("size", o.size),
+      ...on("upload", o.upload), ...text("repo", o.repo), ...each("include", o.include), ...text("hook", o.hook),
+    ],
+  };
+}
+
+export function ls(o: LsOptions): Invocation {
+  return { args: ["ls", "--json", ...on("all", o.all)] };
+}
+
+export function down(target: DownTarget): Invocation {
+  const given = Object.entries(target).filter(([, value]) => value !== undefined);
+  const [[key, value] = [], ...more] = given;
+  if (more.length === 0) {
+    if (key === "lease") return { args: ["down", "--json", leaseID(value)] };
+    if (key === "name") return { args: ["down", "--json", word("a name", value)] };
+    if (key === "all" && value === true) return { args: ["down", "--json", "--all"] };
+  }
+  throw new BurstError("down takes one of a name, a lease, or { all: true }");
 }
 
 export function reap(o: ReapOptions): Invocation {

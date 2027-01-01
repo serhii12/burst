@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ._records import ErrorRecord, ExitCode, ResultRecord
+from ._records import ErrorRecord, ExitCode, ResultRecord, SessionRecord
 
 
 class BurstError(Exception):
@@ -16,6 +16,7 @@ class BurstError(Exception):
         exit: ExitCode | None = None,
         debt: bool = False,
         results: tuple[ResultRecord, ...] = (),
+        sessions: tuple[SessionRecord, ...] = (),
         problem: ErrorRecord | None = None,
         stderr_tail: str = "",
     ) -> None:
@@ -26,6 +27,8 @@ class BurstError(Exception):
         self.debt = debt
         #: The jobs that had ended by then.
         self.results = results
+        #: The sessions that up or down had named by then. One of them may still cost money.
+        self.sessions = sessions
         #: What burst itself said about its failure.
         self.problem = problem
         #: The end of stderr. It is for people, so never parse it.

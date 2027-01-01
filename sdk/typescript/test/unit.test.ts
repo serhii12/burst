@@ -17,7 +17,7 @@ test("every example of the schema decodes, whatever the chunks", () => {
   const whole = [...new Lines().push(corpus)];
   const kinds = whole.map((line) => decode(line).kind);
   assert.deepEqual([...new Set(kinds)], [
-    "EventRecord", "ResultRecord", "DoneRecord", "StatusRecord", "VerdictRecord", "ReapReportRecord", "CheckRecord", "ErrorRecord", "VersionRecord", "DemoRecord",
+    "EventRecord", "ResultRecord", "DoneRecord", "StatusRecord", "SessionRecord", "VerdictRecord", "ReapReportRecord", "CheckRecord", "ErrorRecord", "VersionRecord", "DemoRecord",
   ]);
   for (const size of [1, 2, 3, 7, 1000]) {
     const lines = new Lines();
@@ -87,6 +87,32 @@ const EVENT = '{"event":"log","time":"t"}';
 const RESULT = '{"event":"result","outcome":"ok","cleanup":"confirmed"}';
 const REPORT = '{"time":"t","accounts":[]}';
 
+const session = (more: object = {}): string =>
+  JSON.stringify({
+    event: "session", lease: "l1", pool: "p", account: { provider: "fake", account_id: "a" }, profile: "fast", phase: "ready", created: "t", updated: "t", expires: "t", opened_at: "t",
+    cleanup: "pending", managed: true, debt: false, ...more,
+  });
+const ENDED = session({ phase: "deleted", managed: false });
+
+test("one session that has ended says nothing about the others", () => {
+  for (const [command, many, lines, good] of [
+    ["up", false, [], []], ["up", false, [session()], [0]], ["up", false, [session({ opened_at: undefined })], []], ["ls", false, [], [0]], ["ls", true, [session(), ENDED], [0]],
+    ["down", false, [], []], ["down", false, [ENDED], [0]], ["down", false, [session()], []], ["down", false, [ENDED, ENDED], []],
+    ["down", true, [], [0]], ["down", true, [ENDED, ENDED], [0]], ["down", true, [ENDED, session()], []],
+  ] as const) {
+    const seen = new Seen(command, many);
+    for (const line of lines) seen.add(line);
+    assert.deepEqual(([0, 1, 2, 3, 4, 130] as const).filter((exit) => seen.explains(exit)), good, `${command} ${lines}`);
+    assert.equal(seen.settled, false);
+  }
+  assert.equal(after("down", ENDED, session({ debt: true }), ENDED).debt, true);
+  after("up", session(), error(3));
+  after("down", ENDED, ENDED, error(3));
+  for (const [command, ...lines] of [["up", session(), session()], ["up", EVENT], ["down", EVENT], ["ls", done(0)], ["status", session()], ["run", session()]] as const) {
+    assert.throws(() => after(command, ...lines), /no place/, `${command} ${lines}`);
+  }
+});
+
 test("the records and the exit code must agree", () => {
   for (const exit of [0, 1, 2, 3, 130] as const) assert.equal(after("run", done(exit)).contradiction(exit), undefined);
   assert.equal(after("run", error(4)).contradiction(4), undefined);
@@ -143,6 +169,12 @@ test("options become flags, and a value never becomes a flag", () => {
   assert.deepEqual(argv.cancel({ all: true }).args, ["cancel", "--json", "--all"]);
   assert.deepEqual(argv.reap({ dryRun: true, stateless: true }).args, ["reap", "--json", "--dry-run", "--stateless"]);
   assert.deepEqual(argv.doctor({ reaper: true }).args, ["doctor", "--json", "--reaper"]);
+  assert.deepEqual(argv.up({ profile: "a", name: "--all", ttl: "1h", size: "s", upload: true, repo: "r", include: ["-x", "y"], hook: "dev" }).args, [
+    "up", "--json", "--profile=a", "--name=--all", "--ttl=1h", "--size=s", "--upload", "--repo=r", "--include=-x", "--include=y", "--hook=dev",
+  ]);
+  assert.deepEqual(argv.up({ profile: "a" }).args, ["up", "--json", "--profile=a"]);
+  assert.deepEqual([argv.ls({}).args, argv.ls({ all: true }).args], [["ls", "--json"], ["ls", "--json", "--all"]]);
+  assert.deepEqual([argv.down({ name: "dev" }), argv.down({ lease: "l1" }), argv.down({ all: true })].map((c) => c.args), [["down", "--json", "dev"], ["down", "--json", "l1"], ["down", "--json", "--all"]]);
 });
 
 test("wrong arguments never start burst", () => {
@@ -151,7 +183,11 @@ test("wrong arguments never start burst", () => {
     assert.throws(() => argv.collect(id, {}), BurstError);
     assert.throws(() => argv.status({ lease: id }), BurstError);
     assert.throws(() => argv.cancel({ lease: id }), BurstError);
+    assert.throws(() => argv.down({ lease: id }), BurstError);
+    assert.throws(() => argv.down({ name: id }), BurstError);
   }
+  for (const o of [undefined, null, {}, { profile: 7 }, { profile: ["a"] }, { profile: "a", upload: 1 }, { profile: "a", include: "x" }, { profile: "a", ttl: 5 }]) assert.throws(() => argv.up(o as never), BurstError, JSON.stringify(o));
+  for (const target of [{}, { all: false }, { all: 1 }, { name: "a", lease: "l1" }, { name: "a", all: true }, { name: undefined }, { id: "x" }]) assert.throws(() => argv.down(target as never), BurstError, JSON.stringify(target));
   assert.throws(() => argv.run([], {}), /empty/);
   assert.throws(() => argv.run(["x"], { attempts: 1.5 }), /whole/);
   for (const o of [
@@ -174,6 +210,9 @@ test("an error never repeats what it refuses", () => {
     () => argv.run(secret as never, {}),
     () => argv.collect(`-${secret}`, {}),
     () => argv.cancel({ all: secret } as never),
+    () => argv.down({ all: secret } as never),
+    () => argv.down({ name: `-${secret}` }),
+    () => argv.up({ profile: [secret] } as never),
     () => argv.wave({ shards: secret, command: ["x"] } as never, {}),
     ...[{ reports: [secret, null] }, { profiles: secret }, { strict: secret }, { attempts: secret }, { ttl: [secret] }].map((o) => () => argv.run(["x"], o as never)),
   ]) {
@@ -190,6 +229,9 @@ test("only true turns a switch on", () => {
       ...["check", "force", "threeWay"].map((name) => () => argv.apply("l1", { [name]: value })),
       ...["dryRun", "stateless"].map((name) => () => argv.reap({ [name]: value })),
       () => argv.doctor({ reaper: value } as never),
+      () => argv.up({ profile: "a", upload: value } as never),
+      () => argv.ls({ all: value } as never),
+      () => argv.down({ all: value } as never),
     ]) {
       assert.throws(call, BurstError, `${String(call)} ${String(value)}`);
     }
