@@ -824,6 +824,48 @@
      }
     ]
    },
+   "EnvironmentNetworkPolicy": {
+    "additionalProperties": false,
+    "properties": {
+     "allow": {
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 100,
+      "type": "array"
+     },
+     "httpsAllow": {
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 50,
+      "type": "array"
+     },
+     "inbound": {
+      "enum": [
+       "open",
+       "boat-only"
+      ],
+      "type": "string"
+     },
+     "inboundAllow": {
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 50,
+      "type": "array"
+     },
+     "mode": {
+      "enum": [
+       "open",
+       "deny",
+       "allow"
+      ],
+      "type": "string"
+     }
+    },
+    "type": "object"
+   },
    "ErrorEnvelope": {
     "properties": {
      "code": {
@@ -1790,6 +1832,24 @@
     ],
     "type": "object"
    },
+   "ResourceAccess": {
+    "properties": {
+     "members": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "restricted": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "restricted",
+     "members"
+    ],
+    "type": "object"
+   },
    "Sandbox": {
     "properties": {
      "access": {
@@ -2322,6 +2382,181 @@
      }
     ]
    },
+   "SandboxEnvironment": {
+    "properties": {
+     "access": {
+      "$ref": "#/components/schemas/ResourceAccess"
+     },
+     "credentialProfileId": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "effective": {
+      "properties": {
+       "passAgentsCredentials": {
+        "type": "boolean"
+       },
+       "passGithub": {
+        "type": "boolean"
+       },
+       "passSandboxCredentials": {
+        "type": "boolean"
+       },
+       "passSecrets": {
+        "type": "boolean"
+       }
+      },
+      "type": "object"
+     },
+     "envContents": {
+      "type": "string"
+     },
+     "id": {
+      "format": "uuid",
+      "type": "string"
+     },
+     "isDefault": {
+      "type": "boolean"
+     },
+     "latestVersionId": {
+      "format": "uuid",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "latestVersionNumber": {
+      "type": "integer"
+     },
+     "name": {
+      "type": "string"
+     },
+     "network": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/EnvironmentNetworkPolicy"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "passAgentsCredentials": {
+      "type": "boolean"
+     },
+     "passGithub": {
+      "type": "boolean"
+     },
+     "passSandboxCredentials": {
+      "type": "boolean"
+     },
+     "passSecrets": {
+      "type": "boolean"
+     },
+     "proxyAiCredentials": {
+      "type": "boolean"
+     },
+     "safeForThirdParties": {
+      "type": "boolean"
+     },
+     "safetyAnsweredAt": {
+      "format": "date-time",
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "secretFiles": {
+      "oneOf": [
+       {
+        "items": {
+         "$ref": "#/components/schemas/SecretFile"
+        },
+        "type": "array"
+       },
+       {
+        "$ref": "#/components/schemas/SealedJson"
+       }
+      ]
+     },
+     "selectedRepositories": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "versions": {
+      "items": {
+       "$ref": "#/components/schemas/SandboxEnvironmentVersionSummary"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "id",
+     "name",
+     "isDefault",
+     "latestVersionId",
+     "safeForThirdParties",
+     "passGithub",
+     "passSecrets",
+     "passSandboxCredentials",
+     "passAgentsCredentials",
+     "envContents",
+     "secretFiles",
+     "versions"
+    ],
+    "type": "object"
+   },
+   "SandboxEnvironmentListResponse": {
+    "properties": {
+     "environments": {
+      "items": {
+       "$ref": "#/components/schemas/SandboxEnvironment"
+      },
+      "type": "array"
+     },
+     "ok": {
+      "type": "boolean"
+     },
+     "type": {
+      "const": "environments.list",
+      "type": "string"
+     }
+    },
+    "required": [
+     "environments"
+    ],
+    "type": "object"
+   },
+   "SandboxEnvironmentVersionSummary": {
+    "properties": {
+     "createdAt": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "id": {
+      "format": "uuid",
+      "type": "string"
+     },
+     "sandboxCount": {
+      "type": "integer"
+     },
+     "versionNumber": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "id",
+     "versionNumber",
+     "sandboxCount",
+     "createdAt"
+    ],
+    "type": "object"
+   },
    "SandboxInfoResponse": {
     "allOf": [
      {
@@ -2505,6 +2740,21 @@
     ],
     "type": "object"
    },
+   "SecretFile": {
+    "properties": {
+     "contents": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "path",
+     "contents"
+    ],
+    "type": "object"
+   },
    "StartWindowUsage": {
     "properties": {
      "limit": {
@@ -2598,7 +2848,7 @@
  "info": {
   "title": "Boat Public API v1",
   "version": "1.0.0",
-  "x-slice": "only the operations burst calls; prose stripped; fetched 2026-12-31"
+  "x-slice": "only the operations burst calls; prose stripped; fetched 2026-12-31; \"effective\" of an environment is only in live replies"
  },
  "openapi": "3.1.0",
  "paths": {
@@ -2645,6 +2895,51 @@
      },
      "404": {
       "$ref": "#/components/responses/NotFound"
+     }
+    }
+   }
+  },
+  "/environments": {
+   "get": {
+    "parameters": [
+     {
+      "in": "query",
+      "name": "org",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "explode": false,
+      "in": "query",
+      "name": "include",
+      "required": false,
+      "schema": {
+       "items": {
+        "enum": [
+         "inboundAllow",
+         "httpsAllow"
+        ],
+        "type": "string"
+       },
+       "type": "array"
+      },
+      "style": "form"
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SandboxEnvironmentListResponse"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
      }
     }
    }
