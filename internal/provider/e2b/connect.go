@@ -362,15 +362,16 @@ func (m *execMachine) refused(f *provider.Fault) {
 	}
 }
 
-// At a deadline envd kills one PID and leaves its children, so this kills the process group first.
-// Stderr moves to fd 3, because Bash writes its own notes on jobs and setpgid to fd 2.
+// At a deadline envd kills one PID and leaves its children, so this waits for the whole process group
+// and kills it first. Stderr moves to fd 3, because Bash writes its own notes on jobs to fd 2.
 const execSupervisor = `exec 3>&2 2>/dev/null
 set -m || exit 125
 /bin/sh -c "$1" </dev/null 2>&3 3>&- & p=$!
 exec 3>&-
 ( set +m; sleep "$2"; t=$?; trap '' TERM; kill -KILL -- "-$p" || exit 0; [ "$t" -eq 0 ] || exit 125; exit 124 ) </dev/null >/dev/null 2>&1 & w=$!
 set +m
-wait "$p"; r=$?; kill -TERM -- "-$w"; wait "$w"; case $? in 124) r=124 ;; 125) r=125 ;; esac; exit "$r"`
+wait "$p"; r=$?; while kill -0 -- "-$p"; do sleep 0.1; done
+kill -TERM -- "-$w"; wait "$w"; case $? in 124) r=124 ;; 125) r=125 ;; esac; exit "$r"`
 
 func startFrame(script string, seconds int64) ([]byte, error) {
 	type process struct {

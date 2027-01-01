@@ -1551,6 +1551,10 @@ func TestExecEndsTheWholeCommand(t *testing.T) {
 		stdout, stderr string
 	}{
 		{"overdue", `trap "" TERM; (trap "" TERM; sleep 3; echo late > "$HOME/late") & echo begun; wait`, time.Second, "1", "6000", 124, "begun\n", ""},
+		{"overdue after its shell", `(sleep 1.4; echo late) & exit 0`, time.Second, "1", "6000", 124, "", ""},
+		{"overdue behind the output", `(sleep 3; echo late > "$HOME/late") & echo begun`, time.Second, "1", "6000", 124, "begun\n", ""},
+		{"overdue without a word", `(sleep 3; echo late > "$HOME/late") >/dev/null 2>&1 & exit 7`, time.Second, "1", "6000", 124, "", ""},
+		{"done after its shell", `(sleep 0.3; echo done) & exit 7`, 5 * time.Second, "5", "10000", 7, "done\n", ""},
 		{"no late marker", `sleep 3; ls "$HOME"`, 5 * time.Second, "5", "10000", 0, "", ""},
 		{"its own 124", "exit 124", time.Second, "1", "6000", 124, "", ""},
 		{"a signal", "kill -9 $$", time.Second, "1", "6000", 137, "", ""},
