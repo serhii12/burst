@@ -378,6 +378,16 @@ func TestAnUnprovenIsolationNeverRunsAJob(t *testing.T) {
 				object(t, view, "network")["mode"] = "deny"
 			}
 		}},
+		"a fork with a hidden list": {"boat", `{"org":"acct-boat","deny_egress":true,"fork_of":"` + providertest.Template + `"}`, "network_mismatch", func(view map[string]any) {
+			if n := object(t, view, "network"); n["httpsAllow"] != nil {
+				n["httpsAllow"] = []string{"192.0.43.8"}
+			}
+		}},
+		"a fork with no valid stop": {"boat", forks, "no_cutoff", func(view map[string]any) {
+			if view["id"] != providertest.Template {
+				view["archiveAfter"] = "soon"
+			}
+		}},
 		"instabox has a vault":  {"instabox", `{"template_id":"agent-browser","restricted":true}`, "vault_attached", func(view map[string]any) { view["vault"] = true }},
 		"a vault, open network": {"instabox", `{"template_id":"agent-browser"}`, "vault_attached", func(view map[string]any) { view["vault"] = true }},
 		"instabox is open":      {"instabox", `{"template_id":"agent-browser","restricted":true}`, "network_mismatch", func(view map[string]any) { view["networkPolicy"] = map[string]any{"outbound": "open"} }},
@@ -391,8 +401,9 @@ func TestAnUnprovenIsolationNeverRunsAJob(t *testing.T) {
 			sim := h.clouds[tt.cloud]
 			sim.Drift = tt.drift
 			var left []string
-			if tt.options == forks {
+			if strings.Contains(tt.options, "fork_of") {
 				left = h.template()
+				h.boatOptions(tt.options, left...)
 			}
 			if tt.cloud == "boat" {
 				sim.Tier = "500" // the plan that has network rules
@@ -424,12 +435,20 @@ func (h *host) template() []string {
 	return []string{providertest.Template}
 }
 
+func (h *host) boatOptions(raw string, protected ...string) {
+	h.t.Helper()
+	h.edit(func(c map[string]any) {
+		object(h.t, c, "profiles", "boat")["options"] = json.RawMessage(raw)
+		object(h.t, c, "accounts", "boat-main")["protected_ids"] = protected
+	})
+}
+
 func TestAGoldenTemplateEndToEnd(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "boat")
 	sim, left := h.clouds["boat"], h.template()
 	sim.BootPolls, sim.WipePolls, sim.DeletePolls = 1, 2, 1
-	if code, out, errs := h.run("doctor"); !strings.Contains(out, "the template has variables, which no fork gets") {
+	if code, out, errs := h.run("doctor"); !strings.Contains(out, "the template has variables, which no fork gets") || !strings.Contains(out, "snapshotsOff is false") {
 		t.Errorf("doctor: %d\n%s%s", code, out, errs)
 	}
 	code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "bash", "-c", "env; echo two >> a.txt")
@@ -443,7 +462,7 @@ func TestAGoldenTemplateEndToEnd(t *testing.T) {
 		t.Errorf("reap: %d %s", code, errs)
 	}
 	for _, r := range sim.Requests("", providertest.Template) {
-		if r.Method+" "+r.Path != "GET /api/v1/sandboxes/"+providertest.Template && r.Method+" "+r.Path != "POST /api/v1/sandboxes/"+providertest.Template+"/fork" {
+		if r.Method+" "+r.Path != "GET /api/v1/sandboxes/"+providertest.Template && r.Method+" "+r.Path != "GET /api/v1/sandboxes/"+providertest.Template+"/network" && r.Method+" "+r.Path != "POST /api/v1/sandboxes/"+providertest.Template+"/fork" {
 			t.Errorf("burst sent %s %s", r.Method, r.Path)
 		}
 	}
@@ -475,6 +494,24 @@ func TestNoOutputNamesThePortToken(t *testing.T) {
 	}
 }
 
+// TestAForkThatNamesAnotherTemplate: the cloud makes a fork, but its reply names a sandbox that the
+// config protects. Nobody could ever delete that one, so the labels have to lead to the real fork.
+func TestAForkThatNamesAnotherTemplate(t *testing.T) {
+	t.Parallel()
+	const other = "bx_zzzzzzzz"
+	h := newHost(t, "boat")
+	sim, left := h.clouds["boat"], h.template()
+	h.edit(func(c map[string]any) {
+		object(t, c, "accounts", "boat-main")["protected_ids"] = []string{providertest.Template, other}
+	})
+	sim.ForkID = other
+	code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "echo", "ran")
+	l := h.leases()[0]
+	if code != 2 || strings.Contains(out, "ran") || l.RemoteID == other || l.Phase != lease.Deleted || !slices.Equal(sim.Alive(), left) || len(sim.Requests("", other)) != 0 {
+		t.Errorf("exit %d, %+v, alive %v\n%s%s", code, l, sim.Alive(), out, errs)
+	}
+}
+
 func TestABadTemplateMakesNoSandbox(t *testing.T) {
 	t.Parallel()
 	for name, tt := range map[string]struct {
@@ -492,6 +529,11 @@ func TestABadTemplateMakesNoSandbox(t *testing.T) {
 				object(t, c, "accounts", "boat-main")["protected_ids"] = []string{"../limits"}
 			})
 		}, 4, "no sandbox ID", false},
+		"null":           {func(h *host) { h.boatOptions(`{"org":"acct-boat","fork_of":null}`) }, 4, "fork_of must be a sandbox ID", false},
+		"empty":          {func(h *host) { h.boatOptions(`{"org":"acct-boat","fork_of":""}`) }, 4, "fork_of must be a sandbox ID", false},
+		"another case":   {func(h *host) { h.boatOptions(`{"org":"acct-boat","Fork_Of":null}`) }, 4, "fork_of must be a sandbox ID", false},
+		"too long an ID": {func(h *host) { h.boatOptions(`{"org":"acct-boat","fork_of":"bx_abcdef234"}`, "bx_abcdef234") }, 4, "no sandbox ID", false},
+		"no such letter": {func(h *host) { h.boatOptions(`{"org":"acct-boat","fork_of":"bx_abcdefl1"}`, "bx_abcdefl1") }, 4, "no sandbox ID", false},
 		"snapshots off": {func(h *host) {
 			h.clouds["boat"].Drift = func(view map[string]any) { view["snapshots"] = false }
 		}, 2, "template_snapshots_off", true},
@@ -1917,7 +1959,7 @@ func TestConfigIsStrict(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	for _, opts := range []string{`{"fork_of":"bx_abcdef23","from":"x"}`, `{"fork_of":"bx_abcdef23/../x"}`, `{"fork_of":"bx_abcdef23","Fork_Of":"bx_abcdef24"}`, `{"deny_egress":true,"deny_egress":false}`} {
+	for _, opts := range []string{`{"fork_of":"bx_abcdef23","from":"x"}`, `{"fork_of":"bx_abcdef23/../x"}`, `{"fork_of":null}`, `{"fork_of":""}`, `{"fork_of":"bx_abcdefl1"}`, `{"fork_of":"bx_abcdef23","Fork_Of":"bx_abcdef24"}`, `{"deny_egress":true,"deny_egress":false}`} {
 		if _, _, err := buildProvider(part{account: provider.AccountKey{Provider: "boat", AccountID: "x"}, options: []byte(opts)}); err == nil {
 			t.Errorf("boat took %s", opts)
 		}

@@ -46,6 +46,24 @@
      "type": "string"
     }
    },
+   "IncludeNetworkPolicy": {
+    "explode": false,
+    "in": "query",
+    "name": "include",
+    "required": false,
+    "schema": {
+     "items": {
+      "enum": [
+       "inboundAllow",
+       "httpsAllow",
+       "access"
+      ],
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "style": "form"
+   },
    "Limit": {
     "in": "query",
     "name": "limit",
@@ -638,6 +656,66 @@
        "status",
        "ttlSeconds",
        "sandbox"
+      ],
+      "type": "object"
+     }
+    ]
+   },
+   "DataRetentionPolicyResponse": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/SuccessBase"
+     },
+     {
+      "properties": {
+       "acceptedDeletionOperationsIrreversible": {
+        "type": "boolean"
+       },
+       "enabled": {
+        "type": "boolean"
+       },
+       "enabledAt": {
+        "format": "date-time",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "monitoringOff": {
+        "type": "boolean"
+       },
+       "monitoringOffAt": {
+        "format": "date-time",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "queuedSandboxes": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "snapshotsOff": {
+        "type": "boolean"
+       },
+       "snapshotsOffAt": {
+        "format": "date-time",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "type": {
+        "enum": [
+         "data_retention.info",
+         "data_retention.updated"
+        ],
+        "type": "string"
+       }
+      },
+      "required": [
+       "enabled",
+       "enabledAt"
       ],
       "type": "object"
      }
@@ -1640,6 +1718,56 @@
     },
     "type": "object"
    },
+   "NetworkPolicyResponse": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/SuccessBase"
+     },
+     {
+      "properties": {
+       "access": {
+        "properties": {
+         "canChange": {
+          "type": "boolean"
+         },
+         "managed": {
+          "type": "boolean"
+         }
+        },
+        "type": "object"
+       },
+       "network": {
+        "$ref": "#/components/schemas/SandboxNetwork"
+       },
+       "sandbox": {
+        "properties": {
+         "id": {
+          "type": "string"
+         },
+         "state": {
+          "type": [
+           "string",
+           "null"
+          ]
+         }
+        },
+        "type": "object"
+       },
+       "type": {
+        "enum": [
+         "network.info",
+         "network.updated"
+        ],
+        "type": "string"
+       }
+      },
+      "required": [
+       "network"
+      ],
+      "type": "object"
+     }
+    ]
+   },
    "PageInfo": {
     "properties": {
      "hasMore": {
@@ -2474,6 +2602,27 @@
  },
  "openapi": "3.1.0",
  "paths": {
+  "/account/data-retention": {
+   "get": {
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DataRetentionPolicyResponse"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     }
+    }
+   }
+  },
   "/deletion-operations/{operationId}": {
    "get": {
     "parameters": [
@@ -3210,6 +3359,38 @@
      },
      "503": {
       "$ref": "#/components/responses/NoReadyMachine"
+     }
+    }
+   }
+  },
+  "/sandboxes/{sandboxId}/network": {
+   "get": {
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/SandboxId"
+     },
+     {
+      "$ref": "#/components/parameters/IncludeNetworkPolicy"
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/NetworkPolicyResponse"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
      }
     }
    }

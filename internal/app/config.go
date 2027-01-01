@@ -110,6 +110,18 @@ type accountConfig struct {
 	ProtectedIDs []string `json:"protected_ids,omitempty"`
 }
 
+// An empty one must not pass for one that is left out, because that makes a stock sandbox.
+type templateID string
+
+func (t *templateID) UnmarshalJSON(b []byte) error {
+	var id *string
+	if json.Unmarshal(b, &id) != nil || id == nil || *id == "" {
+		return errors.New("fork_of must be a sandbox ID such as bx_abcdef23, or be left out")
+	}
+	*t = templateID(*id)
+	return nil
+}
+
 type profileConfig struct {
 	Account        string          `json:"account"`
 	MaxLive        int             `json:"max_live"`
@@ -211,12 +223,13 @@ func (c config) check(u use) error {
 		a, ok := c.Accounts[p.Account]
 		want(ok, "profile %s: account %q doesn't exist", name, p.Account)
 		var template struct {
-			ForkOf string `json:"fork_of"`
+			ForkOf templateID `json:"fork_of"`
 		}
 		if len(p.Options) > 0 {
-			want(json.Unmarshal(p.Options, &template) == nil, "profile %s: options are not valid", name)
+			err := json.Unmarshal(p.Options, &template)
+			want(err == nil, "profile %s: options are not valid: %v", name, err)
 		}
-		want(template.ForkOf == "" || slices.Contains(a.ProtectedIDs, template.ForkOf), "profile %s: fork_of needs its template %q in protected_ids of account %q, so that nothing deletes it", name, template.ForkOf, p.Account)
+		want(template.ForkOf == "" || slices.Contains(a.ProtectedIDs, string(template.ForkOf)), "profile %s: fork_of needs its template %q in protected_ids of account %q, so that nothing deletes it", name, template.ForkOf, p.Account)
 		used[p.Account] = true
 		want(p.MaxLive >= 0 && p.MaxSourceBytes >= 0, "profile %s: a limit is negative", name)
 		want(slices.Contains(c.Order, name), "profile %s is missing in order", name)

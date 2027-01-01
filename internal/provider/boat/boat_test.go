@@ -650,8 +650,13 @@ func boxed(t *testing.T, owner provider.Owner, state, more string) string {
 	return fmt.Sprintf(`{"id":"bx_aaaaaaaa","state":%q,"labels":%s,"createdAt":"2026-12-31T00:00:00Z"%s}`, state, labels, more)
 }
 
+// rulesReply answers for the route of the network rules, which also has the lists of who may connect.
+func rulesReply(w http.ResponseWriter, id, rules string) {
+	fmt.Fprintf(w, `{"ok":true,"type":"network.info","network":%s,"sandbox":{"id":%q,"state":"ready"}}`, rules, id)
+}
+
 // TestOnlyProvenNetworkRulesRunAJob: a profile with rules takes a sandbox only when the cloud
-// says, in one look, that exactly these rules hold.
+// says that exactly these rules hold. A second look only follows a first one that is fine.
 func TestOnlyProvenNetworkRulesRunAJob(t *testing.T) {
 	deny := func(c *Config) { c.DenyEgress = true }
 	allow := func(c *Config) { c.Egress = []string{"b.com", "https://a.com/x"} }
@@ -739,7 +744,12 @@ func TestOnlyProvenNetworkRulesRunAJob(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := providertest.NewBoat(t)
 			owner := spec(t, time.Hour).Owner
-			c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+				if strings.HasSuffix(r.URL.Path, "/network") {
+					_, rules, _ := strings.Cut(tt.more, `"network":{`)
+					rulesReply(w, "bx_aaaaaaaa", `{"httpsAllow":[],"inboundAllow":[],`+strings.TrimSuffix(rules, "}")+"}")
+					return true
+				}
 				w.Write([]byte(`{"ok":true,"type":"sandbox.info","sandbox":` + boxed(t, owner, "ready", tt.more) + `}`))
 				return true
 			}
@@ -751,10 +761,91 @@ func TestOnlyProvenNetworkRulesRunAJob(t *testing.T) {
 			if obs.Phase != tt.phase || obs.Owner != owner || obs.Ref.ID != "bx_aaaaaaaa" || obs.Created.IsZero() || (obs.Reason == "network_pending") != (tt.phase == provider.PhasePending) {
 				t.Errorf("%+v", obs) // without the owner nobody could delete it
 			}
-			if n := len(c.Requests("", "")); n != 1 {
+			looks := 1
+			if tt.change != nil && tt.phase == provider.PhaseReady && !strings.Contains(tt.more, "httpsAllow") {
+				looks = 2
+			}
+			if n := len(c.Requests("", "")); n != looks {
 				t.Errorf("%d requests for one look", n)
 			}
 		})
+	}
+}
+
+// TestHiddenListsNeverRunAJob: a sandbox object leaves out who may connect, and that proves nothing.
+func TestHiddenListsNeverRunAJob(t *testing.T) {
+	const (
+		rules    = `"mode":"deny","allow":[],"inbound":"open","status":"enforced","updatedAt":null`
+		id       = "bx_aaaaaaaa"
+		unproven = "network_unproven"
+	)
+	for name, tt := range map[string]struct {
+		id, rules string
+		phase     provider.Phase
+		code      string
+	}{
+		"both empty":         {id, rules + `,"httpsAllow":[],"inboundAllow":[]`, provider.PhaseReady, ""},
+		"pending by now":     {id, `"status":"pending","httpsAllow":[],"inboundAllow":[]`, provider.PhasePending, ""},
+		"an HTTPS source":    {id, rules + `,"httpsAllow":["192.0.43.8"],"inboundAllow":[]`, provider.PhaseUnknown, "network_mismatch"},
+		"an inbound source":  {id, rules + `,"httpsAllow":[],"inboundAllow":["192.0.43.7"]`, provider.PhaseUnknown, "network_mismatch"},
+		"other rules by now": {id, `"mode":"open","allow":[],"status":"enforced","updatedAt":null,"httpsAllow":[],"inboundAllow":[]`, provider.PhaseUnknown, "network_mismatch"},
+		"one still missing":  {id, rules + `,"inboundAllow":[]`, provider.PhaseUnknown, unproven},
+		"both still missing": {id, rules, provider.PhaseUnknown, unproven},
+		"one is null":        {id, rules + `,"httpsAllow":null,"inboundAllow":[]`, provider.PhaseUnknown, unproven},
+		"another sandbox":    {"bx_bbbbbbbb", rules + `,"httpsAllow":[],"inboundAllow":[]`, provider.PhaseUnknown, provider.CodeWrongSandbox},
+		"no such route":      {"", "", provider.PhaseUnknown, unproven},
+	} {
+		c := providertest.NewBoat(t)
+		owner := spec(t, time.Hour).Owner
+		c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+			switch {
+			case !strings.HasSuffix(r.URL.Path, "/network"):
+				w.Write([]byte(`{"ok":true,"type":"sandbox.info","sandbox":` + boxed(t, owner, "ready", `,"holdsCreatorLogins":false,"network":{`+rules+`}`) + `}`))
+			case tt.id == "":
+				providertest.WriteJSON(w, 404, providertest.BoatError(404, "not_found"))
+			default:
+				rulesReply(w, tt.id, "{"+tt.rules+"}")
+			}
+			return true
+		}
+		obs, err := adapter(t, c, func(c *Config) { c.DenyEgress = true }).Inspect(t.Context(), provider.Ref{ID: id})
+		f := provider.AsFault(err)
+		if (f == nil) != (tt.code == "") || f != nil && (f.Code != tt.code || tt.code != provider.CodeWrongSandbox && f.Kind != provider.FaultIsolation) {
+			t.Errorf("%s: %v, want the code %q", name, err, tt.code)
+		}
+		if obs.Phase != tt.phase || obs.Owner != owner || obs.Ref.ID != id {
+			t.Errorf("%s: %+v", name, obs) // without the owner nobody could delete it
+		}
+		if q := c.Requests("GET", "/network"); len(q) != 1 || q[0].Query.Get("include") != "inboundAllow,httpsAllow" {
+			t.Errorf("%s: %+v", name, q)
+		}
+	}
+}
+
+// TestAnOddCutoffHidesNoOwner: without the owner, a sandbox with one bad field could never be deleted.
+func TestAnOddCutoffHidesNoOwner(t *testing.T) {
+	for _, template := range []string{"", providertest.Template} {
+		for _, at := range []string{`"soon"`, `7`, `""`, `{}`, `"2026-12-31"`} {
+			c := providertest.NewBoat(t)
+			owner := spec(t, time.Hour).Owner
+			body := boxed(t, owner, "ready", `,"holdsCreatorLogins":false,"wipePendingUntilRestart":false,"variables":[],"archiveAfter":`+at)
+			c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+				if strings.HasSuffix(r.URL.Path, "/sandboxes") {
+					w.Write([]byte(`{"ok":true,"type":"sandbox.list","sandboxes":[` + body + `],"pageInfo":{"hasMore":false,"nextCursor":null}}`))
+				} else {
+					w.Write([]byte(`{"ok":true,"type":"sandbox.info","sandbox":` + body + `}`))
+				}
+				return true
+			}
+			a := adapter(t, c, func(c *Config) { c.ForkOf = template })
+			obs, err := a.Inspect(t.Context(), provider.Ref{ID: "bx_aaaaaaaa"})
+			if f := provider.AsFault(err); f == nil || f.Kind != provider.FaultIsolation || f.Effect != provider.EffectAccepted || f.Code != "no_cutoff" || obs.Phase != provider.PhaseUnknown || obs.Owner != owner {
+				t.Errorf("%s: %+v %v", at, obs, err)
+			}
+			if sb, found, err := provider.Find(t.Context(), a, owner.Pool, owner.Lease); err != nil || !found || sb.Owner != owner {
+				t.Errorf("%s in a list: %+v %v %v", at, sb, found, err)
+			}
+		}
 	}
 }
 
@@ -796,6 +887,10 @@ func TestACreateReplyProvesNoNetworkRules(t *testing.T) {
 		}
 		if obs.Phase != tt.phase || code != tt.code || obs.Ref.ID != id || obs.Owner != owner || len(c.Requests("", "")) != 1 {
 			t.Errorf("%s: %+v %v", name, obs, err)
+		}
+		obs, err = adapter(t, c, func(c *Config) { c.ProtectedIDs = []string{"bx_aaaaaaaa"} }).Create(t.Context(), s)
+		if f := provider.AsFault(err); f == nil || f.Effect != provider.EffectUncertain || obs != (provider.Observation{}) {
+			t.Errorf("%s, and protected: %+v %v", name, obs, err)
 		}
 	}
 }

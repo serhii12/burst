@@ -35,6 +35,15 @@ func NewBoat(t testing.TB) *Cloud {
 	fail := func(w http.ResponseWriter, r *http.Request, status int, code string) {
 		c.reply(w, r, status, BoatError(status, code))
 	}
+	rules := func(vm *simVM) node {
+		asked := obj(vm.body["network"])
+		if asked == nil {
+			return node{"mode": "open", "allow": []string{}, "httpsAllow": []string{}, "inboundAllow": []string{}, "inbound": "open", "status": "none", "updatedAt": nil, "source": "default"}
+		}
+		out := node{"mode": "open", "allow": []string{}, "httpsAllow": []string{}, "inboundAllow": []string{}, "inbound": "open", "status": "enforced", "updatedAt": stamp(vm.born), "source": "sandbox"}
+		maps.Copy(out, asked)
+		return out
+	}
 	show := func(vm *simVM, up bool) node {
 		state := vm.state
 		if state == "" {
@@ -49,12 +58,10 @@ func NewBoat(t testing.TB) *Cloud {
 		if c.LoginsUnknown {
 			delete(out, "holdsCreatorLogins")
 		}
-		rules := node{"mode": "open", "allow": []string{}, "inbound": "open", "status": "none", "updatedAt": nil, "source": "default"}
-		if asked := obj(vm.body["network"]); asked != nil {
-			rules = node{"mode": "open", "allow": []string{}, "httpsAllow": []string{}, "inboundAllow": []string{}, "inbound": "open", "status": "enforced", "updatedAt": stamp(vm.born), "source": "sandbox"}
-			maps.Copy(rules, asked)
-		}
-		out["network"] = rules
+		inline := rules(vm) // a sandbox object never has the two lists
+		delete(inline, "httpsAllow")
+		delete(inline, "inboundAllow")
+		out["network"] = inline
 		off := vm.body["snapshots"] == false
 		out["snapshots"], out["snapshotAvailable"], out["desktopAvailable"] = !off, state == "archived" && !off, false
 		out["wipePendingUntilRestart"] = false
@@ -88,10 +95,15 @@ func NewBoat(t testing.TB) *Cloud {
 		maps.Copy(out, c.Limits)
 		c.reply(w, r, 200, out)
 	})
+	mux.HandleFunc("GET /api/v1/account/data-retention", func(w http.ResponseWriter, r *http.Request) {
+		out := node{"ok": true, "type": "data_retention.info", "enabled": false, "enabledAt": nil, "snapshotsOff": false, "snapshotsOffAt": nil, "monitoringOff": false, "monitoringOffAt": nil}
+		maps.Copy(out, c.Retention)
+		c.reply(w, r, 200, out)
+	})
+	token := func(vm *simVM) { vm.guest.Env = []string{"ASCII_TOKEN=" + AsciiToken} }
 	mux.HandleFunc("POST /api/v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		vm := c.create(r.Header.Get("Idempotency-Key"), id, "labels", "/home/user/burst", body)
-		c.holdToken(vm)
+		vm := c.create(r.Header.Get("Idempotency-Key"), id, "labels", "/home/user/burst", body, token)
 		c.reply(w, r, 202, node{"ok": true, "type": "sandbox.created", "status": "provisioning", "ttlSeconds": 1, "sandbox": drift(show(vm, false))})
 	})
 	mux.HandleFunc("POST /api/v1/sandboxes/{id}/fork", func(w http.ResponseWriter, r *http.Request) {
@@ -101,18 +113,21 @@ func NewBoat(t testing.TB) *Cloud {
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
-		vm := c.create(r.Header.Get("Idempotency-Key"), id, "labels", "/home/user/burst", body)
-		c.holdToken(vm)
-		c.mu.Lock()
-		vm.fork = true
-		for _, k := range []string{"env", "network"} { // what a request leaves out comes from the source
-			if _, sent := vm.body[k]; !sent && src.body[k] != nil {
-				vm.body[k] = src.body[k]
+		vm := c.create(r.Header.Get("Idempotency-Key"), id, "labels", "/home/user/burst", body, func(vm *simVM) {
+			token(vm)
+			vm.fork = true
+			for _, k := range []string{"env", "network"} { // what a request leaves out comes from the source
+				if _, sent := vm.body[k]; !sent && src.body[k] != nil {
+					vm.body[k] = src.body[k]
+				}
 			}
+			vm.body["name"] = fmt.Sprint(src.body["name"], " fork")
+		})
+		child := drift(show(vm, false))
+		if c.ForkID != "" {
+			child["id"] = c.ForkID
 		}
-		vm.body["name"] = fmt.Sprint(src.body["name"], " fork")
-		c.mu.Unlock()
-		c.reply(w, r, 202, node{"ok": true, "type": "sandbox.forking", "id": vm.id, "status": "forking", "sandbox": drift(show(vm, false))})
+		c.reply(w, r, 202, node{"ok": true, "type": "sandbox.forking", "id": child["id"], "status": "forking", "sandbox": child})
 	})
 	mux.HandleFunc("GET /api/v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -141,6 +156,18 @@ func NewBoat(t testing.TB) *Cloud {
 			view["variables"] = slices.AppendSeq([]string{}, maps.Keys(obj(vm.body["env"])))
 		}
 		c.reply(w, r, 200, node{"ok": true, "type": "sandbox.info", "sandbox": drift(view)})
+	})
+	mux.HandleFunc("GET /api/v1/sandboxes/{id}/network", func(w http.ResponseWriter, r *http.Request) {
+		vm := c.vm(r.PathValue("id"))
+		if vm == nil {
+			fail(w, r, 404, "not_found")
+			return
+		}
+		if include := r.URL.Query().Get("include"); include != "inboundAllow,httpsAllow" {
+			t.Errorf("boat: network rules with include %q", include)
+		}
+		view := drift(node{"id": vm.id, "network": rules(vm)})
+		c.reply(w, r, 200, node{"ok": true, "type": "network.info", "network": view["network"], "sandbox": node{"id": vm.id, "state": "ready"}})
 	})
 	mux.HandleFunc("DELETE /api/v1/sandboxes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Ascii-Confirm-Delete") != r.PathValue("id") {
@@ -262,12 +289,6 @@ func NewBoat(t testing.TB) *Cloud {
 	return c
 }
 
-func (c *Cloud) holdToken(vm *simVM) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	vm.guest.Env = []string{"ASCII_TOKEN=" + AsciiToken}
-}
-
 func BoatError(status int, code string) map[string]any {
 	return node{"ok": false, "type": "sandbox.error", "status": status, "code": code, "message": "simulated", "requestId": "r", "error": node{"code": code, "message": "simulated", "status": status}}
 }
@@ -308,7 +329,7 @@ func NewAgent37(t testing.TB) *Cloud {
 			t.Error("agent37: huge create request")
 		}
 		before := len(c.Alive())
-		vm := c.create(r.Header.Get("Idempotency-Key"), func(n int) string { return fmt.Sprintf("ab12cd%04d", n) }, "metadata", "", body)
+		vm := c.create(r.Header.Get("Idempotency-Key"), func(n int) string { return fmt.Sprintf("ab12cd%04d", n) }, "metadata", "", body, nil)
 		status := 201
 		c.mu.Lock()
 		vm.guest.Shell = []string{"sh", "-c"}

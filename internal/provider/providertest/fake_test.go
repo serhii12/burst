@@ -5,12 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -704,5 +708,71 @@ func TestTheSuiteDeletesNoForeignMachine(t *testing.T) {
 				t.Errorf("%v\n%s", err, out)
 			}
 		})
+	}
+}
+
+// TestBoatForksWhileItLists: a list may show a fork at once, so nothing may still change in it, and a
+// replay of its key changes nothing either.
+func TestBoatForksWhileItLists(t *testing.T) {
+	c := NewBoat(t)
+	c.AddTemplate()
+	send := func(method, path, key, body string) string {
+		r, err := http.NewRequestWithContext(t.Context(), method, c.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Error(err)
+			return ""
+		}
+		r.Header.Set("Authorization", "Bearer "+Key)
+		r.Header.Set("User-Agent", "burst/test")
+		if key != "" {
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Idempotency-Key", key)
+		}
+		resp, err := c.Transport.RoundTrip(r)
+		if err != nil {
+			t.Error(err)
+			return ""
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode >= 300 {
+			t.Errorf("%s %s: %d %v %s", method, path, resp.StatusCode, err, raw)
+		}
+		return string(raw)
+	}
+	pool := provider.NewPoolID()
+	var all sync.WaitGroup
+	for i := range 6 {
+		owner, err := TestKeyring(t).Sign(provider.Owner{Provider: "boat", AccountID: "a", Pool: pool, Lease: provider.NewLeaseID(), Expires: time.Now().Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var labels []string
+		for k, v := range owner.Labels() {
+			labels = append(labels, fmt.Sprintf("%q:%q", k, v))
+		}
+		body := `{"type":"small","noEnv":true,"labels":{` + strings.Join(labels, ",") + `}}`
+		for range 4 {
+			all.Go(func() {
+				if reply := send("POST", "/sandboxes/"+Template+"/fork", fmt.Sprintf("key-%d", i), body); !strings.Contains(reply, `"name":"golden fork"`) {
+					t.Errorf("fork %d: %s", i, reply)
+				}
+			})
+		}
+		all.Go(func() {
+			for range 10 {
+				send("GET", "/sandboxes?limit=100&label="+provider.LabelPool+"%3D"+pool, "", "")
+			}
+		})
+	}
+	all.Wait()
+	ids := c.Alive()
+	if len(ids) != 7 || !slices.Contains(ids, Template) {
+		t.Fatalf("alive %v", ids)
+	}
+	for _, id := range ids {
+		if vm := c.vm(id); id != Template && (!vm.fork || !slices.Equal(vm.guest.Env, []string{"ASCII_TOKEN=" + AsciiToken}) || obj(vm.body["env"])["TEMPLATE_VAR"] != "x") {
+			t.Errorf("%s: %+v", id, vm)
+		}
 	}
 }

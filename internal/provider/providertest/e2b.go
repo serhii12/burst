@@ -260,7 +260,7 @@ func (c *E2B) start(w http.ResponseWriter, r *http.Request) {
 		c.reply(w, r, 201, kept)
 		return
 	}
-	vm := c.create(key, func(n int) string { return fmt.Sprintf("isim%016d", n) }, "metadata", e2bWork, body)
+	vm := c.create(key, func(n int) string { return fmt.Sprintf("isim%016d", n) }, "metadata", e2bWork, body, nil)
 	vm.guest.Shell = []string{"/bin/sh", "-c"}
 	out := node{"templateID": "tpl0001", "sandboxID": vm.id, "clientID": "c", "envdVersion": c.EnvdVersion, "envdAccessToken": e2bToken(vm.id),
 		"trafficAccessToken": "traffic_" + vm.id, "cpuCount": vm.body["cpuCount"], "memoryMB": vm.body["memoryMB"]}

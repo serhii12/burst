@@ -83,8 +83,8 @@ A template is a stopped sandbox with your tools in it. Each job gets a fork of i
 - A fork gets no variables, labels or logins of the template. `burst` runs nothing in it before Boat confirms that.
 - Without network options in the profile, the template must have an open network. With them, the fork gets the rules of the profile.
 - Boat can delete the disk of a stopped sandbox after 14 days. `burst doctor` warns 3 days before. Resume and stop the template to keep it.
-- Boat keeps the disk of a stopped fork too. Run `burst reap` to delete it.
-- `fork_of` and `from` exclude each other.
+- Boat keeps the disk of a stopped fork too, unless snapshots are off for the whole account. Run `burst reap` to delete it. `burst doctor` warns about this.
+- `fork_of` and `from` exclude each other. An empty or `null` `fork_of` is an error, so leave it out to use the stock image.
 
 ## Add a reaper key
 

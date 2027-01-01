@@ -81,6 +81,13 @@ func TestOnlyACleanForkRunsAJob(t *testing.T) {
 	}
 	set := func(k string, v any) func(map[string]any) { return func(view map[string]any) { view[k] = v } }
 	drop := func(k string) func(map[string]any) { return func(view map[string]any) { delete(view, k) } }
+	hidden := func(k string) func(map[string]any) {
+		return rules(func(n map[string]any) {
+			if n[k] != nil { // only the route of the rules has it
+				n[k] = []string{"192.0.43.8"}
+			}
+		})
+	}
 	for name, tt := range map[string]struct {
 		change func(*Config)
 		drift  func(map[string]any)
@@ -116,6 +123,10 @@ func TestOnlyACleanForkRunsAJob(t *testing.T) {
 		"closed by its source": {nil, rules(func(n map[string]any) { n["inbound"], n["status"] = "boat-only", "enforced" }), provider.PhaseUnknown, "network_inherited"},
 		"rules not applied":    {deny, rules(func(n map[string]any) { n["mode"], n["status"] = "open", "none" }), provider.PhaseUnknown, "network_not_enforced"},
 		"other rules":          {deny, rules(set("mode", "open")), provider.PhaseUnknown, "network_mismatch"},
+		"a hidden HTTPS list":  {deny, hidden("httpsAllow"), provider.PhaseUnknown, "network_mismatch"},
+		"and with no rules":    {nil, hidden("httpsAllow"), provider.PhaseUnknown, "network_mismatch"},
+		"a hidden inbound one": {deny, hidden("inboundAllow"), provider.PhaseUnknown, "network_mismatch"},
+		"no word on a list":    {deny, rules(drop("httpsAllow")), provider.PhaseUnknown, "network_unproven"},
 	} {
 		c, a := forking(t, tt.change)
 		s := spec(t, time.Hour)
@@ -175,6 +186,7 @@ func TestAForkReplyNamesOneNewSandbox(t *testing.T) {
 		"another ID inside":  {202, good + `,"sandbox":{"id":"bx_bbbbbbbb"}`, false},
 		"no ID inside":       {202, good + `,"sandbox":{"state":"ready"}`, false},
 		"the template":       {202, strings.Replace(good, "bx_aaaaaaaa", providertest.Template, 1), false},
+		"another template":   {202, strings.Replace(good, "bx_aaaaaaaa", "bx_zzzzzzzz", 1) + `,"sandbox":{"id":"bx_zzzzzzzz","state":"provisioning"}`, false},
 		"no ID":              {202, strings.Replace(good, "bx_aaaaaaaa", "", 1), false},
 		"a path as ID":       {202, strings.Replace(good, "bx_aaaaaaaa", "../limits", 1), false},
 		"two IDs":            {202, good + `,"ID":"bx_bbbbbbbb"`, false},
@@ -184,7 +196,7 @@ func TestAForkReplyNamesOneNewSandbox(t *testing.T) {
 		"a broken sandbox":   {202, good + `,"sandbox":7`, false},
 		"a reply of no kind": {202, `"id":"bx_aaaaaaaa"`, false},
 	} {
-		c, a := forking(t, nil)
+		c, a := forking(t, func(c *Config) { c.ProtectedIDs = []string{providertest.Template, "bx_zzzzzzzz"} })
 		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
 			w.WriteHeader(tt.status)
 			w.Write([]byte("{" + tt.body + "}"))
@@ -259,6 +271,11 @@ func TestPreflightLooksAtTheTemplate(t *testing.T) {
 		"rules, and own ones":  {deny, listed, "", "has variables"},
 		"rules, and none":      {nil, listed, "template_network", ""},
 		"no word on the rules": {nil, func(v map[string]any) { delete(v, "network") }, "template_network", ""},
+		"a hidden list": {nil, func(v map[string]any) {
+			if n, ok := v["network"].(map[string]any); ok && n["httpsAllow"] != nil {
+				n["httpsAllow"] = []string{"192.0.43.8"}
+			}
+		}, "template_network", ""},
 		"running":              {nil, set("state", "idle"), "template_running", ""},
 		"stopping":             {nil, set("state", "archiving"), "template_running", ""},
 		"snapshots off":        {nil, set("snapshots", false), "template_snapshots_off", ""},
@@ -269,7 +286,7 @@ func TestPreflightLooksAtTheTemplate(t *testing.T) {
 		"another sandbox":      {nil, set("id", "bx_aaaaaaaa"), provider.CodeWrongSandbox, ""},
 	} {
 		c, a := forking(t, tt.change)
-		c.Drift = tt.drift
+		c.Drift, c.Retention = tt.drift, map[string]any{"snapshotsOff": true}
 		info, err := provider.Protect(a, []string{providertest.Template}).Preflight(t.Context())
 		f, said := provider.AsFault(err), strings.Join(info.Warnings, "\n")
 		if (f == nil) != (tt.code == "") || f != nil && (f.Code != tt.code || tt.code != provider.CodeWrongSandbox && f.Kind != provider.FaultConfig) || (said == "") != (tt.warning == "") || !strings.Contains(said, tt.warning) {
@@ -283,6 +300,45 @@ func TestPreflightLooksAtTheTemplate(t *testing.T) {
 	a := adapter(t, c, func(c *Config) { c.ForkOf = providertest.Template })
 	if _, err := a.Preflight(t.Context()); provider.AsFault(err) == nil || provider.AsFault(err).Kind != provider.FaultConfig || provider.AsFault(err).Code != "template_gone" {
 		t.Errorf("no template: %v", err)
+	}
+}
+
+// TestPreflightTellsWhatHappensToADisk: with snapshots off for the account, a stop erases a fork.
+func TestPreflightTellsWhatHappensToADisk(t *testing.T) {
+	for name, tt := range map[string]struct {
+		retention map[string]any
+		down      bool
+		warning   string
+	}{
+		"on":      {nil, false, "snapshotsOff is false"},
+		"off":     {map[string]any{"snapshotsOff": true}, false, ""},
+		"no word": {nil, false, "doesn't say"},
+		"refused": {nil, true, "doesn't say"},
+	} {
+		c, a := forking(t, nil)
+		c.Retention = tt.retention
+		c.Drift = func(view map[string]any) { view["variables"] = []string{} }
+		c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+			asked := strings.HasSuffix(r.URL.Path, "/account/data-retention")
+			switch {
+			case asked && tt.down:
+				providertest.WriteJSON(w, 403, providertest.BoatError(403, "api_key_action_forbidden"))
+			case asked && name == "no word":
+				w.Write([]byte(`{"ok":true,"type":"data_retention.info","enabled":false,"enabledAt":null}`))
+			default:
+				return false
+			}
+			return true
+		}
+		info, err := a.Preflight(t.Context())
+		said := strings.Join(info.Warnings, "\n")
+		if err != nil || len(c.Requests("GET", "/api/v1/account/data-retention")) != 1 || (said == "") != (tt.warning == "") || !strings.Contains(said, tt.warning) {
+			t.Errorf("%s: %q %v", name, said, err)
+		}
+	}
+	c := providertest.NewBoat(t)
+	if info, err := adapter(t, c, nil).Preflight(t.Context()); err != nil || len(info.Warnings) != 0 || len(c.Requests("", "data-retention")) != 0 {
+		t.Errorf("no fork_of: %+v %v", info, err)
 	}
 }
 

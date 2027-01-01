@@ -53,6 +53,8 @@ type Cloud struct {
 	AutoTopUp     any
 	NoMountPath   bool
 	Drift         func(view map[string]any)
+	Retention     map[string]any
+	ForkID        string
 
 	api  *Spec
 	name string
@@ -206,7 +208,8 @@ func bearer(h http.Header) string {
 	return ""
 }
 
-func (c *Cloud) create(key string, id func(n int) string, labelField, alias string, body []byte) *simVM {
+// dress runs before anybody else can see the sandbox, and never for a replay.
+func (c *Cloud) create(key string, id func(n int) string, labelField, alias string, body []byte, dress func(*simVM)) *simVM {
 	var b node
 	json.Unmarshal(body, &b)
 	c.mu.Lock()
@@ -221,6 +224,9 @@ func (c *Cloud) create(key string, id func(n int) string, labelField, alias stri
 		if s, ok := vm.labels[k].(string); !ok || s == "" {
 			c.T.Errorf("%s: the create request has no label %s", c.name, k)
 		}
+	}
+	if dress != nil {
+		dress(vm)
 	}
 	c.vms[vm.id], c.keys[key] = vm, vm.id
 	return vm
@@ -363,7 +369,7 @@ func NewHeaven(t testing.TB) *Cloud {
 	})
 	mux.HandleFunc("POST /v2/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		vm := c.create(r.Header.Get("Idempotency-Key"), func(n int) string { return fmt.Sprintf("sb-%04d", n) }, "labels", "/work/burst", body)
+		vm := c.create(r.Header.Get("Idempotency-Key"), func(n int) string { return fmt.Sprintf("sb-%04d", n) }, "labels", "/work/burst", body, nil)
 		c.reply(w, r, 202, show(vm, false))
 	})
 	mux.HandleFunc("GET /v2/sandboxes", func(w http.ResponseWriter, r *http.Request) {
@@ -612,7 +618,7 @@ func NewInstabox(t testing.TB) *Cloud {
 			fail(w, r, 400, "spec_not_allowed")
 			return
 		}
-		vm := c.create(r.Header.Get("Idempotency-Key"), id, "metadata", "/data/home/burst", body)
+		vm := c.create(r.Header.Get("Idempotency-Key"), id, "metadata", "/data/home/burst", body, nil)
 		c.reply(w, r, 202, node{"id": c.operation("create", vm.id), "machineId": vm.id, "type": "create", "state": "queued", "error": nil})
 	})
 	mux.HandleFunc("GET /v1/operations/{id}", func(w http.ResponseWriter, r *http.Request) {
