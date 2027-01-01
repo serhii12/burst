@@ -255,54 +255,57 @@ func (c *Daytona) view(vm *simVM, status string) node {
 	return out
 }
 
+// status runs under the lock, as view does.
 func (c *Daytona) status(vm *simVM) string {
 	if vm.state != "" {
 		return vm.state
 	}
-	if !c.booted(vm) {
+	if vm.polls++; vm.polls <= c.BootPolls {
 		return []string{"queued", "pending", "assigned", "booting"}[min(vm.polls-1, 3)]
 	}
 	return "running"
 }
 
 func (c *Daytona) show(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	vm := c.vm(id)
+	if out := c.look(r.PathValue("id")); out != nil {
+		c.adorned(w, r, out)
+		return
+	}
+	c.missing(w, r)
+}
+
+func (c *Daytona) look(id string) node {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	vm := c.vms[id]
 	if vm != nil && vm.state == "deleting" {
-		c.mu.Lock()
-		vm.polls++
-		done := vm.polls > c.DeletePolls
-		c.mu.Unlock()
-		if done {
-			c.bury(vm)
+		if vm.polls++; vm.polls > c.DeletePolls {
+			vm.guest.Destroy()
+			delete(c.vms, id)
+			c.graves[id] = &daytonaGrave{vm: vm, at: time.Now().UTC()}
 			vm = nil
 		}
 	}
 	if vm == nil {
-		c.mu.Lock()
 		grave := c.graves[id]
-		readable := grave != nil && (c.DeletedReadable < 0 || grave.reads < c.DeletedReadable)
-		if readable {
-			grave.reads++
+		if !c.readable(grave) {
+			return nil
 		}
-		c.mu.Unlock()
-		if !readable {
-			c.missing(w, r)
-			return
-		}
+		grave.reads++
 		out := c.view(grave.vm, "deleted")
 		out["deleted_at"] = stamp(grave.at)
-		c.adorned(w, r, out)
-		return
+		return out
 	}
 	out := c.view(vm, c.status(vm))
-	c.mu.Lock()
 	if out["status"] == "running" && c.stale[id] < c.StaleVersion {
 		c.stale[id]++
 		out["version"] = 0
 	}
-	c.mu.Unlock()
-	c.adorned(w, r, out)
+	return out
+}
+
+func (c *Daytona) readable(grave *daytonaGrave) bool {
+	return grave != nil && (c.DeletedReadable < 0 || grave.reads < c.DeletedReadable)
 }
 
 func (c *Daytona) adorned(w http.ResponseWriter, r *http.Request, out node) {
@@ -314,20 +317,13 @@ func (c *Daytona) adorned(w http.ResponseWriter, r *http.Request, out node) {
 	c.whole(w, r, 200, out)
 }
 
-func (c *Daytona) bury(vm *simVM) {
-	c.drop(vm.id)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.graves[vm.id] = &daytonaGrave{vm: vm, at: time.Now().UTC()}
-}
-
 func (c *Daytona) remove(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 || r.Header.Get("Idempotency-Key") != "" {
 		c.T.Errorf("daytona: a delete with %d body bytes and the key %q", r.ContentLength, r.Header.Get("Idempotency-Key"))
 	}
 	id := r.PathValue("id")
 	c.mu.Lock()
-	vm, grave := c.vms[id], c.graves[id]
+	vm, buried := c.vms[id], c.readable(c.graves[id])
 	if vm != nil && vm.state != "deleting" {
 		vm.state, vm.polls = "deleting", 0
 	}
@@ -335,7 +331,7 @@ func (c *Daytona) remove(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case vm != nil:
 		c.whole(w, r, 202, node{"id": id, "status": "deleting"})
-	case grave != nil && (c.DeletedReadable < 0 || grave.reads < c.DeletedReadable):
+	case buried:
 		c.whole(w, r, 202, node{"id": id, "status": "deleted"})
 	default:
 		c.missing(w, r)
@@ -361,7 +357,6 @@ func (c *Daytona) search(w http.ResponseWriter, r *http.Request) {
 			hits = append(hits, vm)
 		}
 	}
-	c.mu.Unlock()
 	end := min(start+min(limit, c.PageSize), len(hits))
 	rows := []node{}
 	for i, vm := range hits[min(start, end):end] {
@@ -371,11 +366,9 @@ func (c *Daytona) search(w http.ResponseWriter, r *http.Request) {
 		}
 		row := c.view(vm, status)
 		row["cursor"] = fmt.Sprintf("after-%d", start+i+1)
-		if c.Detail != nil {
-			c.Detail(row)
-		}
 		rows = append(rows, row)
 	}
+	c.mu.Unlock()
 	out := node{"sandboxes": rows, "total": len(hits) + c.TotalOffset, "total_relation": c.TotalRelation, "next_cursor": nil}
 	if end < len(hits) {
 		out["next_cursor"] = fmt.Sprintf("after-%d", end)
@@ -383,6 +376,9 @@ func (c *Daytona) search(w http.ResponseWriter, r *http.Request) {
 		delete(out, "next_cursor")
 	}
 	if c.Detail != nil {
+		for _, row := range rows {
+			c.Detail(row)
+		}
 		WriteJSON(w, 200, out)
 		return
 	}
@@ -423,12 +419,15 @@ func (c *Daytona) policy(w http.ResponseWriter, r *http.Request) {
 
 func (c *Daytona) mint(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	vm := c.vm(id)
+	c.mu.Lock()
+	vm, grave := c.vms[id], c.graves[id]
+	runs := vm != nil && (vm.state == "" || vm.state == "running")
+	c.mu.Unlock()
 	switch {
-	case vm == nil && c.graves[id] == nil:
+	case vm == nil && grave == nil:
 		c.missing(w, r)
 		return
-	case vm == nil || vm.state != "" && vm.state != "running":
+	case !runs:
 		c.refuse(w, r, 409, "CONFLICT")
 		return
 	}
@@ -477,13 +476,14 @@ func (c *Daytona) inside(next func(http.ResponseWriter, *http.Request, *simVM)) 
 		}
 		c.mu.Lock()
 		vm, grant := c.vms[id], c.tokens[token]
+		runs := vm != nil && (vm.state == "" || vm.state == "running")
 		c.mu.Unlock()
 		switch {
 		case vm == nil:
 			c.missing(w, r)
 		case grant.id != id || time.Now().After(grant.until):
 			WriteJSON(w, 401, DaytonaError("UNAUTHORIZED", "DAYTONA_PROXY"))
-		case vm.state != "" && vm.state != "running":
+		case !runs:
 			WriteJSON(w, 409, DaytonaError("SANDBOX_NOT_RUNNING", "DAYTONA_PROXY"))
 		default:
 			next(w, r, vm)

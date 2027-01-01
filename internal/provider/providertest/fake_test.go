@@ -10,6 +10,7 @@ import (
 	"iter"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -836,18 +837,22 @@ func TestTheDaytonaDocumentsHoldTheirFields(t *testing.T) {
 		doc            *Spec
 		schema, fields string
 	}{
-		{control, "Sandbox", "version create_timeout_at deleted_at forked_from imported_from persistent spot port_map toolbox_proxy_url lifecycle_policy labels"},
+		{control, "Sandbox", "name class cpu cores_max memory_mib disk_mib region_id version create_timeout_at deleted_at forked_from imported_from persistent spot port_map toolbox_proxy_url lifecycle_policy labels"},
 		{control, "LifecyclePolicy", "timeout_at idle_timeout_at idle_expiry_seconds on_timeout wake_on_request"},
 		{control, "UpdateSandboxLifecyclePolicyRequest", "timeout_seconds on_timeout idle_expiry_seconds wake_on_request"},
 		{control, "CreateSandboxRequest", "image idempotency_key create_timeout_seconds wait_seconds cores_max memory_max_mib disk_max_mib network_policy"},
 		{control, "NetworkPolicy", "status desired applied desired_revision applied_revision applied_start_id error"},
-		{control, "ProjectApiKey", "project_id project_permissions sync_to_v0 revoked_at expires_at"},
-		{control, "ProjectBudget", "monthly_limit_cents spent_cents exceeded_at stop_at"},
+		{control, "SandboxCreateOperation", "id name region_id status toolbox_proxy_url wait_cap_seconds create_timeout_at lifecycle_policy"},
+		{control, "ProjectApiKey", "id name created_at project_id project_permissions sync_to_v0 revoked_at expires_at"},
+		{control, "ProjectApiKeyContext", "project_name org_id org_name"},
+		{control, "ProjectBudget", "monthly_limit_cents spent_cents exceeded_at stop_at period_start_date created_at updated_at evaluated_at"},
+		{control, "NetworkPolicyRules", "version block_all allow_cidrs allow_domains passthrough_domains outbound_proxy"},
 		{control, "SandboxSearchPage", "sandboxes next_cursor total total_relation"},
 		{control, "SandboxAccessToken", "access_token token_type expires_at operations ports"},
-		{toolbox, "ProcessRecord", "id state reason exitCode tag"},
+		{toolbox, "ProcessRecord", "id kind cwd stdin keepLogs createdAt state reason signal exitCode tag"},
+		{toolbox, "LogFrameDto", "cursor channel timestamp data"},
 		{toolbox, "ProcessLogsResponse", "frames nextCursor truncatedHead eof"},
-		{toolbox, "FileInfo", "path size isDir"},
+		{toolbox, "FileInfo", "name path size mode modTime modifiedAt isDir owner group permissions"},
 	} {
 		known := node{}
 		tt.doc.fields(node{"$ref": "#/components/schemas/" + tt.schema}, known)
@@ -856,5 +861,66 @@ func TestTheDaytonaDocumentsHoldTheirFields(t *testing.T) {
 				t.Errorf("%s has no %s", tt.schema, name)
 			}
 		}
+	}
+}
+
+// TestDaytonaIsOneProjectForAll lets a token, a command, a look, a search and a deletion of the same
+// sandboxes overlap. The race detector is what judges it.
+func TestDaytonaIsOneProjectForAll(t *testing.T) {
+	c := NewDaytona(t, false)
+	c.BootPolls, c.DeletePolls = 1, 2
+	send := func(method, path, body, key string) []byte {
+		r, err := http.NewRequestWithContext(t.Context(), method, c.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Error(err)
+			return nil
+		}
+		r.Header.Set("Authorization", "Bearer "+key)
+		r.Header.Set("User-Agent", "burst/test")
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := c.Transport.RoundTrip(r)
+		if err != nil {
+			t.Error(err)
+			return nil
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return out
+	}
+	o, err := TestKeyring(t).Sign(provider.Owner{Provider: "daytona", AccountID: ProjectID, Pool: "p0123456789abcdef", Lease: provider.NewLeaseID(), Expires: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	search := "/sandboxes/search?" + url.Values{"labels": {`{"burst.pool":"p0123456789abcdef"}`}, "limit": {"200"}}.Encode()
+	for round := range 8 {
+		id := fmt.Sprintf("sbx_race%d", round)
+		c.Sandbox(id, o, "")
+		var wg sync.WaitGroup
+		var token struct {
+			Text string `json:"access_token"`
+		}
+		mint := func() []byte {
+			return send("POST", "/sandboxes/"+id+"/access-token", `{"operations":["toolbox:fs"],"ports":[],"ttl_seconds":60}`, Key)
+		}
+		if err := json.Unmarshal(mint(), &token); err != nil || token.Text == "" {
+			t.Fatalf("no token: %v", err)
+		}
+		for _, call := range []func(){
+			func() { mint() },
+			func() { send("GET", "/toolbox/"+id+"/files/info?path=/none", "", token.Text) },
+			func() { send("GET", "/sandboxes/"+id, "", Key) },
+			func() { send("GET", search, "", Key) },
+			func() { send("DELETE", "/sandboxes/"+id, "", Key) },
+			func() { c.Relabel(id, o.Labels()) },
+		} {
+			wg.Go(func() {
+				for range 6 {
+					call()
+				}
+			})
+		}
+		wg.Wait()
 	}
 }
