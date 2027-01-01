@@ -950,7 +950,6 @@ func TestDaytonaIsOneProjectForAll(t *testing.T) {
 	}
 }
 
-// alive returns the processes that wrote their PID to a file and still run.
 func alive(t *testing.T, file string) []int {
 	t.Helper()
 	raw, err := os.ReadFile(file)
@@ -969,10 +968,10 @@ func alive(t *testing.T, file string) []int {
 // TestDestroyEndsEachProcess: a real cloud ends all that runs in a sandbox together with it.
 func TestDestroyEndsEachProcess(t *testing.T) {
 	for name, tt := range map[string]struct {
-		last   string
-		limit  time.Duration
-		cancel bool
-		ends   bool // before the sandbox does
+		last      string
+		limit     time.Duration
+		cancel    bool
+		endsFirst bool
 	}{
 		"while it runs": {"wait", time.Minute, false, false},
 		"canceled":      {"wait", time.Minute, true, true},
@@ -997,7 +996,7 @@ func TestDestroyEndsEachProcess(t *testing.T) {
 			if tt.cancel {
 				cancel()
 			}
-			if tt.ends {
+			if tt.endsFirst {
 				<-ended
 			}
 			before := alive(t, pids)
@@ -1014,8 +1013,8 @@ func TestDestroyEndsEachProcess(t *testing.T) {
 			if len(before) != 2 || len(left) != 0 {
 				t.Errorf("%d processes before the end of the sandbox and %d after it", len(before), len(left))
 			}
-			if len(g.sessions) != 0 {
-				t.Errorf("a second Destroy would end whoever has the PID of %v by then", g.sessions)
+			if len(g.running) != 0 {
+				t.Errorf("a second Destroy would end whoever has the PID of %v by then", g.running)
 			}
 			if _, err := g.spawn(t.Context(), []string{"true"}, time.Second); provider.AsFault(err) == nil || provider.AsFault(err).Kind != provider.FaultGone {
 				t.Errorf("a command after the end: %v", err)
@@ -1069,7 +1068,7 @@ func TestDestroySparesStrangers(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := NewShellGuest(t)
-	g.sessions = map[int]bool{stranger.Process.Pid: false}
+	g.running = map[int]bool{stranger.Process.Pid: false}
 	g.Destroy()
 	stranger.Process.Signal(syscall.SIGTERM)
 	if err := stranger.Wait(); err == nil || err.Error() != "signal: terminated" {

@@ -39,8 +39,8 @@ type ShellGuest struct {
 	mu       sync.Mutex
 	runs     int
 	gone     bool
-	sessions map[int]bool // true while the command runs
-	running  sync.WaitGroup
+	running  map[int]bool
+	commands sync.WaitGroup
 }
 
 func NewShellGuest(t testing.TB) *ShellGuest {
@@ -53,7 +53,7 @@ func NewShellGuest(t testing.TB) *ShellGuest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &ShellGuest{Root: dir, t: t, sessions: map[int]bool{}}
+	g := &ShellGuest{Root: dir, t: t, running: map[int]bool{}}
 	for _, d := range []string{g.home(), filepath.Join(dir, "tmp")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -90,13 +90,13 @@ func (g *ShellGuest) Runs() int {
 func (g *ShellGuest) Destroy() {
 	g.mu.Lock()
 	g.gone = true
-	sessions := g.sessions
-	g.sessions = nil
+	sessions := g.running
+	g.running = nil
 	g.mu.Unlock()
 	if !g.end(sessions) {
 		return
 	}
-	g.running.Wait()
+	g.commands.Wait()
 	for range 3 {
 		for _, name := range []string{"cpid", "pid"} {
 			raw, _ := os.ReadFile(filepath.Join(g.WorkDir(), name))
@@ -217,15 +217,15 @@ func (g *ShellGuest) run(cmd *exec.Cmd) error {
 		g.mu.Unlock()
 		return err
 	}
-	g.sessions[cmd.Process.Pid] = true
-	g.running.Add(1)
+	g.running[cmd.Process.Pid] = true
+	g.commands.Add(1)
 	g.mu.Unlock()
-	defer g.running.Done()
+	defer g.commands.Done()
 	err := cmd.Wait()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.gone {
-		g.sessions[cmd.Process.Pid] = false
+		g.running[cmd.Process.Pid] = false
 	}
 	return err
 }

@@ -1680,8 +1680,6 @@ func TestSupervisorIgnoresTheTemplate(t *testing.T) {
 	}
 }
 
-// TestDeleteEndsTheCommand: the client is gone, envd lets the command go on, and then the sandbox
-// is deleted.
 func TestDeleteEndsTheCommand(t *testing.T) {
 	c := providertest.NewE2B(t)
 	a := adapter(t, c, nil)
