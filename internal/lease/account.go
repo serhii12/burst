@@ -374,8 +374,9 @@ func (s *Store) counted(a *Account, asked time.Time) []int {
 }
 
 type Backlog struct {
-	Debt    bool
-	Blocked bool
+	Debt     bool
+	Blocked  bool
+	Occupied bool // as in Denied
 }
 
 func (s *Store) Backlog(ctx context.Context, l Lease, lim Limits) (Backlog, error) {
@@ -383,9 +384,11 @@ func (s *Store) Backlog(ctx context.Context, l Lease, lim Limits) (Backlog, erro
 	err := s.UpdateAccount(ctx, l.Account, func(a *Account) error {
 		now := time.Now()
 		s.settle(a, now)
-		held, _, stuck := s.slotHealth(a, now)
+		held, managed, stuck := s.slotHealth(a, now)
+		full := a.full(l, lim) != ""
 		b.Debt = stuck && !held
-		b.Blocked = b.Debt && a.full(l, lim) != ""
+		b.Blocked = b.Debt && full
+		b.Occupied = managed && !stuck && !held && full
 		return nil
 	})
 	return b, err

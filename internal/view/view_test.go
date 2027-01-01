@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -632,6 +633,64 @@ func TestOpenSessionsStandNextToTheWave(t *testing.T) {
 	}
 	if text := Table(Snapshot{}, now); strings.Contains(text, "session") {
 		t.Errorf("without a session: %q", text)
+	}
+}
+
+// TestAnOldSessionIsNeverLost: a look that ends early, or can't read a file for a moment, leaves the rest to
+// the next one.
+func TestAnOldSessionIsNeverLost(t *testing.T) {
+	const many = maxLooks + 3
+	st := newStage(t, "a")
+	past := time.Now().Add(-3 * time.Hour)
+	old := func(name string) string {
+		l := st.put(-1, lease.Ready, func(l *lease.Lease) {
+			l.Version, l.Kind, l.Wave, l.Name, l.WorkDir, l.OpenedAt = 2, lease.KindSession, "", name, "/w", l.Created
+		})
+		if err := os.Chtimes(st.store.Path(l.ID), past, past); err != nil {
+			t.Fatal(err)
+		}
+		return l.ID
+	}
+	ids := map[string]bool{}
+	for i := range many {
+		ids[old(fmt.Sprintf("s%d", i))] = true
+	}
+	damaged := old("damaged")
+	if err := os.WriteFile(st.store.Path(damaged, "lease.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Chtimes(st.store.Path(damaged), past, past)
+	r := NewReader(st.store, scrub)
+	get := r.get
+	ctx, cancel := context.WithCancel(t.Context())
+	reads := 0
+	r.get = func(ctx context.Context, id string) (lease.Lease, error) {
+		if reads++; reads == 3 {
+			cancel()
+		}
+		return get(ctx, id)
+	}
+	if _, err := r.Snapshot(ctx, st.wave, time.Now(), Window{}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	failed := map[string]bool{}
+	r.get = func(ctx context.Context, id string) (lease.Lease, error) {
+		if ids[id] && len(failed) < 5 && !failed[id] {
+			failed[id] = true
+			return lease.Lease{}, fmt.Errorf("read lease: %w", syscall.EMFILE)
+		}
+		return get(ctx, id)
+	}
+	for range 3 {
+		look(t, r, st.wave, time.Now())
+	}
+	if len(r.sessions) != many || r.older != nil {
+		t.Errorf("%d of %d sessions, still to read %d", len(r.sessions), many, len(r.older))
+	}
+	reads = 0
+	r.get = func(ctx context.Context, id string) (lease.Lease, error) { reads++; return get(ctx, id) }
+	if s := look(t, r, st.wave, time.Now()); reads != 0 || len(s.Sessions) != maxSessions {
+		t.Errorf("%d reads, %d sessions shown", reads, len(s.Sessions))
 	}
 }
 

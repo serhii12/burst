@@ -1,6 +1,7 @@
 package lease
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -124,8 +125,10 @@ func (s *Store) Reserve(ctx context.Context, l Lease, lim Limits) (*Held, *Denie
 		return nil, nil, err
 	}
 	defer guard.Unlock()
-	if err := s.nameFree(l); err != nil {
-		return nil, nil, err
+	if l.Kind == KindSession {
+		if err := s.NameFree(l.Pool, l.Name); err != nil {
+			return nil, nil, err
+		}
 	}
 	now := time.Now().UTC().Round(0)
 	l.Version, l.Phase, l.Cleanup, l.Created = 1, Reserved, CleanupNone, now
@@ -180,9 +183,9 @@ func (s *Store) undo(ctx context.Context, h *Held, made bool) error {
 	}))
 }
 
-// nameFree needs store.lock. A lease that nobody can read may have the name, so it refuses too.
-func (s *Store) nameFree(l Lease) error {
-	if l.Kind != KindSession || l.Name == "" {
+// NameFree holds only as long as store.lock. A lease that nobody can read may have the name, so it refuses too.
+func (s *Store) NameFree(pool, name string) error {
+	if name == "" {
 		return nil
 	}
 	leases, err := s.List()
@@ -190,7 +193,7 @@ func (s *Store) nameFree(l Lease) error {
 		return fmt.Errorf("is the name free: %w", err)
 	}
 	for _, other := range leases {
-		if other.Kind == KindSession && other.Pool == l.Pool && other.Name == l.Name && !other.Phase.Terminal() {
+		if other.Kind == KindSession && other.Pool == pool && other.Name == name && !other.Phase.Terminal() {
 			return fmt.Errorf("%w: lease %s", ErrNameTaken, other.ID)
 		}
 	}
@@ -263,45 +266,82 @@ func (s *Store) Get(id string) (Lease, error) {
 		return l, fmt.Errorf("read lease: %w", err)
 	}
 	if l, err = decode(raw); err != nil {
-		return Lease{}, fmt.Errorf("lease %s is damaged: %w", id, err)
+		return Lease{}, &Damaged{id, err}
 	}
 	if l.ID != id {
-		return Lease{}, fmt.Errorf("lease %s is damaged: it names another lease", id)
+		return Lease{}, &Damaged{id, errors.New("it names another lease")}
 	}
 	l = l.mended()
 	if err := l.readable(); err != nil {
-		return Lease{}, fmt.Errorf("lease %s is damaged: %w", id, err)
+		return Lease{}, &Damaged{id, err}
 	}
 	return l, nil
 }
 
-// sighting counts a field, because package json takes the last of two without a word.
-type sighting struct {
-	n    int
-	text string
+// Damaged keeps the ID apart from the cause, because the cause can quote the file.
+type Damaged struct {
+	ID  string
+	Err error
 }
 
-func (s *sighting) UnmarshalJSON(raw []byte) error {
-	s.n, s.text = s.n+1, string(raw)
-	return nil
+func (d *Damaged) Error() string { return "lease " + d.ID + " is damaged: " + d.Err.Error() }
+
+func (d *Damaged) Unwrap() error { return d.Err }
+
+const maxNesting = 64
+
+// Package json ignores the case of a name and takes the last of two without a word.
+func unambiguous(dec *json.Decoder, depth int) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	open, nested := tok.(json.Delim)
+	if !nested {
+		return nil
+	}
+	if depth == maxNesting {
+		return errors.New("it is nested too deeply")
+	}
+	names := map[string]struct{}{}
+	for dec.More() {
+		if open == '{' {
+			key, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			name, _ := key.(string)
+			name = strings.ToLower(strings.ToUpper(name)) // both, for the long s and the sign for Kelvin
+			if _, twice := names[name]; twice {
+				return errors.New("an object has the same name twice")
+			}
+			names[name] = struct{}{}
+		}
+		if err := unambiguous(dec, depth+1); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token()
+	return err
 }
 
 func decode(raw []byte) (Lease, error) {
 	var file struct {
 		Lease
-		Version sighting `json:"version"`
-		Kind    sighting `json:"kind"`
+		Version json.RawMessage `json:"version"`
+		Kind    json.RawMessage `json:"kind"`
+	}
+	if err := unambiguous(json.NewDecoder(bytes.NewReader(raw)), 0); err != nil {
+		return Lease{}, err
 	}
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return Lease{}, err
 	}
 	l := file.Lease
 	switch {
-	case file.Version.n != 1:
-		return Lease{}, fmt.Errorf("it has %d versions", file.Version.n)
-	case file.Version.text == "1" && file.Kind.n == 0:
+	case string(file.Version) == "1" && file.Kind == nil:
 		l.Version, l.Kind = 1, KindJob
-	case file.Version.text == "2" && file.Kind.n == 1 && file.Kind.text == `"session"`:
+	case string(file.Version) == "2" && string(file.Kind) == `"session"`:
 		l.Version, l.Kind = 2, KindSession
 	default:
 		return Lease{}, errors.New("it has a version or a kind that this burst doesn't read, so look for a newer burst")

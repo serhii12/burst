@@ -377,23 +377,28 @@ func (r *Reader) note(l lease.Lease, changed time.Time) {
 // open reads a session again only after a write to it, so an idle one costs one stat.
 func (r *Reader) open(ctx context.Context, now time.Time) ([]Session, error) {
 	looks := min(len(r.older), maxLooks)
-	ids := slices.Concat(r.older[:looks], slices.Collect(maps.Keys(r.sessions)))
-	r.older = r.older[looks:]
-	for _, id := range ids {
+	var again []string
+	for i, id := range slices.Concat(r.older[:looks], slices.Collect(maps.Keys(r.sessions))) {
 		changed, err := r.store.Changed(ctx, id)
 		if known := r.sessions[id]; err == nil && known != nil && changed.Equal(known.changed) && now.Sub(changed) > lease.Settled {
 			continue
 		}
 		l, err := r.get(ctx, id)
 		if ctx.Err() != nil {
+			r.older = slices.Concat(r.older[min(i, looks):], again)
 			return nil, ctx.Err()
 		}
-		if errors.Is(err, lease.ErrNotFound) {
-			delete(r.sessions, id)
-		} else if err == nil {
+		_, damaged := errors.AsType[*lease.Damaged](err)
+		switch {
+		case err == nil:
 			r.note(l, changed)
+		case errors.Is(err, lease.ErrNotFound):
+			delete(r.sessions, id)
+		case i < looks && !damaged: // such as too many open files, which can pass
+			again = append(again, id)
 		}
 	}
+	r.older = slices.Concat(r.older[looks:], again) // nil at the end, and never a part of the old array
 	out := []Session{}
 	for _, m := range r.sessions {
 		out = append(out, Session{Lease: m.l.ID, Name: r.cell(m.l.Name), Profile: r.cell(m.l.Profile), State: sessionState(m.l, now), Expires: m.l.Expires})

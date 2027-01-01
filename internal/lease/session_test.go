@@ -167,6 +167,16 @@ func TestAVersionHasOneKind(t *testing.T) {
 		`"Version":2,"version":1`:                       damaged,
 		`"version":2,"kind":"session","kind":"session"`: damaged,
 		`"version":2,"kind":"session","KIND":""`:        damaged,
+		`"version":2,"kind":"session","opened_at":"2026-01-02T03:04:06Z"`:                                    KindSession,
+		`"version":2,"kind":"session","opened_at":"2026-01-02T03:04:06Z","opened_at":"0001-01-01T00:00:00Z"`: damaged,
+		`"version":2,"kind":"session","opened_at":"2026-01-02T03:04:06Z","Opened_At":"0001-01-01T00:00:00Z"`: damaged,
+		`"version":2,"kind":"session","name":"dev","name":"other"`:                                           damaged,
+		`"version":2,"kind":"session","\u212aind":"session"`:                                                 damaged, // the sign for Kelvin
+		`"version":1,"expires":"2026-01-02T03:04:05Z"`:                                                       damaged,
+		`"version":1,"Account":{"provider":"fake","account_id":"b"}`:                                         damaged,
+		`"version":1,"later":{"a":[{"b":1},{"b":1}]}`:                                                        KindJob,
+		`"version":1,"later":{"a":[{"b":1,"B":1}]}`:                                                          damaged,
+		`"version":1,"later":` + strings.Repeat("[", 5000) + strings.Repeat("]", 5000):                       damaged,
 	} {
 		s, id := openMem(t), provider.NewLeaseID()
 		if err := errors.Join(s.disk.AddDir(s.Path(id)), s.disk.WriteAtomic(s.Path(id, "lease.json"), []byte(`{`+head+`,"id":"`+id+`",`+tail+`}`), 0o600, false)); err != nil {
@@ -175,9 +185,34 @@ func TestAVersionHasOneKind(t *testing.T) {
 		l, err := s.Get(id)
 		switch {
 		case want == damaged && (err == nil || errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "damaged")):
-			t.Errorf("%s loads as %q: %v", head, l.Kind, err)
+			t.Errorf("%.120s loads as %q: %v", head, l.Kind, err)
 		case want != damaged && (err != nil || l.Kind != want):
-			t.Errorf("%s: %q %v", head, l.Kind, err)
+			t.Errorf("%.120s: %q %v", head, l.Kind, err)
+		}
+	}
+}
+
+// TestADamagedSessionIsNotRepaired: no older version ever wrote a session, so nothing excuses one that
+// looks like an old job. A repair would let a reaper delete it before its expiry.
+func TestADamagedSessionIsNotRepaired(t *testing.T) {
+	const tail = `"pool":"p0123456789abcdef","account":{"provider":"fake","account_id":"a"},"profile":"one","created":"2026-01-02T03:04:05Z","updated":"2026-01-02T03:04:05Z","expires":"2026-01-02T04:04:05Z","log_offset":0,"outcome":""`
+	for name, fields := range map[string]string{
+		"a delete that nobody noted":  `"phase":"ready","cleanup":"removing","remote_id":"vm"`,
+		"an operation without phase":  `"phase":"ready","cleanup":"pending","remote_id":"vm","delete_op":"op"`,
+		"blocked before the delete":   `"phase":"ready","cleanup":"blocked","remote_id":"vm"`,
+		"created and removing":        `"phase":"creating","cleanup":"removing","remote_id":"vm"`,
+		"deleting without a sandbox":  `"phase":"deleting","cleanup":"pending"`,
+		"deleted without a sandbox":   `"phase":"deleted","cleanup":"confirmed","evidence":"op_completed"`,
+		"deleted without an evidence": `"phase":"deleted","cleanup":"confirmed","remote_id":"vm"`,
+	} {
+		for head, want := range map[string]bool{`"version":1`: true, `"version":2,"kind":"session"`: false} {
+			s, id := openMem(t), provider.NewLeaseID()
+			if err := errors.Join(s.disk.AddDir(s.Path(id)), s.disk.WriteAtomic(s.Path(id, "lease.json"), []byte(`{`+head+`,"id":"`+id+`",`+tail+`,`+fields+`}`), 0o600, false)); err != nil {
+				t.Fatal(err)
+			}
+			if l, err := s.Get(id); (err == nil) != want || !want && !strings.Contains(err.Error(), "damaged") {
+				t.Errorf("%s, %s: %+v %v", head, name, l, err)
+			}
 		}
 	}
 }
@@ -355,11 +390,11 @@ func TestOpenSessionsAreNoDebt(t *testing.T) {
 						t.Errorf("%s: %+v %v", reason, d, err)
 					}
 					b, err := s.Backlog(t.Context(), next, lim)
-					if err != nil || b.Debt != tt.stuck || b.Blocked != tt.stuck {
+					if err != nil || b.Debt != tt.stuck || b.Blocked != tt.stuck || b.Occupied != tt.occupied {
 						t.Errorf("%s: %+v %v", reason, b, err)
 					}
 				}
-				if b, _ := s.Backlog(t.Context(), newLease(provider.NewLeaseID()), Limits{MaxLive: 3}); b.Blocked {
+				if b, _ := s.Backlog(t.Context(), newLease(provider.NewLeaseID()), Limits{MaxLive: 3}); b.Blocked || b.Occupied {
 					t.Error("a free slot is blocked")
 				}
 			})

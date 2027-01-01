@@ -419,9 +419,12 @@ func (l Lease) Validate() error {
 	return l.sessionOnly()
 }
 
-// readable is Validate for a file. An older version could end a lease without the name of its
+// readable is Validate for a file. An older version could end a job without the name of its
 // sandbox or its proof. That still loads, but Step takes no event that would keep it so.
 func (l Lease) readable() error {
+	if l.Version != 1 {
+		return l.Validate()
+	}
 	if l.Phase == Deleting || l.Phase == Deleted {
 		l.RemoteID = cmp.Or(l.RemoteID, "unknown")
 	}
@@ -432,8 +435,11 @@ func (l Lease) readable() error {
 }
 
 // mended reads two states that older versions wrote when a disk or a process failed. Refusing
-// them would hide a sandbox from the reaper.
+// them would hide a sandbox from the reaper. No such version ever wrote a session.
 func (l Lease) mended() Lease {
+	if l.Version != 1 {
+		return l
+	}
 	switch l.Phase {
 	case Creating, Ready, Running, Collecting:
 		if l.RemoteID != "" && (l.DeleteOp != "" || l.Cleanup == CleanupRemoving) {
