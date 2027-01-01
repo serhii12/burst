@@ -1594,16 +1594,12 @@ func TestAShellCanLeaveSomethingBehind(t *testing.T) {
 	}
 	t.Run("quiet", func(t *testing.T) {
 		t.Parallel()
-		file := t.TempDir() + "/pid"
-		a, ref, res, err := exec(t, "sh -c 'echo $$ > \"$1\"; exec sleep 20' x '"+file+"' >/dev/null 2>&1 & until [ -s '"+file+"' ]; do sleep 0.01; done; exit 7")
+		life := providertest.NewLifeline(t)
+		a, ref, res, err := exec(t, "sh -c '"+providertest.HoldLifeline+"' x '"+life.Path+"' >/dev/null 2>&1 & exit 7")
 		if err != nil || !res.Completed || res.Exit != 7 {
 			t.Errorf("%+v %v", res, err)
 		}
-		raw, _ := os.ReadFile(file)
-		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if err != nil || syscall.Kill(pid, 0) != nil {
-			t.Fatalf("process %q ended with its shell", raw)
-		}
+		pid := life.PID()
 		if _, err := a.Delete(t.Context(), ref, "k"); err != nil || syscall.Kill(pid, 0) == nil {
 			t.Errorf("it outlives the sandbox: %v", err)
 		}
@@ -1684,22 +1680,18 @@ func TestDeleteEndsTheCommand(t *testing.T) {
 	c := providertest.NewE2B(t)
 	a := adapter(t, c, nil)
 	ref, _ := started(t, a)
-	file := t.TempDir() + "/pid"
+	life := providertest.NewLifeline(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ended := make(chan error, 1)
 	go func() {
-		_, err := a.Exec(ctx, ref, provider.Command{CallID: "l-1", Script: "echo $$ > '" + file + "'; exec sleep 20", Timeout: 20 * time.Second})
+		_, err := a.Exec(ctx, ref, provider.Command{CallID: "l-1", Script: "set -- '" + life.Path + "'; " + providertest.HoldLifeline, Timeout: 20 * time.Second})
 		ended <- err
 	}()
-	pid := 0
-	for deadline := time.Now().Add(10 * time.Second); pid == 0 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		raw, _ := os.ReadFile(file)
-		pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
-	}
+	pid := life.PID()
 	cancel()
 	want(t, "canceled", <-ended, provider.FaultCanceled, provider.EffectUncertain, "")
-	if pid == 0 || syscall.Kill(pid, 0) != nil {
+	if syscall.Kill(pid, 0) != nil {
 		t.Fatalf("process %d ended with the client", pid)
 	}
 	if _, err := a.Delete(t.Context(), ref, "k"); err != nil {

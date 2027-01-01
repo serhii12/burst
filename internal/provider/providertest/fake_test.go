@@ -950,21 +950,6 @@ func TestDaytonaIsOneProjectForAll(t *testing.T) {
 	}
 }
 
-func alive(t *testing.T, file string) []int {
-	t.Helper()
-	raw, err := os.ReadFile(file)
-	if err != nil && !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
-	var left []int
-	for _, field := range strings.Fields(string(raw)) {
-		if pid, err := strconv.Atoi(field); err == nil && syscall.Kill(pid, 0) == nil {
-			left = append(left, pid)
-		}
-	}
-	return left
-}
-
 // TestDestroyEndsEachProcess: a real cloud ends all that runs in a sandbox together with it.
 func TestDestroyEndsEachProcess(t *testing.T) {
 	for name, tt := range map[string]struct {
@@ -982,37 +967,33 @@ func TestDestroyEndsEachProcess(t *testing.T) {
 			t.Parallel()
 			g := NewShellGuest(t)
 			g.killPIDOnly = true
-			pids := filepath.Join(t.TempDir(), "pids")
+			one, two := NewLifeline(t), NewLifeline(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ended := make(chan struct{})
 			go func() {
 				defer close(ended)
-				g.spawn(ctx, []string{"bash", "-c", `set -m; for i in 1 2; do sh -c 'echo $$ >> "$1"; exec sleep 20' x "$1" >/dev/null 2>&1 & done; ` + tt.last, "x", pids}, tt.limit)
+				g.spawn(ctx, []string{"bash", "-c", `set -m; for f in "$1" "$2"; do sh -c "$3" x "$f" >/dev/null 2>&1 & done; ` + tt.last, "x", one.Path, two.Path, HoldLifeline}, tt.limit)
 			}()
-			for deadline := time.Now().Add(10 * time.Second); len(alive(t, pids)) < 2 && time.Now().Before(deadline); {
-				time.Sleep(5 * time.Millisecond)
-			}
+			pids := []int{one.PID(), two.PID()}
 			if tt.cancel {
 				cancel()
 			}
 			if tt.endsFirst {
 				<-ended
 			}
-			before := alive(t, pids)
+			for _, pid := range pids {
+				if syscall.Kill(pid, 0) != nil {
+					t.Errorf("process %d ended before its sandbox", pid)
+				}
+			}
 			g.Destroy()
-			select {
-			case <-ended:
-			default:
-				t.Error("the command goes on without its sandbox")
+			for _, pid := range pids {
+				if syscall.Kill(pid, syscall.SIGKILL) == nil {
+					t.Errorf("process %d outlives its sandbox", pid)
+				}
 			}
-			left := alive(t, pids)
-			for _, pid := range left {
-				syscall.Kill(pid, syscall.SIGKILL)
-			}
-			if len(before) != 2 || len(left) != 0 {
-				t.Errorf("%d processes before the end of the sandbox and %d after it", len(before), len(left))
-			}
+			<-ended
 			if len(g.running) != 0 {
 				t.Errorf("a second Destroy would end whoever has the PID of %v by then", g.running)
 			}
@@ -1038,27 +1019,27 @@ func TestDestroySaysThatItIsBlind(t *testing.T) {
 			heard := &complaints{TB: t}
 			g := NewShellGuest(heard)
 			g.killPIDOnly = true
-			pids, bin := filepath.Join(t.TempDir(), "pids"), t.TempDir()
+			bin := t.TempDir()
 			if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\n"+ps+"\n"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 			begun := time.Now()
-			_, err := g.spawn(t.Context(), []string{"bash", "-c", `sleep 20 >/dev/null 2>&1 & echo $! > "$1"`, "x", pids}, time.Second)
+			res, err := g.spawn(t.Context(), []string{"bash", "-c", "sleep 20 >/dev/null 2>&1 & echo $!"}, time.Second)
 			if took := time.Since(begun); err != nil || took > time.Second {
 				t.Errorf("the command took %s: %v", took, err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(res.Stdout)))
+			if err != nil {
+				t.Fatal(err)
 			}
 			begun = time.Now()
 			g.Destroy()
 			if took := time.Since(begun); took > 7*time.Second {
 				t.Errorf("Destroy took %s", took)
 			}
-			left := alive(t, pids)
-			for _, pid := range left {
-				syscall.Kill(pid, syscall.SIGKILL)
-			}
-			if len(left) != 1 || len(heard.said) != 1 {
-				t.Errorf("%d processes live on, and Destroy says %q", len(left), heard.said)
+			if gone := syscall.Kill(pid, syscall.SIGKILL); gone != nil || len(heard.said) != 1 {
+				t.Errorf("the process that Destroy can't see: %v, and Destroy says %q", gone, heard.said)
 			}
 		})
 	}
@@ -1088,24 +1069,16 @@ func TestDestroyMissesAnOwnSession(t *testing.T) {
 	}
 	g := NewShellGuest(t)
 	g.killPIDOnly = true
-	noted, unknown := filepath.Join(g.WorkDir(), "pid"), filepath.Join(t.TempDir(), "pid")
-	copied := filepath.Join(t.TempDir(), "pid")
-	if _, err := g.spawn(t.Context(), []string{"bash", "-c", `mkdir burst; for f in "$1" "$2"; do perl -MPOSIX -e 'POSIX::setsid(); open F, ">", shift; print F $$; close F; exec qw(sleep 20)' "$f" >/dev/null 2>&1 & done
-until [ -s "$1" ] && [ -s "$2" ]; do sleep 0.01; done; cp "$1" "$3"`, "x", noted, unknown, copied}, 10*time.Second); err != nil {
+	noted, unknown := NewLifeline(t), NewLifeline(t)
+	if _, err := g.spawn(t.Context(), []string{"bash", "-c", `mkdir burst; own() { perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c "$@" >/dev/null 2>&1 & }
+own 'echo $$ > burst/pid; exec 3>"$1"; echo $$ >&3; exec sleep 30' x "$1"; own "$3" x "$2"`, "x", noted.Path, unknown.Path, HoldLifeline}, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
+	noted.PID()
+	pid := unknown.PID()
 	g.Destroy()
-	for deadline := time.Now().Add(5 * time.Second); len(alive(t, copied)) != 0 && time.Now().Before(deadline); {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if left := alive(t, copied); len(left) != 0 {
-		t.Errorf("%d processes with a PID file live on", len(left))
-	}
-	left := alive(t, unknown)
-	for _, pid := range left {
-		syscall.Kill(pid, syscall.SIGKILL)
-	}
-	if len(left) != 1 {
-		t.Errorf("%d processes without a PID file live on, want the one that Destroy can't know", len(left))
+	noted.End() // without Destroy this takes longer than the other process lives
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Errorf("the process that Destroy can't know: %v", err)
 	}
 }

@@ -1,6 +1,7 @@
 package providertest
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -62,6 +63,49 @@ func NewShellGuest(t testing.TB) *ShellGuest {
 	t.Cleanup(g.Destroy)
 	return g
 }
+
+// Nobody can wait for a process that isn't a child. A pipe that it holds open ends with it.
+type Lifeline struct {
+	Path string
+
+	t testing.TB
+	r *bufio.Reader
+}
+
+const HoldLifeline = `exec 3>"$1"; echo $$ >&3; exec sleep 20`
+
+func NewLifeline(t testing.TB) *Lifeline {
+	t.Helper()
+	l := &Lifeline{Path: filepath.Join(t.TempDir(), "life"), t: t}
+	if err := syscall.Mkfifo(l.Path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func (l *Lifeline) PID() int {
+	l.t.Helper()
+	never := time.AfterFunc(20*time.Second, func() { // or a process that never starts would block the open for good
+		if w, err := os.OpenFile(l.Path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			w.Close()
+		}
+	})
+	defer never.Stop()
+	f, err := os.Open(l.Path)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.t.Cleanup(func() { f.Close() })
+	l.r = bufio.NewReader(f)
+	line, err := l.r.ReadString('\n')
+	pid, bad := strconv.Atoi(strings.TrimSpace(line))
+	if err = errors.Join(err, bad); err != nil {
+		l.t.Fatal(err)
+	}
+	return pid
+}
+
+func (l *Lifeline) End() { io.Copy(io.Discard, l.r) }
 
 // HookTimeoutBin returns a bin directory with a timeout -k shim only on hosts that lack one (such as stock macOS).
 func HookTimeoutBin(t testing.TB) string {
