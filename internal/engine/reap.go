@@ -298,7 +298,9 @@ func (s *sweep) decide(ctx context.Context, sb provider.Sandbox) {
 			f.view = leaseBusy
 		default:
 			held = h
-			f.view, f.phase, f.idle, f.copied = leaseTaken, h.Lease().Phase, s.idle(h.Lease()), s.seen.rival(h.Lease(), id, sb.ID)
+			l := h.Lease()
+			f.view, f.phase, f.idle, f.copied = leaseTaken, l.Phase, s.idle(l), s.seen.rival(l, id, sb.ID)
+			f.kind, f.opened = l.Kind, !l.OpenedAt.IsZero()
 		}
 		if action, reason = f.verdict(); action == actKeep && f.view == leaseUnreadable {
 			s.error(err)

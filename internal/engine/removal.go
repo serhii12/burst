@@ -190,12 +190,12 @@ func (s *sweep) vet(ctx context.Context, r *removal, limit time.Duration) bool {
 		return s.settle(ctx, r, evProven, nil)
 	}
 	l := r.held.Lease()
-	r.reason = fate(l.Phase, time.Now().After(obs.Owner.Expires.Add(s.o.Skew)), s.idle(l))
+	r.reason = fate(l.Phase, time.Now().After(obs.Owner.Expires.Add(s.o.Skew)), s.idle(l), l.Kind, !l.OpenedAt.IsZero())
 	if r.reason == "" && obs.Unhealthy {
 		r.reason = "unhealthy"
 	}
 	if r.reason == "" {
-		s.note(actKeep, "collect_grace", r.ref.ID, r.lease)
+		s.note(actKeep, grace(l.Kind), r.ref.ID, r.lease)
 		s.release(ctx, r.held)
 		return true
 	}

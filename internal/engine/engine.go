@@ -33,6 +33,7 @@ const (
 	errCanceled  = engineError("canceled")
 	errRemoving  = engineError("the cloud accepted the delete but hasn't finished it")
 	errStuck     = engineError("every slot belongs to a sandbox that may still exist, run: burst reap")
+	errOccupied  = engineError("open sessions use every slot, see: burst ls. End one with: burst down LEASE")
 	errForeign   = engineError("the cloud doesn't prove that it's ours")
 	errPaysTwice = engineError("--retry-after-start could pay for the same agent work twice, so only a strict profile takes it")
 	errOwed      = engineError("a deletion for this lease is still open, run: burst reap")
@@ -218,6 +219,9 @@ type Result struct {
 func (r Result) Debt() bool {
 	return r.Lease.ID != "" && r.Lease.Debt() || errors.Is(r.Err, errStuck)
 }
+
+// Occupied reports that only open sessions keep the job from a slot.
+func (r Result) Occupied() bool { return errors.Is(r.Err, errOccupied) && !r.Debt() }
 
 func (r Result) failed() bool {
 	switch r.Lease.Outcome {

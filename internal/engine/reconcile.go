@@ -183,6 +183,8 @@ type rowFacts struct {
 	view      leaseView
 	phase     lease.Phase
 	idle      bool
+	kind      lease.Kind
+	opened    bool
 }
 
 func (f rowFacts) verdict() (reapAction, string) {
@@ -208,13 +210,21 @@ func (f rowFacts) verdict() (reapAction, string) {
 	case f.view == leaseBusy:
 		return actKeep, "live_holder"
 	}
-	if why := fate(f.phase, f.expired, f.idle); why != "" {
+	if why := fate(f.phase, f.expired, f.idle, f.kind, f.opened); why != "" {
 		return actDelete, why
 	}
-	return actKeep, "collect_grace"
+	return actKeep, grace(f.kind)
 }
 
-func fate(p lease.Phase, expired, idle bool) string {
+func grace(kind lease.Kind) string {
+	if kind == lease.KindSession {
+		return "open_session"
+	}
+	return "collect_grace"
+}
+
+// fate is for a lease that no process holds. So a session that isn't open yet has lost its burst up.
+func fate(p lease.Phase, expired, idle bool, kind lease.Kind, opened bool) string {
 	switch {
 	case expired:
 		return "expired"
@@ -222,6 +232,10 @@ func fate(p lease.Phase, expired, idle bool) string {
 		return "finish_delete"
 	case p == lease.Creating || p == lease.Reserved:
 		return "abandoned_create"
+	case kind == lease.KindSession && !opened:
+		return "unfinished_session"
+	case kind == lease.KindSession:
+		return ""
 	case idle:
 		return "orphaned"
 	}
