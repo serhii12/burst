@@ -8,7 +8,7 @@ What you need from each cloud, where to click, and what will surprise you. Specs
 |---|---|---|---|---|
 | **InstaBox** | Simulated (OpenAPI pinned 2026-12-31) | Deletes at the deadline in any state | Cloud default unspecified; `restricted` + allow lists and `vault: false` read back on every `Inspect` | Free plan requires card & pauses quiet machines after 30 min; `universal` needs paid plan; `ci` is GitHub Actions-only; snapshot fixes size |
 | **Heaven** | Simulated (OpenAPI pinned 2026-12-31) | Stops at the deadline; never deletes (needs reaper) | Omitted or snapshot-inherited; `off` / `domains:...` sent at create; reply has no outbound field (no read-back) | Key requires `create`, `idle`, `pause`, `status`, `exec`, `result`, `files`, `delete` (`fork` for snapshots); `wallet` optional |
-| **Boat** | Verified live 2026-12-31 | Stops and erases disk, but keeps the disk of a `fork_of` fork; deletion record can take hours (needs reaper) | Unspecified unless requested; `egress`, `deny_egress`, `inbound` and `holdsCreatorLogins: false` read back on every `Inspect` | `from` and `--size l` require $100 plan; network rules require $500 plan (`networkControls` checked in `Preflight`) |
+| **Boat** | Verified live 2026-12-31 | Stops and erases disk, but keeps the disk of a `fork_of` fork; deletion record can take hours (needs reaper) | Unspecified unless requested; `egress`, `deny_egress`, `inbound` and `holdsCreatorLogins: false` read back on every `Inspect`. With `allow_provider_agents`, the environment and its version instead (simulated only) | `from` and `--size l` require $100 plan; network rules require $500 plan (`networkControls` checked in `Preflight`) |
 | **Agent37** | Simulated (prose docs, no OpenAPI spec) | Sleeps after 5 idle min, deletes ~60 min later; no running cutoff (needs reaper) | Closed (`deny-all`) by default; optional `allow` or `allow-all`; no read-back | Keys have no scopes; auto top-up must be off (`allow_auto_top_up` opt-in); awake RAM limit & 60 GB small-disk cap |
 
 *A row moves to `Verified live YYYY-MM-DD` only after an uncached `make live` (`-count=1`) passes on that cloud on that date, one cloud at a time, recording the tested profile class and any skips without account IDs or keys.*
@@ -81,12 +81,13 @@ When a cloud doesn't answer a create, `burst` looks twice for the new sandbox. I
 | Keys | `boat api-key create`, scopes at <https://docs.boat.dev/api-keys/scopes> |
 | Bill | `boat billing` |
 | `account_id` | For an organization, the `team_...` ID from `boat org list`. Set the same value as `org` in the options. For a personal account, your account ID, and no `org` |
-| Mode A | Create, read, run, files and delete on sandboxes, plus `account.read`. Add `sandbox.fork` for `fork_of` |
+| Mode A | Create, read, run, files and delete on sandboxes, plus `account.read`. Add `sandbox.fork` for `fork_of`, and `environment.read` for `allow_provider_agents` |
 | Mode B | `sandbox.read` and `sandbox.delete` |
 
 - **Don't use the `ci` preset for Mode B.** It has `sandbox.delete-own`, so it can't delete what the key of `agent` made. Your reaper would look fine and clean nothing.
 - `from` (a saved snapshot) and `--size l` need the $100 plan. `egress`, `deny_egress` and `inbound` need the $500 plan.
 - `fork_of` starts each job from a stopped template sandbox. The $20 plan is enough. Its ID must be in `protected_ids`. A job only runs when Boat says that the fork has no logins, no variables, no other labels, no inherited network rules or lists of who may connect, and a stop soon after its expiry. See [the guide](providers/boat.md#fork-a-golden-template).
+- `"allow_provider_agents": "login"` puts the AI subscriptions of your Boat account into each sandbox. The $20 plan is enough. It needs a Boat `environment` that passes agent logins and nothing else. **Use it only for repos and tickets that you trust.** See [the guide](providers/boat.md#use-your-ai-subscriptions).
 - With `egress`, `deny_egress` or `inbound`, a job only runs when Boat says that exactly these rules are enforced, and that nobody is on a list of who may connect. While it says `pending`, `burst` waits, up to `boot_timeout`. After any other answer it deletes the sandbox and gives the profile no more jobs in that run. Entries of `egress` are compared letter by letter, so write them the way Boat shows them, and each only once.
 - Each plan has start limits per minute, hour and day. The first plan has 12, 60 and 200. `burst` reads them and waits. Starts of your other hosts count too, as of the newest answer of Boat, and for a full window after it. An older answer that comes late is ignored. Your own starts age from the moment Boat took them, not from the moment they got in line. One that was over when the answer came earns no extra room, and neither does one that an older `burst` wrote down without its waiting time. So the first day after an upgrade can be slower. It doesn't buy extra starts on purpose.
 - A deletion can take hours while old file links run out. `burst reap` shows it as `pending` and exits with `3` until it's done.
@@ -131,8 +132,8 @@ go install -tags experimental_adapters ./cmd/burst
 ```
 
 - **Use an org and an account without any variable or secret.** boxd puts each one of them into every machine, your personal ones too. `burst` asks for them before a wave, and before a `burst collect` works in a machine. It refuses when there is one. It can't see one that somebody adds after that, so keep the org for burst alone.
-- Every machine is shared with the org. A private one would be invisible to the key of a reaper, and "not found" would look like "deleted".
 - **Turn on the sign-in for web addresses:** `boxd manage defaults set proxy-auth on`. Else anybody can open a dev server in a machine at `https://NAME.boxd.sh`, whatever `egress` says. `burst` asks before a wave and before each create, and refuses with `proxy_auth_off`.
+- Every machine is shared with the org. A private one would be invisible to the key of a reaper, and "not found" would look like "deleted".
 - `region` is optional. Without it, machines go to the home region of the org. `burst reap` asks every region where the org can have machines. It fails when boxd counts some in a region that it can't ask.
 - `egress` takes at most 256 hosts, `*.` wildcards, addresses and ranges. `"deny_egress": true` closes the network. Without either, the network is open.
 - Sizes are 2 vCPU with 8 GiB, 4 with 16 and 8 with 32. That is twice the memory of most clouds here. A large one may need a grant from boxd.

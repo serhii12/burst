@@ -60,6 +60,10 @@ type boatOptions struct {
 	DenyEgress       bool       `json:"deny_egress"`
 	Inbound          string     `json:"inbound"`
 	DisablePresigned bool       `json:"disable_presigned"`
+
+	AllowProviderAgents choice `json:"allow_provider_agents"`
+	Environment         choice `json:"environment"`
+	AllowGithub         bool   `json:"allow_github"`
 }
 
 type instaboxOptions struct {
@@ -110,7 +114,8 @@ func buildProvider(p part) (provider.Provider, guestOptions, error) {
 			return nil, o.guestOptions, errors.New(`inbound must be "open" or "boat-only"`)
 		}
 		a, err := boat.New(boat.Config{Endpoint: p.endpoint, Transport: p.transport, Account: p.account, Key: key, Pacer: p.pacer, UserAgent: p.agent, MaxSourceBytes: p.maxSource, Size: p.size,
-			Org: o.Org, From: o.From, ForkOf: string(o.ForkOf), ProtectedIDs: p.protected, Egress: o.Egress, DenyEgress: o.DenyEgress, InboundClosed: o.Inbound == "boat-only", DisablePresigned: o.DisablePresigned})
+			Org: o.Org, From: o.From, ForkOf: string(o.ForkOf), ProtectedIDs: p.protected, Egress: o.Egress, DenyEgress: o.DenyEgress, InboundClosed: o.Inbound == "boat-only", DisablePresigned: o.DisablePresigned,
+			AllowProviderAgents: string(o.AllowProviderAgents), Environment: string(o.Environment), AllowGithub: o.AllowGithub})
 		return a, o.guestOptions, err
 	case "instabox":
 		var o instaboxOptions
