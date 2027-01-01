@@ -219,7 +219,7 @@ func TestFaultTable(t *testing.T) {
 		effect provider.FaultEffect
 		status int
 	}
-	account, machines := []method{listOrgs, listVars, listRegions, getSizes, getLimit, listVMs}, []method{getVM, destroyVM, execute, readFile, writeFile}
+	account, machines := []method{listOrgs, listVars, listRegions, getSizes, getLimit, getProxyAuth, listVMs}, []method{getVM, destroyVM, execute, readFile, writeFile}
 	all := slices.Concat(account, []method{createVM}, machines)
 	for _, tt := range []struct {
 		code    int
@@ -238,7 +238,7 @@ func TestFaultTable(t *testing.T) {
 		{5, "not_found", "", []method{readFile, writeFile}, want{terminal, no, 404}},
 		{5, "not_found", "", []method{getVM, execute}, want{gone, no, 404}},
 		{6, "", "", all, want{terminal, no, 409}},
-		{7, "", "", []method{listOrgs, listRegions, getSizes, getLimit, listVMs, createVM}, want{auth, no, 403}},
+		{7, "", "", []method{listOrgs, listRegions, getSizes, getLimit, getProxyAuth, listVMs, createVM}, want{auth, no, 403}},
 		{7, "", "", []method{listVars}, want{config, no, 403}},
 		{7, "", "", machines, want{terminal, maybe, 403}},
 		{7, "permission_denied", "", []method{readFile, writeFile}, want{terminal, no, 403}},
@@ -292,7 +292,7 @@ func TestKeyIsCheckedAtHome(t *testing.T) {
 }
 
 func TestPreflightGate(t *testing.T) {
-	const org, both = testOrg, "ListOrgs ListVars ListVars ListVars ListVars ListRegions GetOrgMachineDefaults GetOrgMachineLimit"
+	const org, both = testOrg, "ListOrgs ListVars ListVars ListVars ListVars GetOrgProxyAuthDefault ListRegions GetOrgMachineDefaults GetOrgMachineLimit"
 	secret := []node{{"name": "TOKEN", "value": hidden}}
 	limits := func(now, most int) func(*cluster) {
 		return func(c *cluster) {
@@ -386,6 +386,75 @@ func TestPreflightGate(t *testing.T) {
 				t.Errorf("%s: the limit came from %s", name, at)
 			}
 		})
+	}
+}
+
+// TestAnOpenWebAddressGetsNoMachine: each machine has a public address, whatever its egress and isolation
+// say. Only a clear yes about the sign-in there lets a create out.
+func TestAnOpenWebAddressGetsNoMachine(t *testing.T) {
+	raw := func(hex string) func(*cluster) *answer {
+		return func(c *cluster) *answer {
+			return &answer{body: framed(0, string(unhex(c.t, hex))) + framed(0x80, goodEnd)}
+		}
+	}
+	refuse := func(code int) func(*cluster) *answer {
+		return func(c *cluster) *answer { return c.refuse(code, hidden, "") }
+	}
+	for name, tt := range map[string]struct {
+		reply func(*cluster) *answer
+		code  string
+		kind  provider.FaultKind
+	}{
+		"on":                 {nil, "", 0},
+		"off":                {func(c *cluster) *answer { return c.good("GetOrgProxyAuthDefaultResponse", node{}) }, "proxy_auth_off", provider.FaultConfig},
+		"off, and said so":   {raw("0800"), "proxy_auth_off", provider.FaultConfig},
+		"on and off":         {raw("08010800"), "bad_reply", provider.FaultRetryable},
+		"neither":            {raw("0802"), "bad_reply", provider.FaultRetryable},
+		"on, as a text":      {raw("0a0131"), "bad_reply", provider.FaultRetryable},
+		"on, and a new rule": {raw("08011001"), "bad_reply", provider.FaultRetryable},
+		"no message":         {func(*cluster) *answer { return &answer{body: framed(0x80, goodEnd)} }, "bad_reply", provider.FaultRetryable},
+		"an older cluster":   {refuse(12), "unimplemented", provider.FaultConfig},
+		"another org":        {refuse(7), "permission_denied", provider.FaultAuth},
+		"no such org":        {refuse(5), "not_found", provider.FaultConfig},
+		"an outage":          {refuse(14), "unavailable", provider.FaultRetryable},
+	} {
+		for profile, config := range map[string]func(*Config){"strict": nil, "agent": agentConfig} {
+			t.Run(name+"/"+profile, func(t *testing.T) {
+				t.Parallel()
+				c := newCluster(t)
+				if config != nil {
+					c = agentCluster(t)
+				}
+				a := c.adapter(config)
+				if _, err := a.Preflight(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if tt.reply != nil { // an admin can turn it off in the middle of a wave
+					c.over["GetOrgProxyAuthDefault"] = func(request) *answer { return tt.reply(c) }
+				}
+				_, create := a.Create(t.Context(), provider.Spec{Owner: sign(t, time.Hour), Attempt: 1, Size: provider.SizeSmall, TTL: time.Hour})
+				_, preflight := a.Preflight(t.Context())
+				made := len(c.calls("CreateVm"))
+				if tt.code == "" {
+					if create != nil || preflight != nil || made != 1 {
+						t.Errorf("%v, %v, %d creates", create, preflight, made)
+					}
+					return
+				}
+				for op, err := range map[string]error{"create": create, "preflight": preflight} {
+					f := provider.AsFault(err)
+					if f == nil || f.Kind != tt.kind || f.Code != tt.code || f.Op != op || strings.Contains(f.Error(), hidden) || op == "create" && f.Effect != provider.EffectRejected {
+						t.Errorf("%s: %+v", op, f)
+					}
+					if tt.code == "proxy_auth_off" && !strings.Contains(f.Error(), "boxd manage defaults set proxy-auth on") {
+						t.Errorf("%s names no way out: %v", op, f)
+					}
+				}
+				if made != 0 {
+					t.Errorf("%d creates left", made)
+				}
+			})
+		}
 	}
 }
 

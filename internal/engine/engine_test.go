@@ -1184,6 +1184,128 @@ func TestAPatchOfAnAgentMayHoldNoToken(t *testing.T) {
 	}
 }
 
+// loginFake is a cloud whose sandboxes hold the subscription of a person.
+func loginFake(t *testing.T, more ...string) *providertest.Fake {
+	f := providertest.NewFake("acct")
+	f.T.Posture = provider.PostureAgentLogin
+	f.NewGuest = func(string) providertest.Guest {
+		g := providertest.NewShellGuest(t)
+		g.Env = append([]string{"CLAUDE_CODE_OAUTH_TOKEN=" + providertest.AgentToken}, more...)
+		return g
+	}
+	return f
+}
+
+// TestALoginStaysInTheSandbox: an agent can print its own login or write it into the tree.
+func TestALoginStaysInTheSandbox(t *testing.T) {
+	t.Parallel()
+	f := loginFake(t)
+	l := newDiskLab(t, profile("one", f))
+	l.realSource()
+	l.engine.patchDir = filepath.Join(t.TempDir(), "patches")
+	ls := l.wave(t.Context(), 0, func(w *WaveSpec) {
+		w.Profiles = []string{"one"}
+		w.Tasks = []Task{task(`printf 'a\nlogin %s' "${CLAUDE_CODE_OAUTH_TOKEN%syn*}"; sleep 2; printf '%s x\nb' "syn${CLAUDE_CODE_OAUTH_TOKEN#*syn}"; echo "$CLAUDE_CODE_OAUTH_TOKEN" >> a.txt`)}
+	})[0].Lease
+	const want = "a\n[redacted: anthropic_key]\nb"
+	log, _ := os.ReadFile(l.store.Path(ls.ID, "out.log"))
+	live := ""
+	for _, e := range l.log("log") {
+		live += e.Text
+	}
+	if string(log) != want || live != want {
+		t.Errorf("log %q, live %q", log, live)
+	}
+	v, err := patch.LoadVerdict(t.Context(), l.store.Path(ls.ID, "verdict.json"))
+	_, quarantine := os.Stat(filepath.Join(l.engine.patchDir, ls.ID+".rejected.quarantine"))
+	if raw := fmt.Sprintf("%+v", v); ls.Outcome != lease.OutcomePatchRejected || err != nil || quarantine != nil || !strings.Contains(raw, "secret:anthropic_key") || strings.Contains(raw, providertest.AgentToken) || len(f.IDs()) != 0 {
+		t.Errorf("%+v %v %v, quarantine %v", ls, v, err, quarantine)
+	}
+}
+
+// TestAQuietPollEndsNoLine: a part of a line waits for its rest, however often nothing new comes.
+func TestAQuietPollEndsNoLine(t *testing.T) {
+	t.Parallel()
+	f := loginFake(t)
+	l := newDiskLab(t, profile("one", f))
+	l.realSource()
+	ls := l.wave(t.Context(), 0, func(w *WaveSpec) {
+		w.Profiles = []string{"one"}
+		w.Tasks = []Task{task(`echo a; head -c 70000 /dev/zero | tr '\0' x; sleep 4; echo y; printf 'gr\303'; sleep 4; printf '\266\303\237e\nlast'`)}
+	})[0].Lease
+	var live []string
+	for _, e := range l.log("log") {
+		live = append(live, e.Text)
+	}
+	for i, text := range live {
+		if !strings.HasSuffix(text, "\n") && i != len(live)-1 {
+			t.Errorf("event %d ends inside a line: %q", i, text)
+		}
+	}
+	const want = "a\n[redacted: oversized line]\ngr\u00f6\u00dfe\nlast"
+	if log, _ := os.ReadFile(l.store.Path(ls.ID, "out.log")); string(log) != want || strings.Join(live, "") != want {
+		t.Errorf("log %q, live %q", log, live)
+	}
+}
+
+// TestALogThatGoesOnHidesALogin: after a crash the file can end anywhere, also right before a token.
+func TestALogThatGoesOnHidesALogin(t *testing.T) {
+	text := "a\nlogin " + providertest.AgentToken + " x\nb\nc " + providertest.AgentToken + "\nlast"
+	const want = "a\n[redacted: anthropic_key]\nb\n[redacted: anthropic_key]\nlast"
+	store := newDiskLab(t).store
+	for cut := range len(text) {
+		path := store.Path(fmt.Sprintf("log-%d", cut))
+		first, err := openLog(store.Disk(), path, provider.PostureAgentLogin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := first.write([]byte(text[:cut])); err != nil {
+			t.Fatal(err)
+		}
+		first.file.Close() // no flush, as after kill -9
+		next, err := openLog(store.Disk(), path, provider.PostureAgentLogin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := next.write([]byte(text[next.read:])); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := next.flush(); err != nil {
+			t.Fatal(err)
+		}
+		next.file.Close()
+		if raw, _ := os.ReadFile(path); string(raw) != want {
+			t.Fatalf("cut at %d: %q", cut, raw)
+		}
+	}
+}
+
+// TestASandboxWithoutItsLoginGetsNoSource: the cloud can strip a login, and a paid key can take its place.
+func TestASandboxWithoutItsLoginGetsNoSource(t *testing.T) {
+	for name, tt := range map[string]struct {
+		env     []string
+		secrets []string
+		want    string
+	}{
+		"a paid key":      {[]string{"ANTHROPIC_API_KEY=sk-ant-" + "api03-x"}, nil, "raw_api_key"},
+		"GitHub":          {[]string{"GH_TOKEN=gho_" + strings.Repeat("aB3x", 9)}, nil, "cloud_token_in_env"},
+		"GitHub, allowed": {[]string{"GH_TOKEN=gho_" + strings.Repeat("aB3x", 9)}, []string{provider.SecretGitHub}, ""},
+		"no login":        {[]string{"CLAUDE_CODE_OAUTH_TOKEN="}, nil, "agent_auth_missing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := loginFake(t, tt.env...)
+			f.T.Secrets = tt.secrets
+			l := newDiskLab(t, profile("one", f))
+			l.realSource()
+			res := l.wave(t.Context(), 0, func(w *WaveSpec) { w.Tasks, w.Profiles = []Task{task("true")}, []string{"one"} })
+			if ls := res[0].Lease; (ls.Outcome == lease.OutcomeOK) != (tt.want == "") || !strings.Contains(ls.Detail, tt.want) || (f.Calls("put") > 0) != (tt.want == "") || len(f.IDs()) != 0 {
+				t.Errorf("%d uploads, left %v, %+v", f.Calls("put"), f.IDs(), ls)
+			}
+		})
+	}
+}
+
 // TestThePortTokenStaysInTheSandbox: each Boat sandbox has one, a strict one too, and a job can find it.
 func TestThePortTokenStaysInTheSandbox(t *testing.T) {
 	const token = "boat_tok_synthetic_123456"

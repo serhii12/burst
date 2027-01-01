@@ -55,6 +55,8 @@ type Cloud struct {
 	Drift         func(view map[string]any)
 	Retention     map[string]any
 	ForkID        string
+	Environments  []map[string]any  // only of Boat, and the first one is the default
+	AgentFiles    map[string]string // the logins that Boat writes into a home
 
 	api  *Spec
 	name string
@@ -79,6 +81,8 @@ type simVM struct {
 	looks  int
 	wipes  int
 	fork   bool
+	env    node // the version of the environment that it was born with
+	closed bool // made with noEnv, which every fork of it takes over
 	state  string
 	born   time.Time
 }

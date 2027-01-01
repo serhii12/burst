@@ -528,7 +528,7 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 	if l.RunUntil.IsZero() { // an older version didn't write it down
 		hang = l.Expires
 	}
-	log, err := openLog(r.e.store.Disk(), r.e.store.Path(l.ID, "out.log"))
+	log, err := openLog(r.e.store.Disk(), r.e.store.Path(l.ID, "out.log"), l.Posture)
 	if err != nil {
 		return fmt.Errorf("open job log: %w", err)
 	}
@@ -538,9 +538,9 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 	r.enter(stageFollowing)
 	defer func() {
 		if rest, err := log.flush(); err == nil {
-			r.logLines(rest)
+			r.logLines(rest, false)
 		}
-		r.logLines(nil)
+		r.logLines(nil, true)
 		_ = r.held.Logged(log.read) // the file is the truth
 	}()
 	for {
@@ -586,7 +586,7 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 		if err != nil {
 			return fmt.Errorf("write job log: %w", err)
 		}
-		r.logLines(text)
+		r.logLines(text, false)
 		next, work := heard(res, log.read)
 		switch next {
 		case followLost:
@@ -629,19 +629,25 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 type jobLog struct {
 	file   *fsx.File
 	redact source.Redactor
+	login  bool // of a person, so a whole line goes with each token
+	lines  source.LineRedactor
 	read   int64
 	skip   int64 // what the file already has of the text that comes again
 }
 
 // An untouched file is as long as what was read. After a redaction only the whole log tells where the
 // file ends, so it is read again.
-func openLog(disk fsx.Disk, path string) (*jobLog, error) {
+func openLog(disk fsx.Disk, path string, p provider.Posture) (*jobLog, error) {
 	file, size, err := disk.Append(path)
 	if err != nil {
 		return nil, err
 	}
-	j := &jobLog{file: file, read: size}
+	j := &jobLog{file: file, read: size, login: p == provider.PostureAgentLogin}
 	if size == 0 {
+		return j, nil
+	}
+	if j.login { // the file can end inside a line, and its rest alone would hide no token
+		j.read, j.skip = 0, size
 		return j, nil
 	}
 	old, err := disk.Open(path)
@@ -668,31 +674,41 @@ func openLog(disk fsx.Disk, path string) (*jobLog, error) {
 }
 
 func (j *jobLog) write(b []byte) ([]byte, error) {
-	text, err := j.save(j.redact.Push(b))
+	text := j.redact.Push(b)
+	if j.login {
+		text = j.lines.Push(text)
+	}
+	text, err := j.save(text)
 	if err == nil {
 		j.read += int64(len(b))
 	}
 	return text, err
 }
 
-func (j *jobLog) flush() ([]byte, error) { return j.save(j.redact.Flush()) }
+func (j *jobLog) flush() ([]byte, error) {
+	text := j.redact.Flush()
+	if j.login {
+		text = append(j.lines.Push(text), j.lines.Flush()...)
+	}
+	return j.save(text)
+}
 
 func (j *jobLog) save(text []byte) ([]byte, error) {
 	known := min(j.skip, int64(len(text)))
 	j.skip -= known
 	text = text[known:]
 	if _, err := j.file.Write(text); err != nil {
-		j.redact = source.Redactor{} // nothing may follow a gap
+		j.redact, j.lines = source.Redactor{}, source.LineRedactor{} // nothing may follow a gap
 		return nil, err
 	}
 	return text, nil
 }
 
 // Only whole lines go out, so that a UTF-8 character is never cut in two.
-func (r *run) logLines(b []byte) {
+func (r *run) logLines(b []byte, flush bool) {
 	r.lines = append(r.lines, b...)
 	cut := bytes.LastIndexByte(r.lines, '\n') + 1
-	if b == nil || len(r.lines) > 64<<10 {
+	if flush || len(r.lines) > 64<<10 {
 		cut = len(r.lines)
 	}
 	if cut > 0 {
@@ -926,8 +942,11 @@ func (r *run) inspect(ctx context.Context, l lease.Lease, file string) (patch.Ve
 }
 
 func PatchHoldsToken(ctx context.Context, p provider.Posture, file string) (string, bool, error) {
-	if p == provider.PostureStrict {
+	switch p {
+	case provider.PostureStrict:
 		return source.FileHoldsPortToken(ctx, file)
+	case provider.PostureAgentLogin:
+		return source.FileHoldsLogin(ctx, file)
 	}
 	return source.FileHoldsToken(ctx, file)
 }

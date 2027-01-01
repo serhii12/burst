@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -556,13 +557,13 @@ func TestTheProbeStaysAsItIs(t *testing.T) {
 func TestAgentScan(t *testing.T) {
 	const proxy, login = provider.PostureAgentProxy, provider.PostureAgentLogin
 	long := strings.Repeat("a1", 12)
-	placeholder := "ANTHROPIC_API_KEY=bxds_" + long
+	placeholder, subscription := "ANTHROPIC_API_KEY=bxds_"+long, "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-"+"oat01-"+long
 	for name, tt := range map[string]struct {
 		file, text   string
 		proxy, login bool // whether it is a taint
 	}{
 		"nothing":               {"", "", false, false},
-		"another placeholder":   {"env", "OPENAI_API_KEY=bxds_" + long, false, false},
+		"another placeholder":   {"env", "OPENAI_API_KEY=bxds_" + long, false, true},
 		"a GitHub login":        {".config/gh/hosts.yml", "github.com:\n", true, true},
 		"an npm token":          {".npmrc", "//registry.npmjs.org/:_authToken=x\n", true, true},
 		"an npm registry":       {".npmrc", "registry=https://r.example\n", false, false},
@@ -572,8 +573,8 @@ func TestAgentScan(t *testing.T) {
 		"no cluster login":      {".kube/config", "users: null\n", false, false},
 		"a real model login":    {".claude/.credentials.json", `{"accessToken":"sk-ant-` + `oat01-x"}`, true, false},
 		"a refresh token":       {".codex/auth.json", `{"tokens": {"refresh_token": "x"}}`, true, false},
-		"a placeholder":         {".codex/auth.json", `{"OPENAI_API_KEY":"placeholder","refresh_token":""}`, false, false},
-		"a model key in env":    {"env", "ANTHROPIC_API_KEY=sk-ant-" + "api03-x", true, false},
+		"a placeholder":         {".codex/auth.json", `{"OPENAI_API_KEY":"placeholder","refresh_token":""}`, false, true},
+		"a model key in env":    {"env", "ANTHROPIC_API_KEY=sk-ant-" + "api03-x", true, true},
 		"a cloud key in env":    {"env", "X=npm_" + long, true, true},
 		"harmless words in env": {"env", "npm_config_user_agent=npm", false, false},
 	} {
@@ -584,6 +585,9 @@ func TestAgentScan(t *testing.T) {
 					vm := providertest.NewShellGuest(t)
 					vm.Shell = argv
 					vm.Env = []string{placeholder}
+					if posture == login {
+						vm.Env = []string{subscription}
+					}
 					exec := execOn(vm)
 					if tt.file == "env" {
 						exec = func(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
@@ -653,14 +657,117 @@ func TestAnAgentNeedsAProvenLogin(t *testing.T) {
 				if missing := tt.want == "agent_auth_missing"; missing && err != nil && provider.AsFault(err).Kind != provider.FaultConfig {
 					t.Errorf("%+v", err)
 				}
-				if tt.want == "cloud_token_in_env" {
-					return // that one is for no posture
+			})
+		}
+	}
+}
+
+// TestASubscriptionIsProvenAndNeverReplaced: a paid key next to the login would get the bill, and without
+// a login the agent can't work at all.
+func TestASubscriptionIsProvenAndNeverReplaced(t *testing.T) {
+	long := strings.Repeat("a1", 12)
+	claude, jwt, refresh, github := "sk-ant-"+"oat01-"+long, "eyJ0eXAiOiJKV1QifQ."+long+"."+long, "rt_"+long, []string{provider.SecretGitHub}
+	codex := `{"OPENAI_API_KEY":null,"tokens":{"access_token":"` + jwt + `"}}`
+	claudeFile, codexFile, kimiFile := ".claude/.credentials.json", ".codex/auth.json", ".kimi-code/credentials/kimi.json"
+	type files map[string]string
+	for name, tt := range map[string]struct {
+		env     []string
+		files   files
+		secrets []string
+		want    string
+	}{
+		"nothing":                {want: "agent_auth_missing"},
+		"Claude Code":            {files: files{".claude/.credentials.json": `{"claudeAiOauth": {"accessToken": "` + claude + `"}}`}},
+		"Claude Code, in lines":  {files: files{".claude/.credentials.json": "{\n  \"claudeAiOauth\": {\n    \"accessToken\": \"" + claude + "\"\n  }\n}\n"}},
+		"Claude Code, in env":    {env: []string{"CLAUDE_CODE_OAUTH_TOKEN=" + claude}},
+		"Codex":                  {files: files{".codex/auth.json": codex}},
+		"Kimi Code":              {files: files{".kimi-code/credentials/kimi.json": `{"access_token":"` + jwt + `","expires_at":1.5e9,"scope":"a\u0020b"}`}},
+		"Kimi Code, in env":      {env: []string{"KIMI_CODE_ACCESS_TOKEN=" + long}},
+		"Codex, only to refresh": {files: files{codexFile: `{"tokens":{"refresh_token":"` + refresh + `"}}`}},
+		"Codex, in lines":        {files: files{codexFile: "{\r\n\t\"tokens\" : {\n\"id_token\": [],\n\"access_token\": \"" + jwt + "\"}\n}\n"}},
+
+		"broken Codex":                     {files: files{codexFile: codex[:len(codex)-1]}, want: "agent_auth_missing"},
+		"Codex and more":                   {files: files{codexFile: codex + "x"}, want: "agent_auth_missing"},
+		"Codex with a comma too many":      {files: files{codexFile: `{"tokens":{"access_token":"` + jwt + `",}}`}, want: "agent_auth_missing"},
+		"Codex with a bad escape":          {files: files{codexFile: `{"a":"\q","tokens":{"access_token":"` + jwt + `"}}`}, want: "agent_auth_missing"},
+		"Codex with a short token":         {files: files{codexFile: `{"tokens":{"access_token":"x","refresh_token":"rt_x"}}`}, want: "agent_auth_missing"},
+		"a token of Codex elsewhere":       {files: files{codexFile: `{"access_token":"` + jwt + `"}`}, want: "agent_auth_missing"},
+		"a token of Codex in a text":       {files: files{codexFile: `{"note":"\"tokens\":{\"access_token\":\"` + jwt + `\"}"}`}, want: "agent_auth_missing"},
+		"a name that holds a path":         {files: files{codexFile: `{"tokens/access_token":"` + jwt + `"}`}, want: "agent_auth_missing"},
+		"another token in Claude Code":     {files: files{claudeFile: `{"mcpOAuth":{"x":{"accessToken":"y"}}}`}, want: "agent_auth_missing"},
+		"a long other token there":         {files: files{claudeFile: `{"mcpOAuth":{"x":{"accessToken":"` + claude + `"}}}`}, want: "agent_auth_missing"},
+		"Claude Code with a short token":   {files: files{claudeFile: `{"claudeAiOauth":{"accessToken":"sk-ant-` + `oat01-x"}}`}, want: "agent_auth_missing"},
+		"Claude Code with a foreign token": {files: files{claudeFile: `{"claudeAiOauth":{"accessToken":"` + long + `"}}`}, want: "agent_auth_missing"},
+		"Claude Code in env, too short":    {env: []string{"CLAUDE_CODE_OAUTH_TOKEN=sk-ant-" + "oat01-x"}, want: "agent_auth_missing"},
+		"Claude Code in env, two lines":    {env: []string{"CLAUDE_CODE_OAUTH_TOKEN=" + claude + "\nx"}, want: "agent_auth_missing"},
+		"Kimi Code in env, one character":  {env: []string{"KIMI_CODE_ACCESS_TOKEN=x"}, want: "agent_auth_missing"},
+		"Kimi Code, one character":         {files: files{kimiFile: `{"access_token":"x"}`}, want: "agent_auth_missing"},
+		"broken Kimi Code":                 {files: files{kimiFile: `{"access_token":"` + jwt + `"`}, want: "agent_auth_missing"},
+		"a paid key as Kimi Code":          {files: files{kimiFile: `{"access_token":"sk-` + long + `"}`}, want: "raw_api_key"},
+		"a short paid key as Kimi Code":    {files: files{kimiFile: `{"access_token":"sk-x"}`}, want: "raw_api_key"},
+		"a paid key next to Kimi Code":     {files: files{kimiFile: `{"access_token":"` + jwt + `","k":"sk-svcacct-` + long + `"}`}, want: "raw_api_key"},
+		"a paid key as Kimi Code in env":   {env: []string{"KIMI_CODE_ACCESS_TOKEN=sk-" + long}, want: "raw_api_key"},
+		"a short one in env":               {env: []string{"KIMI_CODE_ACCESS_TOKEN=sk-x"}, files: files{codexFile: codex}, want: "raw_api_key"},
+		"a paid key as Codex":              {files: files{codexFile: `{"tokens":{"access_token":"` + jwt + `","id_token":"sk-proj-` + long + `"}}`}, want: "raw_api_key"},
+		"a paid key as Claude Code":        {files: files{codexFile: codex, claudeFile: `{"claudeAiOauth":{"accessToken":"sk-ant-` + `api03-` + long + `"}}`}, want: "raw_api_key"},
+		"a paid key for Kimi":              {env: []string{"KIMI_API_KEY=x"}, files: files{codexFile: codex}, want: "raw_api_key"},
+		"a paid key for Codex":             {env: []string{"CODEX_API_KEY=x"}, files: files{codexFile: codex}, want: "raw_api_key"},
+		"a word that ends like a key":      {env: []string{"NOTE=task-" + long}, files: files{codexFile: codex}},
+		"a directory of Kimi Code":         {files: files{codexFile: codex, ".kimi-code/credentials/mcp/x.json": "{}"}},
+
+		"an empty login":               {env: []string{"CLAUDE_CODE_OAUTH_TOKEN="}, files: files{".claude/.credentials.json": `{"claudeAiOauth":{"accessToken":""}}`, ".codex/auth.json": `{"tokens":null}`}, want: "agent_auth_missing"},
+		"a login that is none":         {env: []string{"CLAUDE_CODE_OAUTH_TOKEN=x"}, want: "agent_auth_missing"},
+		"a login in another value":     {env: []string{"NOTE=x\nCLAUDE_CODE_OAUTH_TOKEN=" + claude}, want: "agent_auth_missing"},
+		"a paid key":                   {env: []string{"ANTHROPIC_API_KEY=sk-ant-" + "api03-" + long}, files: files{".codex/auth.json": codex}, want: "raw_api_key"},
+		"a paid key of an old form":    {env: []string{"OPENAI_API_KEY=sk-" + long}, files: files{".codex/auth.json": codex}, want: "raw_api_key"},
+		"another endpoint":             {env: []string{"ANTHROPIC_AUTH_TOKEN=x"}, files: files{".codex/auth.json": codex}, want: "raw_api_key"},
+		"a paid key of another name":   {env: []string{"MY_KEY=sk-proj-" + long}, files: files{".codex/auth.json": codex}, want: "raw_api_key"},
+		"Codex in the mode for keys":   {files: files{".codex/auth.json": `{"OPENAI_API_KEY": "sk-` + long + `", "tokens": {"access_token": "x"}}`}, want: "raw_api_key"},
+		"a paid key in the settings":   {files: files{".codex/auth.json": codex, ".claude/settings.json": `{"env": {"ANTHROPIC_API_KEY": "x"}}`}, want: "raw_api_key"},
+		"a paid key that Claude keeps": {files: files{".codex/auth.json": codex, ".claude.json": `{"primaryApiKey": "x"}`}, want: "raw_api_key"},
+		"the defaults of Boat":         {files: files{".codex/auth.json": codex, ".claude.json": `{"mcpServers":{}}`, ".claude/settings.json": `{"model":"opus"}`}},
+		"empty keys":                   {env: []string{"ANTHROPIC_API_KEY=", "OPENAI_API_KEY="}, files: files{".codex/auth.json": codex}},
+		"GitHub":                       {files: files{".codex/auth.json": codex, ".config/gh/hosts.yml": "github.com:\n"}, want: "config_gh_hosts.yml"},
+		"GitHub in env":                {env: []string{"GH_TOKEN=ghu_" + long}, files: files{".codex/auth.json": codex}, want: "cloud_token_in_env"},
+		"GitHub, allowed":              {env: []string{"GH_TOKEN=ghu_" + long, "GITHUB_TOKEN=github_pat_" + long}, files: files{".codex/auth.json": codex, ".config/gh/hosts.yml": "github.com:\n"}, secrets: github},
+		"GitHub and no agent":          {files: files{".config/gh/hosts.yml": "github.com:\n"}, secrets: github, want: "agent_auth_missing"},
+		"GitHub allows no npm":         {env: []string{"T=npm_" + long}, files: files{".codex/auth.json": codex}, secrets: github, want: "cloud_token_in_env"},
+		"GitHub allows no boat key":    {env: []string{"T=boat_" + long}, files: files{".codex/auth.json": codex}, secrets: github, want: "cloud_token_in_env"},
+		"another secret allows none":   {files: files{".codex/auth.json": codex, ".config/gh/hosts.yml": "github.com:\n"}, secrets: []string{"MY_GH_TOKEN"}, want: "config_gh_hosts.yml"},
+	} {
+		for shell, argv := range shells() {
+			t.Run(name+"/"+shell, func(t *testing.T) {
+				t.Parallel()
+				vm := providertest.NewShellGuest(t)
+				vm.Shell, vm.Env = argv, tt.env
+				for file, text := range tt.files {
+					file = filepath.Join(vm.Root, "home", file)
+					os.MkdirAll(filepath.Dir(file), 0o700)
+					os.WriteFile(file, []byte(text), 0o600)
 				}
-				if err := g.AgentScan(t.Context(), provider.PostureAgentLogin, tt.secrets); err != nil {
-					t.Errorf("a login of its own needs no placeholder: %v", err)
+				err := New(impatient(vm), vm.WorkDir(), "").AgentScan(t.Context(), provider.PostureAgentLogin, tt.secrets)
+				if (err == nil) != (tt.want == "") || err != nil && (!strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), long)) {
+					t.Errorf("%v, want %q", err, tt.want)
 				}
 			})
 		}
+	}
+	t.Run("late", func(t *testing.T) { // Boat can write a login only after the sandbox is ready
+		t.Parallel()
+		vm := providertest.NewShellGuest(t)
+		late := func(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
+			return execOn(vm)(ctx, `(sleep 1; mkdir "$HOME/.codex"; echo '`+codex+`' > "$HOME/.codex/auth.json") >/dev/null 2>&1 &`+"\n"+script, limit)
+		}
+		if err := New(late, vm.WorkDir(), "").AgentScan(t.Context(), provider.PostureAgentLogin, nil); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// impatient doesn't wait for a login that never comes.
+func impatient(vm *providertest.ShellGuest) ExecFunc {
+	return func(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
+		return execOn(vm)(ctx, strings.Replace(script, "WAIT='"+strconv.Itoa(loginWait)+"'", "WAIT='0'", 1), limit)
 	}
 }
 

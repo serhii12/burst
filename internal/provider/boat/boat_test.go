@@ -40,7 +40,7 @@ func spec(t *testing.T, ttl time.Duration) provider.Spec {
 }
 
 func TestConformance(t *testing.T) {
-	for _, mode := range []string{"signed links", "inbound closed", "links disabled", "fork"} {
+	for _, mode := range []string{"signed links", "inbound closed", "links disabled", "fork", "login", "login fork"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			c := providertest.NewBoat(t)
@@ -50,13 +50,22 @@ func TestConformance(t *testing.T) {
 				if c.DisablePresigned = mode == "links disabled"; c.DisablePresigned { // and the whole way with network rules
 					c.Egress, c.InboundClosed = []string{"registry.npmjs.org", "github.com"}, true
 				}
-				if mode == "fork" {
+				if strings.HasSuffix(mode, "fork") {
 					c.ForkOf = providertest.Template
+				}
+				if strings.HasPrefix(mode, "login") {
+					agents(c)
 				}
 			})
 			p := provider.Provider(a)
-			if mode == "fork" {
-				c.AddTemplate()
+			if strings.HasPrefix(mode, "login") {
+				c.AddAgentEnvironment()
+				c.AddAgentTemplate()
+			}
+			if strings.HasSuffix(mode, "fork") {
+				if mode == "fork" {
+					c.AddTemplate()
+				}
 				c.WipePolls = 2
 				p = provider.Protect(a, []string{providertest.Template})
 			}
@@ -69,7 +78,7 @@ func TestConformance(t *testing.T) {
 			providertest.Conformance(t, providertest.Harness{Provider: p, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes, Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
 			links, signed := len(c.Requests("POST", "-url")), len(c.Requests("", "/signed/"))
 			switch mode {
-			case "signed links", "fork":
+			case "signed links", "fork", "login", "login fork":
 				if links != 4 || signed != 4 {
 					t.Errorf("%d links, %d signed calls for two large files", links, signed)
 				}
@@ -82,7 +91,7 @@ func TestConformance(t *testing.T) {
 					t.Errorf("%d links, %d signed calls", links, signed)
 				}
 			}
-			if mode == "fork" {
+			if strings.HasSuffix(mode, "fork") {
 				if left := c.Alive(); len(left) != 1 || left[0] != providertest.Template || len(c.Requests("POST", "/fork")) != 2 {
 					t.Errorf("left %v after %d forks", left, len(c.Requests("POST", "/fork")))
 				}
@@ -361,7 +370,10 @@ func TestConfigRules(t *testing.T) {
 		func(c *Config) { c.ForkOf, c.From = "bx_abcdef23", "node22" }, func(c *Config) { c.ForkOf = "bx_abcdef2" }, func(c *Config) { c.ForkOf = "bx_abcdef234" },
 		func(c *Config) { c.ForkOf = "bx_abcdef2/" }, func(c *Config) { c.ForkOf = "bx_abc/ef23" }, func(c *Config) { c.ForkOf = "bx_abc?ef23" }, func(c *Config) { c.ForkOf = "bx_abc ef23" },
 		func(c *Config) { c.ForkOf = "bx_abcdef23\n" }, func(c *Config) { c.ForkOf = "../abcdef23" }, func(c *Config) { c.ForkOf = "BX_ABCDEF23" }, func(c *Config) { c.ForkOf = "bx_abcdel10" }, func(c *Config) { c.ForkOf = "abcdef23" },
-		func(c *Config) { c.Egress = []string{"a", ""} }, func(c *Config) { c.Egress = []string{"a", "b", "a"} }} {
+		func(c *Config) { c.Egress = []string{"a", ""} }, func(c *Config) { c.Egress = []string{"a", "b", "a"} },
+		func(c *Config) { c.Environment = "a" }, func(c *Config) { c.AllowGithub = true }, func(c *Config) { c.AllowProviderAgents = "login" }, func(c *Config) { c.AllowProviderAgents, c.Environment = "proxy", "a" },
+		func(c *Config) { c.AllowProviderAgents, c.Environment = "Login", "a" }, func(c *Config) { c.AllowProviderAgents, c.Environment = "login", "a b" },
+		func(c *Config) { c.AllowProviderAgents, c.Environment = "login", strings.Repeat("a", 121) }} {
 		c := good
 		change(&c)
 		if _, err := New(c); err == nil {

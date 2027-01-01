@@ -79,20 +79,82 @@ to=0; ! timeout -k 1 5 true >/dev/null 2>&1 || to=1
 printf 'P1 %s %s %s %s %s %s\n' "$W" "$U" "$(uname -m)" "$free" "$ss" "$to"
 `
 
-const agentScript = `set -u
+// textsProgram prints each text of a JSON file with its path, and nothing for a file that is broken.
+const textsProgram = `{ s = s $0 "\n" }
+END { value(""); space(); if (bad || s != "") exit 1; printf "%s", out }
+function space() { sub(/^[ \t\r\n]+/, "", s) }
+function take(  c) { space(); c = substr(s, 1, 1); s = substr(s, 2); return c }
+function text(  t, rest) {
+  space()
+  if (!match(s, /^"([^"\\\001-\037]|\\[^\001-\037])*"/)) { bad = 1; return "" }
+  rest = t = substr(s, 2, RLENGTH - 2); s = substr(s, RLENGTH + 1)
+  gsub(/\\(["\\bfnrt]|\/|u[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f])/, "", rest)
+  if (rest ~ /\\/) bad = 1
+  return t
+}
+function value(path,  c, key) {
+  space(); c = substr(s, 1, 1)
+  if (c == "\"") { out = out path "=" text() "\n"; return }
+  if (c != "{" && c != "[") {
+    if (match(s, /^(true|false|null|-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][-+]?[0-9]+)?)/)) s = substr(s, RLENGTH + 1)
+    else bad = 1
+    return
+  }
+  take(); space()
+  if (substr(s, 1, 1) == (c == "{" ? "}" : "]")) { take(); return }
+  while (!bad) {
+    key = ""
+    if (c == "{") { key = text(); gsub(/[^A-Za-z0-9_]/, "?", key); if (take() != ":") bad = 1 }
+    if (!bad) value(path "/" key)
+    key = take()
+    if (key == (c == "{" ? "}" : "]")) return
+    if (key != ",") bad = 1
+  }
+}`
+
+const agentScript = "# shellcheck disable=SC2016\nTEXTS='" + textsProgram + "'\n" + `set -u
 taint() { printf 'TAINT %s\n' "$1"; exit 0; }
 holds() { # a file that is there and can't be read counts as a hit
   [ -e "$1" ] || return 1
   [ -f "$1" ] && [ -r "$1" ] || return 0
   tr -d ' \t\r' < "$1" | grep -Eq "$2"
 }
-cloud='(gh[opusr]|npm|boat|bxdm?|dtn|fm2)_[A-Za-z0-9]{16}|github_pat_|glpat-|xox[a-z]-|A[KS]IA[A-Z0-9]{12}|tskey-'
+proves() { # a file that is no valid JSON proves no login
+  [ -f "$1" ] && [ -r "$1" ] && [ "$(wc -c < "$1" | tr -d ' ')" -le 65536 ] || return 1
+  LC_ALL=C awk "$TEXTS" "$1" 2>/dev/null | LC_ALL=C grep -Eq "^$2\$"
+}
+is() { printf %s "$1" | tr '\n' ' ' | LC_ALL=C grep -Eq "^($2)\$"; }
+cloud='(npm|boat|bxdm?|dtn|fm2)_[A-Za-z0-9]{16}|glpat-|xox[a-z]-|A[KS]IA[A-Z0-9]{12}|tskey-'
 model='sk-ant-(oat|ort|api|sid)|sk-proj-'
+paid='sk-ant-(api|admin)|sk-proj-|sk-svcacct-|sk-admin-|sk-kimi-|(^|[^A-Za-z0-9])sk-[A-Za-z0-9]{20}'
+claude='sk-ant-oat[0-9]*-[A-Za-z0-9_-]{20,}'
+jwt='e[wy][A-Za-z0-9_-]{8,}[.][A-Za-z0-9_-]{8,}[.][A-Za-z0-9_-]{8,}'
+kimi='[A-Za-z0-9._~+/=-]{20,}'
+hosts=.config/gh/hosts.yml
+case "$MODE $SECRETS " in
+  agent_login*' GH_TOKEN '*) hosts= ;;
+  *) cloud="$cloud|gh[opusr]_[A-Za-z0-9]{16}|github_pat_" ;;
+esac
 h2=
 [ -z "$U" ] || eval "h2=~$U"
+logged_in() { # as the job user, whose home may differ from the one of this shell
+  ! is "${CLAUDE_CODE_OAUTH_TOKEN-}" "$claude" || return 0
+  ! is "${KIMI_CODE_ACCESS_TOKEN-}" "$kimi" || return 0
+  me=${h2:-${HOME:-/nonexistent}}
+  ! proves "$me/.claude/.credentials.json" "/claudeAiOauth/accessToken=$claude" || return 0
+  ! proves "$me/.codex/auth.json" "/tokens/(access_token=$jwt|refresh_token=rt_[A-Za-z0-9._-]{20,})" || return 0
+  for f in "$me"/.kimi-code/credentials/*; do
+    ! proves "$f" "/access_token=$kimi" || return 0
+  done
+  return 1
+}
+if [ "$MODE" = agent_login ]; then # Boat writes some logins only soon after the start
+  i=0
+  until logged_in || [ "$i" -ge "$WAIT" ]; do i=$((i+1)); sleep 1; done
+fi
 for h in "${HOME:-/nonexistent}" "$h2"; do
   [ -n "$h" ] || continue
-  for f in .config/gh/hosts.yml .pypirc .cargo/credentials .cargo/credentials.toml .terraform.d/credentials.tfrc.json \
+  for f in $hosts .pypirc .cargo/credentials .cargo/credentials.toml .terraform.d/credentials.tfrc.json \
     .config/gcloud/credentials.db .config/gcloud/access_tokens.db .config/gcloud/application_default_credentials.json \
     .azure/msal_token_cache.json .azure/accessTokens.json .local/share/tailscale/tailscaled.state; do
     [ ! -s "$h/$f" ] || taint "$f"
@@ -100,6 +162,14 @@ for h in "${HOME:-/nonexistent}" "$h2"; do
   ! holds "$h/.npmrc" '_auth|_password' || taint .npmrc
   ! holds "$h/.docker/config.json" '"auth":"[^"]|"identitytoken":"[^"]|"credsStore":"[^"]' || taint .docker/config.json
   ! holds "$h/.kube/config" '^(-)?(token|password|client-key|client-key-data|exec|auth-provider):' || taint .kube/config
+  if [ "$MODE" = agent_login ]; then # Claude Code and Codex take a paid key before a subscription
+    for f in .claude/.credentials.json .claude/settings.json .claude.json .codex/auth.json; do
+      ! holds "$h/$f" "$paid|\"(OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|primaryApiKey)\":\"[^\"]" || taint raw_api_key
+    done
+    for f in "$h/.claude/.credentials.json" "$h/.codex/auth.json" "$h"/.kimi-code/credentials/*; do
+      [ -d "$f" ] || ! holds "$f" "$paid|\"sk-([^a]|a[^n])" || taint raw_api_key
+    done
+  fi
   [ "$MODE" = agent_proxy ] || continue
   for f in .claude/.credentials.json .codex/auth.json; do
     ! holds "$h/$f" "$model|\"refresh_?[Tt]oken\":\"[^\"]" || taint raw_agent_secret
@@ -108,13 +178,19 @@ done
 [ ! -s /var/lib/tailscale/tailscaled.state ] || taint tailscaled.state
 ! env | grep -Eq "(^|[^A-Za-z0-9])($cloud)" || taint cloud_token_in_env
 [ "$MODE" != agent_proxy ] || ! env | grep -Eq "(^|[^A-Za-z0-9])($model)" || taint raw_agent_secret
+if [ "$MODE" = agent_login ]; then
+  [ -z "${ANTHROPIC_API_KEY-}${ANTHROPIC_AUTH_TOKEN-}${OPENAI_API_KEY-}${CODEX_API_KEY-}${MOONSHOT_API_KEY-}${KIMI_API_KEY-}" ] || taint raw_api_key
+  case ${KIMI_CODE_ACCESS_TOKEN-} in sk-*) taint raw_api_key ;; esac
+  ! env | grep -Eq "(^|[^A-Za-z0-9])($paid)" || taint raw_api_key
+fi
 # No raw key is no proof of a login. Only the placeholder of the proxy in a credential is one. Its
 # value must be one that FileHoldsToken finds in a patch too, whatever the locale says of a letter.
 missing() { printf 'P0 agent_auth_missing\n'; exit 0; }
+[ "$MODE" != agent_login ] || logged_in || missing
 if [ "$MODE" = agent_proxy ]; then
   [ -n "$SECRETS" ] || env | LC_ALL=C grep -Eq '^[A-Za-z_][A-Za-z0-9_]*_(KEY|TOKEN|SECRET)=bxds_[A-Za-z0-9_-]{8}' || missing
   for s in $SECRETS; do # read by its name, because a line of env can be a part of another value
-    eval "v=\${$s-}"
+    v=; eval "v=\${$s-}"
     case $v in bxds_*[!A-Za-z0-9_-]*) missing ;; bxds_????????*) ;; *) missing ;; esac
   done
 fi

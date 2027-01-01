@@ -8,6 +8,8 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -21,16 +23,74 @@ const AsciiToken = "opens-the-ports-of-a-fake"
 
 const Template = "bx_tmpabcde"
 
+const AgentEnvironment = "burst-agents"
+
+// AgentToken is what Boat puts into a sandbox for Claude Code.
+const AgentToken = "sk-ant-" + "oat01-synthetic0synthetic1synthetic2"
+
 // AddTemplate puts a stopped sandbox into the account that holds what no fork may get.
 func (c *Cloud) AddTemplate() {
+	c.addTemplate(&simVM{body: node{"name": "golden", "env": node{"TEMPLATE_VAR": "x"}}, closed: true, env: c.Environments[0]})
+}
+
+// AddAgentTemplate puts a stopped sandbox into the account that was made for agent logins.
+func (c *Cloud) AddAgentTemplate() {
+	c.addTemplate(&simVM{body: node{"name": "golden"}, env: c.Environments[1]})
+}
+
+func (c *Cloud) addTemplate(vm *simVM) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.vms[Template] = &simVM{id: Template, state: "archived", labels: node{"probe.role": "template"}, body: node{"name": "golden", "env": node{"TEMPLATE_VAR": "x"}},
-		guest: NewShellGuest(c.T), born: time.Now().UTC().Truncate(time.Second)}
+	vm.id, vm.state, vm.labels, vm.guest, vm.born = Template, "archived", node{"probe.role": "template"}, NewShellGuest(c.T), time.Now().UTC().Truncate(time.Second)
+	c.vms[Template] = vm
+}
+
+// AddAgentEnvironment adds one that gives a sandbox the logins of the agents and nothing else.
+func (c *Cloud) AddAgentEnvironment() {
+	c.Environments = append(c.Environments, environment(AgentEnvironment, 3, false))
+}
+
+func environment(name string, version int, all bool) node {
+	id := func(n int) string { return fmt.Sprintf("8f1c2d3e-0000-4000-8000-%012d", n) }
+	flags := node{"passGithub": all, "passSecrets": all, "passSandboxCredentials": all, "passAgentsCredentials": true}
+	out := node{"id": id(version), "name": name, "isDefault": all, "latestVersionId": id(version + 100), "latestVersionNumber": version, "safeForThirdParties": false, "safetyAnsweredAt": nil,
+		"credentialProfileId": nil, "proxyAiCredentials": false, "network": nil, "access": node{"restricted": false, "members": []string{}}, "effective": maps.Clone(flags), "envContents": "", "secretFiles": []node{},
+		"selectedRepositories": []node{}, "versions": []node{{"id": id(version + 100), "versionNumber": version, "sandboxCount": 0, "createdAt": "2026-12-31T21:22:47.051Z"}}}
+	maps.Copy(out, flags)
+	return out
+}
+
+// settle gives a new sandbox what its environment says. It runs before anybody can see the sandbox.
+func (vm *simVM) settle(t testing.TB, files map[string]string) {
+	vm.guest.Env = []string{"ASCII_TOKEN=" + AsciiToken}
+	if vm.closed = vm.closed || vm.body["noEnv"] == true; vm.closed {
+		return
+	}
+	put := func(file, text string) {
+		file = filepath.Join(vm.guest.home(), file)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Error(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	passes := obj(vm.env["effective"])
+	if passes["passAgentsCredentials"] == true {
+		for file, text := range files {
+			put(file, text)
+		}
+		vm.guest.Env = append(vm.guest.Env, "CLAUDE_CODE_OAUTH_TOKEN="+AgentToken)
+	}
+	if passes["passGithub"] == true {
+		put(".config/gh/hosts.yml", "github.com:\n    user: x\n")
+		vm.guest.Env = append(vm.guest.Env, "GH_TOKEN=gho_"+strings.Repeat("aB3x", 9))
+	}
 }
 
 func NewBoat(t testing.TB) *Cloud {
 	c := newCloud(t, "boat", "/api/v1", true)
+	c.Environments = []map[string]any{environment("base", 1, true)}
 	mux := http.NewServeMux()
 	fail := func(w http.ResponseWriter, r *http.Request, status int, code string) {
 		c.reply(w, r, status, BoatError(status, code))
@@ -51,7 +111,7 @@ func NewBoat(t testing.TB) *Cloud {
 				state = "provisioning"
 			}
 		}
-		out := node{"id": vm.id, "state": state, "labels": vm.labels, "createdAt": stamp(vm.born), "archiveAfter": nil, "holdsCreatorLogins": c.HoldsLogins, "health": "ok", "hydrated": false, "name": vm.body["name"]}
+		out := node{"id": vm.id, "state": state, "labels": vm.labels, "createdAt": stamp(vm.born), "archiveAfter": nil, "environment": vm.env["name"], "environmentVersion": vm.env["latestVersionNumber"], "holdsCreatorLogins": c.HoldsLogins || !vm.closed, "health": "ok", "hydrated": false, "name": vm.body["name"]}
 		if state == "degraded" {
 			out["state"], out["health"] = "ready", "degraded"
 		}
@@ -65,9 +125,11 @@ func NewBoat(t testing.TB) *Cloud {
 		off := vm.body["snapshots"] == false
 		out["snapshots"], out["snapshotAvailable"], out["desktopAvailable"] = !off, state == "archived" && !off, false
 		out["wipePendingUntilRestart"] = false
+		if secs, _ := vm.body["ttlSeconds"].(float64); vm.fork || !vm.closed && secs > 0 {
+			out["archiveAfter"] = stamp(vm.born.Add(time.Duration(secs) * time.Second))
+		}
 		if vm.fork {
-			secs, _ := vm.body["ttlSeconds"].(float64)
-			out["archiveAfter"], out["wipePendingUntilRestart"] = stamp(vm.born.Add(time.Duration(secs)*time.Second)), c.wiping(vm, false)
+			out["wipePendingUntilRestart"] = c.wiping(vm, false)
 		}
 		return out
 	}
@@ -100,10 +162,40 @@ func NewBoat(t testing.TB) *Cloud {
 		maps.Copy(out, c.Retention)
 		c.reply(w, r, 200, out)
 	})
-	token := func(vm *simVM) { vm.guest.Env = []string{"ASCII_TOKEN=" + AsciiToken} }
+	mux.HandleFunc("GET /api/v1/environments", func(w http.ResponseWriter, r *http.Request) {
+		if org := r.Header.Get("X-Boat-Org"); r.URL.Query().Get("org") != org {
+			t.Errorf("boat: environments of %q, want those of %q", r.URL.Query().Get("org"), org) // this route ignores the header
+		}
+		c.mu.Lock()
+		rows := slices.Clone(c.Environments)
+		c.mu.Unlock()
+		c.reply(w, r, 200, node{"ok": true, "type": "environments.list", "environments": rows})
+	})
+	environmentOf := func(body []byte, usual node) (node, bool) {
+		var q struct{ Environment string }
+		json.Unmarshal(body, &q)
+		if q.Environment == "" {
+			return usual, true
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		i := slices.IndexFunc(c.Environments, func(e node) bool { return e["name"] == q.Environment })
+		if i < 0 {
+			return nil, false
+		}
+		return maps.Clone(c.Environments[i]), true // later edits make a new version
+	}
 	mux.HandleFunc("POST /api/v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		vm := c.create(r.Header.Get("Idempotency-Key"), id, "labels", "/home/user/burst", body, token)
+		env, ok := environmentOf(body, maps.Clone(c.Environments[0]))
+		if !ok {
+			fail(w, r, 400, "unknown_environment")
+			return
+		}
+		vm := c.create(r.Header.Get("Idempotency-Key"), id, "labels", "/home/user/burst", body, func(vm *simVM) {
+			vm.env = env
+			vm.settle(t, c.AgentFiles)
+		})
 		c.reply(w, r, 202, node{"ok": true, "type": "sandbox.created", "status": "provisioning", "ttlSeconds": 1, "sandbox": drift(show(vm, false))})
 	})
 	mux.HandleFunc("POST /api/v1/sandboxes/{id}/fork", func(w http.ResponseWriter, r *http.Request) {
@@ -113,9 +205,14 @@ func NewBoat(t testing.TB) *Cloud {
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
+		env, ok := environmentOf(body, src.env)
+		if !ok {
+			fail(w, r, 400, "unknown_environment")
+			return
+		}
 		vm := c.create(r.Header.Get("Idempotency-Key"), id, "labels", "/home/user/burst", body, func(vm *simVM) {
-			token(vm)
-			vm.fork = true
+			vm.fork, vm.closed, vm.env = true, src.closed, env
+			vm.settle(t, c.AgentFiles)
 			for _, k := range []string{"env", "network"} { // what a request leaves out comes from the source
 				if _, sent := vm.body[k]; !sent && src.body[k] != nil {
 					vm.body[k] = src.body[k]
@@ -154,6 +251,9 @@ func NewBoat(t testing.TB) *Cloud {
 		}
 		if include := strings.Split(r.URL.Query().Get("include"), ","); slices.Contains(include, "variables") {
 			view["variables"] = slices.AppendSeq([]string{}, maps.Keys(obj(vm.body["env"])))
+		}
+		if include := strings.Split(r.URL.Query().Get("include"), ","); slices.Contains(include, "environmentId") {
+			view["environmentId"] = vm.env["id"]
 		}
 		c.reply(w, r, 200, node{"ok": true, "type": "sandbox.info", "sandbox": drift(view)})
 	})

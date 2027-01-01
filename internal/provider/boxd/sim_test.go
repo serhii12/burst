@@ -69,6 +69,7 @@ type cluster struct {
 	headRefusal bool                               // refusals come in the headers alone
 	vars        map[string][]node                  // by org and kind, such as "/env"
 	member      bool                               // the key is not the one of an admin
+	open        bool                               // the web address of a machine asks nobody to sign in
 	change      func(machine node)                 // edits each machine that a reply shows
 	over        map[string]func(r request) *answer // takes the place of a call, unless it gives nil
 
@@ -342,6 +343,11 @@ func (c *cluster) answer(ctx context.Context, r request) *answer {
 		return c.good("GetOrgMachineDefaultsResponse", node{"vcpu": 2, "memory_bytes": 8 << 30, "ceiling_vcpu": 4, "ceiling_memory_bytes": 16 << 30})
 	case "GetOrgMachineLimit":
 		return c.good("GetOrgMachineLimitResponse", node{"org_id": testOrg, "org_name": "Burst", "max_vms": 10, "vm_count": len(c.vms)})
+	case "GetOrgProxyAuthDefault":
+		if text("org_id") != testOrg {
+			c.t.Errorf("asked about the proxies of %q", text("org_id")) // without an ID boxd answers for the home org
+		}
+		return c.good("GetOrgProxyAuthDefaultResponse", node{"enabled": !c.open})
 	case "CreateVm":
 		return c.create(region, r.in)
 	case "ListVms":

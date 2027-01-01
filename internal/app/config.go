@@ -122,6 +122,18 @@ func (t *templateID) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// The same holds for an empty one of these, which makes a strict profile.
+type choice string
+
+func (c *choice) UnmarshalJSON(b []byte) error {
+	var s *string
+	if json.Unmarshal(b, &s) != nil || s == nil || *s == "" {
+		return errors.New("allow_provider_agents and environment must be a text, or be left out")
+	}
+	*c = choice(*s)
+	return nil
+}
+
 type profileConfig struct {
 	Account        string          `json:"account"`
 	MaxLive        int             `json:"max_live"`

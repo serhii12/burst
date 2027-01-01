@@ -241,6 +241,8 @@ func (b *smallBoxd) RoundTrip(r *http.Request) (*http.Response, error) {
 		reply = good(protoNumber(4, 8) + protoNumber(5, 32<<30))
 	case call == "GetOrgMachineLimit":
 		reply = good(protoNumber(3, 10) + protoNumber(4, uint64(len(b.rows))))
+	case call == "GetOrgProxyAuthDefault":
+		reply = good(protoNumber(1, 1))
 	case call == "ListVms":
 		rows := ""
 		for _, k := range slices.Sorted(maps.Keys(b.rows)) {

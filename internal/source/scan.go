@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -19,10 +21,12 @@ import (
 )
 
 const (
-	rulesetVersion = "6"
+	rulesetVersion = "7"
 	ownKeyRule     = "own_provider_key"
 	windowSize     = 1 << 20
 	minOverlap     = 256
+	lookBack       = 64
+	maxJWTHeader   = longestLine*4/3 + 1 // base64 of 64 KiB
 	sniffBytes     = 8000
 	maxFindings    = 50
 	maxCacheBytes  = 32 << 20
@@ -103,6 +107,7 @@ type scanner struct {
 	own     [][]byte
 	allow   []allowRule
 	overlap int
+	login   bool // also looks for a JWT, and for most tokens in the middle of a word
 	buf     []byte
 	hits    []hit
 	found   []Finding
@@ -133,10 +138,9 @@ func newScanner(own []fsx.Secret, allow []string) *scanner {
 
 func (s *scanner) scan(path string, r io.Reader) (int, error) {
 	if s.buf == nil {
-		s.buf = make([]byte, windowSize+s.overlap)
+		s.buf = make([]byte, lookBack+windowSize+s.overlap)
 	}
-	hits, have, line := 0, 0, 1
-	prev := byte('\n')
+	hits, have, from, line := 0, 0, 0, 1
 	text, first := true, true
 	for {
 		n, err := io.ReadFull(r, s.buf[have:])
@@ -150,15 +154,15 @@ func (s *scanner) scan(path string, r io.Reader) (int, error) {
 			text = bytes.IndexByte(win[:min(have, sniffBytes)], 0) < 0
 			first = false
 		}
-		// Each position is judged once, with overlap bytes after it. The rest of
-		// the window moves to the front of the next one.
+		// Each position is judged once, with overlap bytes after it and lookBack before it. The rest
+		// of the window moves to the front of the next one.
 		judge := have
 		if !end {
 			judge = have - s.overlap
 		}
-		s.window(win, judge, prev, text)
+		s.window(win, from, judge, text)
 		hits += len(s.hits)
-		counted := 0
+		counted := from
 		for _, h := range s.hits {
 			line += bytes.Count(win[counted:h.at], []byte{'\n'})
 			counted = h.at
@@ -168,16 +172,16 @@ func (s *scanner) scan(path string, r io.Reader) (int, error) {
 			return hits, nil
 		}
 		line += bytes.Count(win[counted:judge], []byte{'\n'})
-		prev = win[judge-1]
-		have = copy(s.buf, win[judge:])
+		from = min(judge, lookBack)
+		have = copy(s.buf, win[judge-from:])
 	}
 }
 
-func (s *scanner) window(win []byte, judge int, prev byte, text bool) {
+func (s *scanner) window(win []byte, start, judge int, text bool) {
 	s.hits = s.hits[:0]
 	defer func() { slices.SortStableFunc(s.hits, func(a, b hit) int { return a.at - b.at }) }()
 	each := func(needle []byte, check func(at int) bool, id string) {
-		for from := 0; ; {
+		for from := start; ; {
 			i := bytes.Index(win[from:], needle)
 			if i < 0 || from+i >= judge {
 				return
@@ -194,14 +198,8 @@ func (s *scanner) window(win []byte, judge int, prev byte, text bool) {
 	if !text {
 		return
 	}
-	before := func(at int) byte {
-		if at > 0 {
-			return win[at-1]
-		}
-		return prev
-	}
-	each([]byte(portToken), func(at int) bool {
-		return before(at) != '_' && assigned(win[at+len(portToken):])
+	each([]byte(portName), func(at int) bool {
+		return (at == 0 || win[at-1] != '_') && assigned(win[at+len(portName):])
 	}, portTokenRule)
 	if len(s.rules) == 0 {
 		return
@@ -215,9 +213,118 @@ func (s *scanner) window(win []byte, judge int, prev byte, text bool) {
 	}, "private_key")
 	for _, ru := range s.rules {
 		each([]byte(ru.prefix), func(at int) bool {
-			return !wordByte(before(at)) && ru.match(win[at+len(ru.prefix):])
+			return (s.login && !ru.mixed || begins(win[:at])) && ru.match(win[at+len(ru.prefix):])
 		}, ru.id)
 	}
+	if !s.login {
+		return
+	}
+	for dot := start; ; dot++ {
+		i := bytes.IndexByte(win[dot:], '.')
+		if i < 0 {
+			return
+		}
+		dot += i
+		if at, ok := signed(win, dot); ok && at >= start && at < judge {
+			s.hits = append(s.hits, hit{at, "agent_login"})
+		}
+	}
+}
+
+// begins reports that a word can start after text. The last letter of a color code or of an escape such as
+// \n belongs to no word.
+func begins(text []byte) bool {
+	text = text[max(0, len(text)-lookBack):]
+	n := len(text)
+	if n == 0 || !wordByte(text[n-1]) {
+		return true
+	}
+	hex := func(intro string, digits int) bool {
+		at := n - digits
+		return at > 0 && bytes.HasSuffix(text[:at], []byte(intro)) && len(bytes.Trim(text[at:], "0123456789abcdefABCDEF")) == 0
+	}
+	if n > 1 && text[n-2] == '\\' && strings.IndexByte("abefnrtv0", text[n-1]) >= 0 || hex(`\u`, 4) || hex(`\x`, 2) || hex(`\0`, 2) || hex("%", 2) {
+		return true
+	}
+	i := n - 1
+	for i > 0 && text[i-1] >= 0x20 && text[i-1] <= 0x3f {
+		i--
+	}
+	if i > 0 && text[i-1] == '[' {
+		i--
+	}
+	for _, escape := range []string{"\x1b", `\u001b`, `\x1b`, `\033`, `\e`} {
+		if at := i - len(escape); at >= 0 && strings.EqualFold(string(text[at:i]), escape) {
+			return true
+		}
+	}
+	return false
+}
+
+// signed finds the JWT whose header ends at dot by what the header says, because the keys in it can have any
+// order. A job can write many long headers, so no byte of one may be read more than a few times.
+func signed(win []byte, dot int) (at int, ok bool) {
+	rest := win[dot+1:]
+	n := segment(rest) // the end of a payload can be far away
+	if n == 0 || n < minOverlap && (n == len(rest) || rest[n] != '.' || segment(rest[n+1:]) == 0) {
+		return 0, false
+	}
+	from := dot
+	for from > 0 && dot-from < maxJWTHeader && (win[from-1] == '-' || wordByte(win[from-1])) {
+		from--
+	}
+	raw := make([]byte, base64.RawURLEncoding.DecodedLen(dot-from))
+	for at := from; at < min(from+4, dot); at++ { // a word can stand right before the token
+		n, err := base64.RawURLEncoding.Decode(raw, win[at:dot])
+		if err != nil {
+			continue
+		}
+		brace := opening(raw[:n])
+		if brace < 0 || brace%3 != 0 {
+			continue
+		}
+		var header map[string]json.RawMessage
+		if json.Unmarshal(raw[brace:n], &header) == nil && (header["alg"] != nil || header["typ"] != nil) {
+			return at + brace/3*4, true
+		}
+	}
+	return 0, false
+}
+
+// opening finds the brace that the last one closes. From the end there is only one, but from the start each
+// brace could be it.
+func opening(raw []byte) int {
+	raw = bytes.TrimRight(raw, " \t\r\n")
+	if !bytes.HasSuffix(raw, []byte{'}'}) {
+		return -1
+	}
+	depth, quoted := 0, false
+	for i := len(raw) - 1; i >= 0; i-- {
+		switch c := raw[i]; {
+		case c == '"':
+			if escapes := i - len(bytes.TrimRight(raw[:i], `\`)); escapes%2 == 0 {
+				quoted = !quoted
+			}
+		case quoted:
+		case c == '}' || c == ']':
+			depth++
+		case c == '{' || c == '[':
+			if depth--; depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func segment(rest []byte) int {
+	rest = rest[:min(len(rest), minOverlap)]
+	for i, c := range rest {
+		if c != '-' && !wordByte(c) {
+			return i
+		}
+	}
+	return len(rest)
 }
 
 func (ru rule) match(rest []byte) bool {
@@ -263,10 +370,31 @@ func (s *scanner) result() error {
 }
 
 func FileHoldsToken(ctx context.Context, name string) (string, bool, error) {
+	return agentScanner().file(ctx, name)
+}
+
+func agentScanner() *scanner {
 	s := newScanner(nil, nil)
 	// Only here: a tree may name a placeholder, but what an agent sends home must not.
 	s.rules = append(s.rules, rule{id: "proxy_placeholder", prefix: "bxds_", min: 8, extra: "_-"})
-	return s.file(ctx, name)
+	return s
+}
+
+// FileHoldsLogin also knows the tokens of a subscription, which look like nothing else. A token in a test of
+// some tree can have the first form too, but hardly this long.
+func FileHoldsLogin(ctx context.Context, name string) (string, bool, error) {
+	return loginScanner().file(ctx, name)
+}
+
+func loginScanner() *scanner {
+	s := agentScanner()
+	s.login, s.overlap = true, maxJWTHeader+2*minOverlap+2
+	s.rules = append(s.rules,
+		rule{id: "agent_login", prefix: "eyJhbGciOi", min: 200, extra: "_-."},
+		rule{id: "agent_login", prefix: "rt_", min: 40, extra: "_-.", mixed: true},
+		rule{id: "github_token", prefix: "ghu_", min: 36},
+		rule{id: "github_token", prefix: "ghr_", min: 36})
+	return s
 }
 
 // FileHoldsPortToken looks for the one token that a sandbox without any login still has.
@@ -288,7 +416,7 @@ func (s *scanner) file(ctx context.Context, name string) (string, bool, error) {
 
 func HoldsToken(text string, own []fsx.Secret) (string, bool) {
 	s := newScanner(own, nil)
-	s.window([]byte(text), len(text), '\n', true)
+	s.window([]byte(text), 0, len(text), true)
 	if len(s.hits) == 0 {
 		return "", false
 	}

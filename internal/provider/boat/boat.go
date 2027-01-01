@@ -56,12 +56,18 @@ type Config struct {
 	DisablePresigned bool
 	MaxSourceBytes   int64
 	Size             provider.Size
+
+	AllowProviderAgents string
+	Environment         string
+	AllowGithub         bool
 }
 
 type Adapter struct {
 	c    Config
 	http *httpx.Client
 	seq  atomic.Int64
+
+	approved approvals
 }
 
 var _ provider.Provider = (*Adapter)(nil)
@@ -87,6 +93,9 @@ func New(c Config) (*Adapter, error) {
 	}
 	if c.ForkOf != "" && c.From != "" {
 		return nil, errors.New("boat: set either from or fork_of")
+	}
+	if err := checkAgents(c); err != nil {
+		return nil, err
 	}
 	if c.Endpoint == "" {
 		c.Endpoint = endpoint
@@ -124,10 +133,17 @@ func machineType(s provider.Size) (string, bool) {
 }
 
 func (a *Adapter) Traits() provider.Traits {
-	return provider.Traits{
+	t := provider.Traits{
 		Provider: name, Account: a.c.Account, MaxTTL: 24 * time.Hour,
 		Backstop: provider.BackstopHardStop, MaxSourceBytes: a.c.MaxSourceBytes,
 	}
+	if a.login() {
+		t.Posture = provider.PostureAgentLogin
+		if a.c.AllowGithub {
+			t.Secrets = []string{provider.SecretGitHub}
+		}
+	}
+	return t
 }
 
 // errorField reads both forms of "error": an object with a code and details, and
@@ -296,8 +312,13 @@ type limits struct {
 	} `json:"features"`
 }
 
-func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
-	info := provider.AccountInfo{Account: a.c.Account}
+func (a *Adapter) Preflight(ctx context.Context) (info provider.AccountInfo, err error) {
+	defer func() {
+		if err != nil {
+			a.approved.clear() // a good look at the environment must not outlive a later fault
+		}
+	}()
+	info.Account = a.c.Account
 	l, err := call[limits](ctx, a, "preflight", httpx.Req{Method: "GET", Path: "/limits", Query: url.Values{"include": {"features"}}, Replay: true}, "limits.info")
 	if err != nil {
 		return info, err
@@ -326,11 +347,18 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	if err := a.entitled(l, info.Features); err != nil {
 		return info, err
 	}
-	if a.c.ForkOf != "" {
-		if info.Warnings, err = a.template(ctx); err != nil {
+	if a.login() {
+		if _, err := a.vetEnvironment(ctx, "preflight"); err != nil {
 			return info, err
 		}
-		info.Warnings = append(info.Warnings, a.retention(ctx)...)
+		info.Warnings = a.loginWarnings()
+	}
+	if a.c.ForkOf != "" {
+		about, err := a.template(ctx)
+		if err != nil {
+			return info, err
+		}
+		info.Warnings = slices.Concat(info.Warnings, about, a.retention(ctx))
 	}
 	return info, startable(l)
 }
@@ -394,10 +422,18 @@ func (a *Adapter) template(ctx context.Context) (warnings []string, err error) {
 			return refuse("template_network", "a fork takes over the network rules of the template, so set rules in the profile or open the template")
 		}
 	}
-	if names, ok := entries(fields["variables"]); !ok || len(names) > 0 {
+	names, known := entries(fields["variables"])
+	protected := string(fields["holdsCreatorLogins"]) == "false"
+	switch varied := !known || len(names) > 0; {
+	case varied && a.login():
+		return refuse("template_variables", "the template has variables of its own, make a new one without them")
+	case varied:
 		warnings = append(warnings, "the template has variables, which no fork gets")
 	}
-	if string(fields["holdsCreatorLogins"]) != "false" {
+	switch {
+	case a.login() && protected: // Boat never gives a login to a fork of a sandbox from --no-env
+		warnings = append(warnings, "the template holds no login, and if it was made with --no-env no fork ever gets one, make a new one with: boat new --environment "+a.c.Environment)
+	case !a.login() && !protected:
 		warnings = append(warnings, "the template can hold your personal logins, make a new one with: boat new --no-env")
 	}
 	raw, _ := text(fields["dataExpiresAt"])
@@ -600,7 +636,7 @@ func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) 
 			return false, unproven
 		}
 	}
-	if want == nil { // only a fork comes here, and it takes over what its template has
+	if want == nil { // such a sandbox takes over what its template or its environment has
 		if mode != "open" || len(allow) > 0 || inbound == "boat-only" {
 			return false, "network_inherited"
 		}
@@ -623,31 +659,33 @@ func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) 
 
 // The isolation flags have no omitempty: without them the sandbox gets the secrets of the owner.
 type createRequest struct {
-	Name       string            `json:"name"`
-	Type       string            `json:"type"`
-	Labels     map[string]string `json:"labels"`
-	NoEnv      bool              `json:"noEnv"`
-	Snapshots  bool              `json:"snapshots"`
-	Monitoring bool              `json:"monitoring"`
-	FailFast   bool              `json:"failFast"`
-	TTLSeconds int64             `json:"ttlSeconds"`
-	From       string            `json:"from,omitempty"`
-	KeepFiles  *bool             `json:"keepFiles,omitempty"`
-	Network    *network          `json:"network,omitempty"`
+	Name        string            `json:"name"`
+	Type        string            `json:"type"`
+	Labels      map[string]string `json:"labels"`
+	NoEnv       bool              `json:"noEnv"`
+	Environment string            `json:"environment,omitempty"`
+	Snapshots   bool              `json:"snapshots"`
+	Monitoring  bool              `json:"monitoring"`
+	FailFast    bool              `json:"failFast"`
+	TTLSeconds  int64             `json:"ttlSeconds"`
+	From        string            `json:"from,omitempty"`
+	KeepFiles   *bool             `json:"keepFiles,omitempty"`
+	Network     *network          `json:"network,omitempty"`
 }
 
 // Boat refuses name, snapshots and count here. Env is always sent and always empty, because without
 // it a fork takes over the variables of its template.
 type forkRequest struct {
-	Type       string            `json:"type"`
-	Labels     map[string]string `json:"labels"`
-	NoEnv      bool              `json:"noEnv"`
-	KeepFiles  bool              `json:"keepFiles"`
-	Env        struct{}          `json:"env"`
-	Monitoring bool              `json:"monitoring"`
-	FailFast   bool              `json:"failFast"`
-	TTLSeconds int64             `json:"ttlSeconds"`
-	Network    *network          `json:"network,omitempty"`
+	Type        string            `json:"type"`
+	Labels      map[string]string `json:"labels"`
+	NoEnv       bool              `json:"noEnv"`
+	Environment string            `json:"environment,omitempty"`
+	KeepFiles   bool              `json:"keepFiles"`
+	Env         struct{}          `json:"env"`
+	Monitoring  bool              `json:"monitoring"`
+	FailFast    bool              `json:"failFast"`
+	TTLSeconds  int64             `json:"ttlSeconds"`
+	Network     *network          `json:"network,omitempty"`
 }
 
 type forked struct {
@@ -722,9 +760,11 @@ func refuse(obs provider.Observation, code, why string) (provider.Observation, e
 	return obs, &provider.Fault{Kind: provider.FaultIsolation, Effect: provider.EffectAccepted, Provider: name, Op: "inspect", Code: code, Err: errors.New(why)}
 }
 
-func withoutLogins(obs provider.Observation, fields map[string]json.RawMessage) (provider.Observation, error) {
+// With agent logins the flag says nothing about the other credentials. The environment and the scan in
+// the guest do.
+func (a *Adapter) loginsFit(obs provider.Observation, fields map[string]json.RawMessage) (provider.Observation, error) {
 	switch raw := string(fields["holdsCreatorLogins"]); {
-	case obs.Phase != provider.PhaseReady || raw == "false":
+	case obs.Phase != provider.PhaseReady || raw == "false" || raw == "true" && a.login():
 		return obs, nil
 	case raw == "true":
 		return refuse(obs, "holds_creator_logins", "the sandbox holds your personal logins")
@@ -748,13 +788,13 @@ func inherited(s sandbox, o provider.Owner, fields map[string]json.RawMessage) (
 	names, ok := entries(fields["variables"])
 	switch {
 	case !ok:
-		return "isolation_unproven", "the cloud doesn't say which variables the fork has"
+		return "isolation_unproven", "the cloud doesn't say which variables the sandbox has"
 	case len(names) > 0:
-		return "inherited_variables", "the fork has variables that burst didn't set"
+		return "inherited_variables", "the sandbox has variables that burst didn't set"
 	case !maps.Equal(s.Labels, o.Labels()):
-		return "inherited_labels", "the fork has labels that burst didn't set"
+		return "inherited_labels", "the sandbox has labels that burst didn't set"
 	case s.ArchiveAfter.at.Before(o.Expires) || s.ArchiveAfter.at.After(o.Expires.Add(cutoffWindow)):
-		return "no_cutoff", "the cloud doesn't stop the fork soon after its expiry"
+		return "no_cutoff", "the cloud doesn't stop the sandbox soon after its expiry"
 	}
 	return "", ""
 }
@@ -775,11 +815,18 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	}
 	ttl := provider.CeilSeconds(s.TTL+ttlMargin, 1, 2592000)
 	key := http.Header{"Idempotency-Key": {fmt.Sprintf("%s-%d", s.Owner.Lease, s.Attempt)}}
+	if a.login() { // an edit since the preflight counts for this sandbox
+		if _, err := a.vetEnvironment(ctx, "create"); err != nil {
+			f := *provider.AsFault(err)
+			f.Effect = provider.EffectRejected
+			return provider.Observation{}, &f
+		}
+	}
 	if a.c.ForkOf != "" {
-		return a.fork(ctx, forkRequest{Type: kind, Labels: s.Owner.Labels(), NoEnv: true, FailFast: true, TTLSeconds: ttl, Network: a.network()}, key)
+		return a.fork(ctx, forkRequest{Type: kind, Labels: s.Owner.Labels(), NoEnv: !a.login(), Environment: a.c.Environment, FailFast: true, TTLSeconds: ttl, Network: a.network()}, key)
 	}
 	req := createRequest{
-		Name: s.Owner.Name(), Type: kind, Labels: s.Owner.Labels(), NoEnv: true, Snapshots: false, Monitoring: false, FailFast: true,
+		Name: s.Owner.Name(), Type: kind, Labels: s.Owner.Labels(), NoEnv: !a.login(), Environment: a.c.Environment, Snapshots: false, Monitoring: false, FailFast: true,
 		TTLSeconds: ttl, From: a.c.From, Network: a.network(),
 	}
 	if a.c.From != "" {
@@ -798,9 +845,12 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	if err != nil {
 		return provider.Observation{Ref: provider.Ref{ID: made.ID}}, err
 	}
-	obs, err := withoutLogins(a.observe(made, provider.Ref{}), fields)
-	if err == nil && obs.Phase == provider.PhaseReady && a.network() != nil {
-		return awaits(obs, "network_pending"), nil // this reply may leave the rules out, so only an Inspect proves them
+	obs, err := a.loginsFit(a.observe(made, provider.Ref{}), fields)
+	switch ready := err == nil && obs.Phase == provider.PhaseReady; { // this reply may leave things out, so only an Inspect proves them
+	case ready && a.login():
+		return awaits(obs, "environment_pending"), nil
+	case ready && a.network() != nil:
+		return awaits(obs, "network_pending"), nil
 	}
 	return obs, err
 }
@@ -834,6 +884,14 @@ type deletion struct {
 }
 
 func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
+	obs, err := a.inspect(ctx, ref)
+	if err != nil || obs.Phase != provider.PhaseReady {
+		a.approved.drop(ref.ID)
+	}
+	return obs, err
+}
+
+func (a *Adapter) inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
 	if ref.DeleteOp != "" {
 		d, err := call[deletion](ctx, a, "delete", httpx.Req{Method: "GET", Path: "/deletion-operations/" + url.PathEscape(ref.DeleteOp), Replay: true, Cleanup: true, Strict: true}, "deletion.operation")
 		if err == nil {
@@ -845,7 +903,10 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 		// The operation is unknown. The sandbox itself can still answer.
 	}
 	look := httpx.Req{Method: "GET", Path: box(ref.ID), Replay: true, Strict: true}
-	if a.c.ForkOf != "" {
+	switch {
+	case a.login():
+		look.Query = url.Values{"include": {"environmentId,variables"}}
+	case a.c.ForkOf != "":
 		look.Query = url.Values{"include": {"variables"}}
 	}
 	out, err := call[single](ctx, a, "inspect", look, "sandbox.info")
@@ -872,12 +933,19 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 			return obs, err
 		}
 	}
-	obs, err = withoutLogins(obs, fields)
-	if err != nil || obs.Phase != provider.PhaseReady || a.network() == nil && a.c.ForkOf == "" {
+	obs, err = a.loginsFit(obs, fields)
+	if err != nil || obs.Phase != provider.PhaseReady || a.network() == nil && a.c.ForkOf == "" && !a.login() {
 		return obs, err
 	}
-	if a.c.ForkOf != "" {
+	if a.c.ForkOf != "" || a.login() {
 		if code, why := inherited(seen, obs.Owner, fields); code != "" {
+			return refuse(obs, code, why)
+		}
+	}
+	var pin environmentPin
+	if a.login() {
+		var code, why string
+		if pin, code, why = a.pinned(fields); code != "" {
 			return refuse(obs, code, why)
 		}
 	}
@@ -888,6 +956,11 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 	if a.protects(seen.ID) {
 		return refuse(obs, provider.CodeProtected, "the config protects this sandbox (protected_ids)")
 	}
+	if a.login() {
+		if obs, err = a.prove(ctx, obs, pin); err != nil {
+			return obs, err
+		}
+	}
 	pending, code, err := a.proveNetwork(ctx, "inspect", seen.ID, fields["network"])
 	switch {
 	case err != nil:
@@ -897,6 +970,10 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 		return awaits(obs, "network_pending"), nil
 	case code != "":
 		return refuse(obs, code, "the cloud doesn't confirm the network rules of this profile")
+	}
+	if a.login() && !a.approved.admit(pin, seen.ID) {
+		obs.Phase = provider.PhaseUnknown
+		return obs, revoked("inspect")
 	}
 	return obs, nil
 }
@@ -989,6 +1066,9 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 	if err := provider.CheckCommand(cmd, provider.MaxCommandBytes); err != nil {
 		return none, provider.Reject(provider.FaultTerminal, name, "exec", "%w", err)
 	}
+	if err := a.cleared(ctx, "exec", ref); err != nil {
+		return none, err
+	}
 	out, err := call[commandReply](ctx, a, "exec", httpx.Req{Method: "POST", Path: box(ref.ID) + "/commands", NotAfter: ref.NotAfter, JSON: commandRequest{
 		Command: cmd.Script, Cwd: ".", TimeoutSeconds: provider.CeilSeconds(cmd.Timeout, 1, 600),
 	}}, "command.finished")
@@ -1031,6 +1111,9 @@ const sumFunc = "sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum
 func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.ReaderAt, size int64) error {
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return provider.Reject(provider.FaultTerminal, name, "put", "%w", err)
+	}
+	if err := a.cleared(ctx, "put", ref); err != nil {
+		return err
 	}
 	if size <= directMax {
 		return a.putDirect(ctx, ref, path, r, 0, size)
@@ -1122,6 +1205,9 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return 0, provider.Reject(provider.FaultTerminal, name, "get", "%w", err)
 	}
+	if err := a.cleared(ctx, "get", ref); err != nil {
+		return 0, err
+	}
 	if limit <= directMax {
 		return a.getDirect(ctx, ref, path, w, limit)
 	}
@@ -1206,6 +1292,7 @@ while [ "$i" -lt "$N" ]; do tail -c "+$((i*C+1))" "$P" | head -c "$C" > "$D/$(pr
 
 // The confirmation header must repeat the exact ID.
 func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, _ string) (provider.Observation, error) {
+	a.approved.drop(ref.ID)
 	d, err := call[deletion](ctx, a, "delete", httpx.Req{Method: "DELETE", Path: box(ref.ID), Replay: true, Cleanup: true, Strict: true, Header: http.Header{"X-Ascii-Confirm-Delete": {ref.ID}}}, "sandbox.deleting")
 	if err != nil {
 		if provider.AsFault(err).Kind != provider.FaultGone {

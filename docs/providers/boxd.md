@@ -7,7 +7,7 @@ Run `burst` jobs on `boxd.sh` or on your own boxd cluster. You do not need a tem
 | Status | Verified live 2026-12-31 with `-tags experimental_adapters`. See [status.md](../status.md) |
 | Build | Experimental. A normal `burst` does not contain boxd |
 | At the deadline | boxd deletes the sandbox, in any state |
-| Longest TTL | `23h50m` |
+| Longest TTL | `23h50m`, but `3h50m` on `boxd.sh`. See [Limits](#limits) |
 | Keys and bill | <https://app.boxd.sh> |
 
 ## Set up
@@ -22,13 +22,19 @@ You need Go 1.27 or newer, the `boxd` CLI and a config from `burst init`.
 
 2. Make a boxd org for `burst` only. Remove every variable and secret from the org and from your own account. `boxd env list` shows what is left, and `burst doctor` checks it again.
 
-3. Create a member key for that org. It starts with `bxd_`. Replace `YOUR_ORG` with the org name.
+3. Select that org in the `boxd` CLI and turn on the sign-in for its web addresses. `burst` refuses to run without it.
+
+   ```bash
+   boxd manage defaults set proxy-auth on
+   ```
+
+4. Create a member key for that org. It starts with `bxd_`. Replace `YOUR_ORG` with the org name.
 
    ```bash
    (umask 077; boxd auth keys create burst-run --org YOUR_ORG > ~/.config/burst/secrets/boxd.key)
    ```
 
-4. Open `~/.config/burst/config.json`. Replace the empty `accounts`, `profiles` and `order` keys. `account_id` is the org ID. The org name does not work.
+5. Open `~/.config/burst/config.json`. Replace the empty `accounts`, `profiles` and `order` keys. `account_id` is the org ID. The org name does not work.
 
    ```json
    "accounts": {
@@ -40,7 +46,7 @@ You need Go 1.27 or newer, the `boxd` CLI and a config from `burst init`.
    "order": ["boxd"]
    ```
 
-5. Check the account, then run a small job in a Git repo. The job costs money.
+6. Check the account, then run a small job in a Git repo. The job costs money.
 
    ```bash
    burst doctor
@@ -53,7 +59,7 @@ A Mode B host can use a key of any member or a key of the org itself.
 
 An agent such as Claude Code needs a model key. boxd can keep the key and give the sandbox a placeholder that starts with `bxds_`. It puts the real key into the headers of HTTPS requests to the hosts of the secret.
 
-1. Make a second boxd org for agents. A profile without secrets refuses to run in an org that has one.
+1. Make a second boxd org for agents, and turn on `proxy-auth` there too. A profile without secrets refuses to run in an org that has one.
 
 2. Create a key for that org as an owner or admin. No other key can list an `unattached` secret. Replace `YOUR_AGENT_ORG` with the org name.
 
@@ -127,6 +133,8 @@ This machine must trust the certificate of the cluster. `burst` sends the key on
 
 - boxd puts every variable of the org and of the member into each sandbox. `burst` refuses to run when it finds one. Only the secrets in `allow_host_bound_secrets` are allowed.
 - `allow_host_bound_secrets` takes up to 8 names that end in `_KEY`, `_TOKEN` or `_SECRET`. A name has up to 64 characters: capital letters, digits and underscores. It needs `egress` and does not work with `deny_egress`.
+- Each sandbox has a public address, `https://NAME.boxd.sh`. It finds a dev server on a usual port by itself, also when `egress` is closed. With `proxy-auth` on, a visitor must sign in. `burst` asks for this setting before a wave and before each create. When it is off or unclear, `burst` stops with `proxy_auth_off` or the fault of boxd and makes no sandbox.
+- `boxd.sh` hibernates a sandbox after 4 hours without traffic. `burst` can't change that, so it deletes a sandbox that could hibernate before its deadline. Use `--ttl 3h50m` or less.
 - The network is open by default. Set `egress` to a list of allowed hosts, or set `"deny_egress": true`.
 - `region` is optional, such as `"fra"`. The default is the home region of the org.
 - Sizes are 2 vCPU with 8 GiB, 4 with 16, and 8 with 32.

@@ -24,18 +24,19 @@ const (
 type method string
 
 const (
-	listOrgs    method = "ListOrgs"
-	listVars    method = "ListVars"
-	listRegions method = "ListRegions"
-	getSizes    method = "GetOrgMachineDefaults"
-	getLimit    method = "GetOrgMachineLimit"
-	createVM    method = "CreateVm"
-	getVM       method = "GetVm"
-	listVMs     method = "ListVms"
-	destroyVM   method = "DestroyVm"
-	execute     method = "Exec"
-	readFile    method = "FsRead"
-	writeFile   method = "FsWrite"
+	listOrgs     method = "ListOrgs"
+	listVars     method = "ListVars"
+	listRegions  method = "ListRegions"
+	getSizes     method = "GetOrgMachineDefaults"
+	getLimit     method = "GetOrgMachineLimit"
+	getProxyAuth method = "GetOrgProxyAuthDefault"
+	createVM     method = "CreateVm"
+	getVM        method = "GetVm"
+	listVMs      method = "ListVms"
+	destroyVM    method = "DestroyVm"
+	execute      method = "Exec"
+	readFile     method = "FsRead"
+	writeFile    method = "FsWrite"
 )
 
 func (m method) oneMachine() bool {

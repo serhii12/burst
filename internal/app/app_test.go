@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"debug/buildinfo"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -469,6 +470,203 @@ func TestAGoldenTemplateEndToEnd(t *testing.T) {
 	}
 	if n := len(sim.Requests("POST", "/fork")); n != 1 {
 		t.Errorf("%d forks", n)
+	}
+}
+
+const logins = `"allow_provider_agents":"login","environment":"` + providertest.AgentEnvironment + `"`
+
+// TestASubscriptionEndToEnd: the real login of a person is in the sandbox, and nothing that comes home has it.
+func TestASubscriptionEndToEnd(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		more   string
+		fork   bool
+		github bool
+	}{
+		"stock": {}, "a fork": {more: `,"fork_of":"` + providertest.Template + `"`, fork: true}, "with GitHub": {more: `,"allow_github":true`, github: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, "boat")
+			sim := h.clouds["boat"]
+			sim.AddAgentEnvironment()
+			sim.AgentFiles = map[string]string{".claude/.credentials.json": `{"claudeAiOauth":{"accessToken":"` + providertest.AgentToken + `"}}`}
+			sim.BootPolls, sim.DeletePolls = 1, 1
+			var left []string
+			if tt.fork {
+				sim.AddAgentTemplate()
+				sim.WipePolls, left = 2, []string{providertest.Template}
+			}
+			if tt.github {
+				passGitHub(sim)
+			}
+			h.boatOptions(`{"org":"acct-boat",`+logins+tt.more+`}`, left...)
+			if code, out, errs := h.run("doctor"); !strings.Contains(out, "that you trust") || strings.Contains(out, "a GitHub token of yours") != tt.github {
+				t.Errorf("doctor: %d\n%s%s", code, out, errs)
+			}
+			if code, _, errs := h.run("run", "--repo", h.repo, "--", "true"); code != 4 || !strings.Contains(errs, "agent_login") || len(sim.Requests("POST", "")) != 0 {
+				t.Errorf("no profile named: %d %s", code, errs)
+			}
+			const job = `cat ~/.claude/.credentials.json; echo; echo "key $CLAUDE_CODE_OAUTH_TOKEN"; echo fine; ls ~/.config/gh 2>/dev/null; cat ~/.claude/.credentials.json >> a.txt`
+			code, out, errs := h.run("run", "--json", "--profile", "boat", "--repo", h.repo, "--size", "s", "--", "bash", "-c", job)
+			ls := h.leases()
+			if code != 1 || len(ls) != 1 || ls[0].Posture != provider.PostureAgentLogin || ls[0].Outcome != lease.OutcomePatchRejected || !slices.Equal(sim.Alive(), left) {
+				t.Fatalf("exit %d alive %v\n%s%s", code, sim.Alive(), out, errs)
+			}
+			log, _ := os.ReadFile(h.store().Path(ls[0].ID, "out.log"))
+			for where, text := range map[string]string{"the log": string(log), "the output": out, "stderr": errs} {
+				if strings.Contains(text, providertest.AgentToken) || where != "stderr" && (strings.Count(text, "[redacted: anthropic_key]") != 2 || !strings.Contains(text, "fine")) {
+					t.Errorf("%s: %s", where, text)
+				}
+			}
+			if strings.Contains(string(log), "hosts.yml") != tt.github {
+				t.Errorf("GitHub: %s", log)
+			}
+			if code, _, errs := h.run("apply", ls[0].ID); code == 0 || strings.Contains(errs, providertest.AgentToken) {
+				t.Errorf("apply: %d %s", code, errs)
+			}
+			if code, _, errs := h.run("run", "--profile", "boat", "--repo", h.repo, "--size", "s", "--", "true"); code != 0 {
+				t.Errorf("a clean job: %d %s", code, errs)
+			}
+			for _, r := range sim.Requests("", "/environments") {
+				if r.Method != "GET" {
+					t.Errorf("burst sent %s %s", r.Method, r.Path)
+				}
+			}
+		})
+	}
+}
+
+// TestEachFormOfALoginStaysInTheSandbox: the log, the output and both kinds of apply have to agree on what a
+// token is.
+func TestEachFormOfALoginStaysInTheSandbox(t *testing.T) {
+	t.Parallel()
+	b64 := base64.RawURLEncoding.EncodeToString
+	signature := strings.Repeat("aB3x", 11)
+	claude, refresh, port := "sk-ant-"+"oat01-"+signature, "rt_"+signature, "boat_tok_"+signature
+	for name, tt := range map[string]struct{ text, mark, rule string }{
+		"a JWT with its type first": {b64([]byte(`{"typ":"JWT","alg":"RS256"}`)) + "." + b64([]byte(`{"sub":"x"}`)) + "." + signature, "[redacted: agent_login]", "agent_login"},
+		"a JWT with a key of 2 KiB": {b64([]byte(`{"kid":"`+strings.Repeat("k", 2100)+`","alg":"RS256"}`)) + "." + b64([]byte(`{"sub":"x"}`)) + "." + signature, "[redacted: agent_login]", "agent_login"},
+		"a JWT with its chain":      {b64([]byte(`{"x5c":["`+strings.Repeat("k", 8<<10)+`"],"typ":"JWT"}`)) + "." + b64([]byte(`{"sub":"x"}`)) + "." + signature, "[redacted: agent_login]", "agent_login"},
+		"a token in color":          {"\x1b[32m" + refresh + "\x1b[0m", "[redacted: agent_login]", "agent_login"},
+		"a token after a line feed": {`{"out":"a\n` + claude + `\n"}`, "[redacted: anthropic_key]", "anthropic_key"},
+		"the port token in JSON":    {`{"ASCII_TOKEN": "` + port + `"}`, `{"ASCII_TOKEN": "[redacted]"}`, "ascii_token"},
+		"the port token in YAML":    {`ASCII_TOKEN: ` + port, `ASCII_TOKEN: [redacted]`, "ascii_token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, "boat")
+			sim := h.clouds["boat"]
+			sim.AddAgentEnvironment()
+			sim.AgentFiles = map[string]string{"leak": tt.text + "\n"}
+			h.boatOptions(`{"org":"acct-boat",` + logins + `}`)
+			code, out, errs := h.run("run", "--json", "--profile", "boat", "--repo", h.repo, "--size", "s", "--", "bash", "-c", `cat ~/leak; echo fine; cat ~/leak >> a.txt`)
+			ls := h.leases()
+			if len(ls) != 1 || ls[0].Outcome != lease.OutcomePatchRejected || code != 1 {
+				t.Errorf("exit %d\n%s%s", code, out, errs)
+			}
+			log, _ := os.ReadFile(h.store().Path(ls[0].ID, "out.log"))
+			if string(log) != tt.mark+"\nfine\n" || strings.Contains(out+errs, signature) || !strings.Contains(out, "redacted") {
+				t.Errorf("log %q\n%s%s", log, out, errs)
+			}
+			for _, flags := range [][]string{{"apply"}, {"apply", "--force"}} {
+				if code, _, errs := h.run(append(flags, ls[0].ID)...); code != 1 || !strings.Contains(errs, tt.rule) || strings.Contains(errs, signature) {
+					t.Errorf("%v: exit %d %s", flags, code, errs)
+				}
+			}
+			if text, _ := os.ReadFile(filepath.Join(h.repo, "a.txt")); strings.Contains(string(text), signature) {
+				t.Error("the token is in the repo")
+			}
+		})
+	}
+}
+
+// TestNoPaidKeyGoesToALogin: the scan of the guest runs before the env file is there, so it can't see one.
+func TestNoPaidKeyGoesToALogin(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "boat")
+	sim := h.clouds["boat"]
+	sim.AddAgentEnvironment()
+	long := strings.Repeat("aB3x", 10)
+	env := filepath.Join(h.home, "env")
+	run := func(line string) (int, string) {
+		os.WriteFile(env, []byte(line+"\n"), 0o600)
+		code, out, errs := h.run("run", "--profile", "boat", "--repo", h.repo, "--size", "s", "--no-patch", "--env-file", env, "--", "true")
+		if strings.Contains(out+errs, long) {
+			t.Errorf("%.12s: the value is in the output", line)
+		}
+		return code, errs
+	}
+	h.boatOptions(`{"org":"acct-boat",` + logins + `}`)
+	for line, why := range map[string]string{
+		"OPENAI_API_KEY=sk-" + "svcacct-" + long: "sk-svcacct-", "ANTHROPIC_API_KEY=" + long: "paid key", "OPENAI_API_KEY=" + long: "paid key", "MOONSHOT_API_KEY=" + long: "paid key",
+		"KIMI_API_KEY=" + long: "paid key", "CODEX_API_KEY=" + long: "paid key", "ANTHROPIC_AUTH_TOKEN=" + long: "paid key",
+		"X=sk-" + "ant-api03-" + long: "sk-ant-", "X=sk-" + "proj-" + long: "sk-proj-", "X=sk-" + long: "sk-", "X=sk-" + "kimi-" + long: "sk-",
+		"GH_TOKEN=github_pat_" + long: "allow_github", "GITHUB_TOKEN=x": "allow_github", "X=ghp_" + long: "allow_github", "X=https://u:ghs_" + long + "@github.com": "allow_github", "X=gho_" + long: "gho_",
+	} {
+		if code, errs := run(line); code != 4 || !strings.Contains(errs, why) || len(sim.Requests("", "")) != 0 {
+			t.Errorf("%.20s: exit %d, %d requests, %s", line, code, len(sim.Requests("", "")), errs)
+		}
+	}
+	if code, errs := run("OPENAI_API_KEY=\nSHADER=highp_float\nNOTE=task-" + "list-of-the-day"); code != 0 {
+		t.Errorf("harmless: exit %d %s", code, errs)
+	}
+	passGitHub(sim)
+	h.boatOptions(`{"org":"acct-boat",` + logins + `,"allow_github":true}`)
+	if code, errs := run("GH_TOKEN=github_pat_" + long); code != 0 {
+		t.Errorf("allowed GitHub: exit %d %s", code, errs)
+	}
+	made := len(sim.Requests("POST", ""))
+	if code, errs := run("OPENAI_API_KEY=" + long); code != 4 || len(sim.Requests("POST", "")) != made {
+		t.Errorf("a paid key with GitHub: exit %d %s", code, errs)
+	}
+}
+
+func passGitHub(sim *providertest.Cloud) {
+	env := sim.Environments[1]
+	env["passGithub"] = true
+	if effective, ok := env["effective"].(map[string]any); ok {
+		effective["passGithub"] = true
+	}
+}
+
+func TestABadLoginProfileMakesNoSandbox(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		options string
+		change  func(sim *providertest.Cloud)
+		code    int
+		why     string
+	}{
+		"no environment":                {options: `"allow_provider_agents":"login"`, code: 4, why: "environment"},
+		"an empty environment":          {options: `"allow_provider_agents":"login","environment":""`, code: 4, why: "be left out"},
+		"a null environment":            {options: `"allow_provider_agents":"login","environment":null`, code: 4, why: "be left out"},
+		"an empty choice":               {options: `"allow_provider_agents":"","environment":"burst-agents"`, code: 4, why: "be left out"},
+		"a null choice":                 {options: `"allow_provider_agents":null`, code: 4, why: "be left out"},
+		"a choice of no text":           {options: `"allow_provider_agents":true`, code: 4, why: "be left out"},
+		"an unknown choice":             {options: `"allow_provider_agents":"all","environment":"burst-agents"`, code: 4, why: `must be "login"`},
+		"the proxy":                     {options: `"allow_provider_agents":"proxy","environment":"burst-agents"`, code: 4, why: `can't be "proxy" yet`},
+		"two choices":                   {options: logins + `,"Allow_Provider_Agents":"login"`, code: 4, why: "same name twice"},
+		"strict with GitHub":            {options: `"allow_github":true`, code: 4, why: "allow_github"},
+		"strict with an environment":    {options: `"environment":"burst-agents"`, code: 4, why: "environment"},
+		"GitHub that nobody allowed":    {options: logins, change: passGitHub, code: 2, why: "github_pass_differs"},
+		"GitHub that the cloud refuses": {options: logins + `,"allow_github":true`, code: 2, why: "github_pass_differs"},
+		"an environment of nobody":      {options: `"allow_provider_agents":"login","environment":"other"`, code: 2, why: "environment_not_found"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, "boat")
+			sim := h.clouds["boat"]
+			sim.AddAgentEnvironment()
+			if tt.change != nil {
+				tt.change(sim)
+			}
+			h.boatOptions(`{"org":"acct-boat",` + tt.options + `}`)
+			code, out, errs := h.run("run", "--profile", "boat", "--repo", h.repo, "--size", "s", "--", "echo", "ran")
+			if code != tt.code || !strings.Contains(errs, tt.why) || len(sim.Requests("POST", "")) != 0 || tt.code == 4 && len(sim.Requests("", "")) != 0 {
+				t.Errorf("exit %d, want %d, %d requests\n%s%s", code, tt.code, len(sim.Requests("", "")), out, errs)
+			}
+		})
 	}
 }
 
@@ -2877,9 +3075,10 @@ func TestOnlyARealKeyIsRefusedForAnAgent(t *testing.T) {
 		"ak-": false, "as-internationalization": false, "has-" + key: false, "alias-" + key: false, "as-a-service-with-a-long-name-of-many-words": false,
 		"ak-" + key: true, "as-" + key: true, "https://ak-" + key + ":as-" + key + "@x.example": true, "Bearer as-" + key: true, "id=ak-" + key + ";": true,
 		"x-ak-" + key: true, "sk-ant-" + "api03-x": true, "e2b_" + key: true,
+		"task-" + key: false, "sk-" + key: true, "sk-kimi-" + key: true, "sk-learn-and-other-packages": false, "sk-" + "svcacct-x": true, "sk-" + "admin-x": true,
 	} {
 		tasks := []engine.Task{{Job: guest.Job{Env: []guest.EnvVar{{Key: "NAME", Value: value}}}}}
-		if err := forAgents(jobFlags{}, tasks); (err != nil) != raw || err != nil && strings.Contains(err.Error(), key) {
+		if err := forAgents(jobFlags{}, engine.Choice{}, tasks); (err != nil) != raw || err != nil && strings.Contains(err.Error(), key) {
 			t.Errorf("%q: %v", value, err)
 		}
 	}
