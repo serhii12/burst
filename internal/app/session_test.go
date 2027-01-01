@@ -186,7 +186,9 @@ func TestUpRefusesBeforeTheCloud(t *testing.T) {
 func TestUpRunsItsHook(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")
+	bin := providertest.HookTimeoutBin(t)
 	guest := providertest.NewShellGuest(t)
+	guest.Bin = bin
 	h.fake.NewGuest = func(string) providertest.Guest { return guest }
 	h.hookFile("dev.env", "BURST_HOOK_WORD=hello\n")
 	h.hooks(`{"dev": {"command": "echo loud-words; echo loud-words >&2; printf %s \"$BURST_HOOK_WORD $(cat a.txt)\" > ../said", "env_file": "hooks/dev.env"},
@@ -202,7 +204,11 @@ func TestUpRunsItsHook(t *testing.T) {
 	if code, _, errs := h.run("down", "--all"); code != 0 || len(h.fake.IDs()) != 0 {
 		t.Fatalf("%d %s", code, errs)
 	}
-	h.fake.NewGuest = func(string) providertest.Guest { return providertest.NewShellGuest(t) }
+	h.fake.NewGuest = func(string) providertest.Guest {
+		g := providertest.NewShellGuest(t)
+		g.Bin = bin
+		return g
+	}
 	code, out, errs = h.run("up", "--json", "--profile", "fake", "--hook", "bad")
 	if e := lastError(out); code != 1 || sessionIn(t, out).Phase != lease.Deleted || e.Code != codeFailed || !strings.Contains(e.Message, "exit 7") || strings.Contains(out+errs, "loud-words") || len(h.fake.IDs()) != 0 {
 		t.Errorf("%d\n%s%s", code, out, errs)
@@ -488,6 +494,13 @@ func TestADebtBeatsEveryUsageError(t *testing.T) {
 func TestABrokenHookStopsOnlyItself(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")
+	if bin := providertest.HookTimeoutBin(t); bin != "" {
+		h.fake.NewGuest = func(string) providertest.Guest {
+			g := providertest.NewShellGuest(t)
+			g.Bin = bin
+			return g
+		}
+	}
 	base, err := os.ReadFile(h.path("config.json"))
 	if err != nil {
 		t.Fatal(err)

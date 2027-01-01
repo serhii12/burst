@@ -858,6 +858,13 @@ func TestUpScansAnAgentBeforeItsHook(t *testing.T) {
 func TestUpSendsTheSourceOnlyOnRequest(t *testing.T) {
 	t.Parallel()
 	f := shellFake(t)
+	if bin := providertest.HookTimeoutBin(t); bin != "" {
+		f.NewGuest = func(string) providertest.Guest {
+			g := providertest.NewShellGuest(t)
+			g.Bin = bin
+			return g
+		}
+	}
 	l := newDiskLab(t, profile("one", f))
 	l.realSource()
 	got := l.engine.Up(t.Context(), spec(func(s *SessionSpec) {

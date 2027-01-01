@@ -57,6 +57,20 @@ func NewShellGuest(t testing.TB) *ShellGuest {
 	return g
 }
 
+// HookTimeoutBin returns a bin directory with a timeout -k shim only on hosts that lack one (such as stock macOS).
+func HookTimeoutBin(t testing.TB) string {
+	t.Helper()
+	if exec.Command("timeout", "-k", "1", "5", "true").Run() == nil {
+		return ""
+	}
+	bin := t.TempDir()
+	shim := "#!/bin/sh\n[ \"$1\" = -k ] && shift 2\nshift 1\nexec \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "timeout"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
 func (g *ShellGuest) home() string { return filepath.Join(g.Root, "home") }
 
 func (g *ShellGuest) WorkDir() string { return filepath.Join(g.Root, "home", "burst") }
