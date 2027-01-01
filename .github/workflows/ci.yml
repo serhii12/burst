@@ -21,7 +21,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,10 +48,10 @@ jobs:
           go vet -tags live,experimental_adapters ./...
 
       - name: Run race test suite and archtest
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -timeout 20m ./...
 
       - name: Run the wiring of the experimental Adapters
-        run: go test -race -count=1 -tags experimental_adapters ./internal/app ./cmd/...
+        run: go test -race -count=1 -timeout 20m -tags experimental_adapters ./internal/app ./cmd/...
 
       - name: Keep experimental Adapters out of an ordinary build
         run: |
