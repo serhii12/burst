@@ -1033,7 +1033,7 @@ func (c *complaints) Errorf(format string, args ...any) {
 }
 
 func TestDestroySaysThatItIsBlind(t *testing.T) {
-	for name, ps := range map[string]string{"a broken ps": "exit 1", "a ps that hangs": "exec sleep 20"} {
+	for name, ps := range map[string]string{"a broken ps": "exit 1", "a ps that hangs": "exec sleep 20", "a ps with a child": "sleep 9 & wait"} {
 		t.Run(name, func(t *testing.T) {
 			heard := &complaints{TB: t}
 			g := NewShellGuest(heard)
@@ -1048,7 +1048,11 @@ func TestDestroySaysThatItIsBlind(t *testing.T) {
 			if took := time.Since(begun); err != nil || took > time.Second {
 				t.Errorf("the command took %s: %v", took, err)
 			}
+			begun = time.Now()
 			g.Destroy()
+			if took := time.Since(begun); took > 7*time.Second {
+				t.Errorf("Destroy took %s", took)
+			}
 			left := alive(t, pids)
 			for _, pid := range left {
 				syscall.Kill(pid, syscall.SIGKILL)

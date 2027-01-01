@@ -123,7 +123,9 @@ func (g *ShellGuest) end(sessions map[int]bool) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(g.t.Context()), 5*time.Second)
 	defer cancel()
 	for {
-		out, err := exec.CommandContext(ctx, "ps", "-axo", "pid=").Output()
+		ps := exec.CommandContext(ctx, "ps", "-axo", "pid=")
+		ps.WaitDelay = time.Second
+		out, err := ps.Output()
 		if err != nil {
 			g.t.Errorf("the simulated sandbox can't see its processes, so some may live on: %v", err)
 			return false
