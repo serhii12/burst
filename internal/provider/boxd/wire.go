@@ -65,7 +65,7 @@ func appendLabels(b []byte, field uint64, labels map[string]string) []byte {
 type createRequest struct {
 	name, org, size string
 	labels          map[string]string
-	egress          []string
+	egress, secrets []string
 	deleteAfter     uint64
 }
 
@@ -79,6 +79,9 @@ func (r createRequest) encode() []byte {
 	spec = appendNumber(spec, 6, 1)
 	for _, e := range r.egress {
 		spec = appendText(spec, 7, e)
+	}
+	for _, s := range r.secrets {
+		spec = appendText(spec, 12, s)
 	}
 	b := appendText(nil, 1, r.name)
 	b = appendMessage(b, 8, config)
@@ -361,6 +364,49 @@ func decodeVars(b []byte) (entries int, err error) {
 	return entries, err
 }
 
+type secretRow struct {
+	name, kind, scope  string
+	valued             bool
+	domains, replaceIn []string
+}
+
+func decodeSecret(b []byte, depth int) (secretRow, error) {
+	var s secretRow
+	err := parse(b, depth, func(f field) error {
+		switch f.number {
+		case 1:
+			return f.text(&s.name, maxText)
+		case 2:
+			return f.id(&s.kind)
+		case 3:
+			return f.id(&s.scope)
+		case 4: // the value itself goes no further
+			s.valued = len(f.data) > 0
+			return f.once(kindBytes)
+		case 6:
+			return more(f, &s.domains, maxEgress, decodeText)
+		case 7:
+			var machines uint32
+			return f.uint32(&machines)
+		case 8:
+			return more(f, &s.replaceIn, maxLabels, decodeText)
+		}
+		return f.unknown()
+	})
+	return s, err
+}
+
+func decodeSecrets(b []byte) ([]secretRow, error) {
+	var rows []secretRow
+	err := parse(b, 1, func(f field) error {
+		if f.number == 1 {
+			return more(f, &rows, maxRows, decodeSecret)
+		}
+		return f.unknown()
+	})
+	return rows, err
+}
+
 type regionRow struct {
 	id, endpoint, state string
 	home                bool
@@ -479,9 +525,10 @@ type machineSpec struct {
 	labels   map[string]string
 	isolated bool
 	egress   []string
+	secrets  []string
 
-	based, assigned                                        bool
-	networks, env, connections, agents, secrets, afterBoot int
+	based, assigned                               bool
+	networks, env, connections, agents, afterBoot int
 }
 
 func decodeSpec(b []byte, depth int) (machineSpec, error) {
@@ -514,7 +561,7 @@ func decodeSpec(b []byte, depth int) (machineSpec, error) {
 			s.assigned = user != ""
 			return err
 		case 12:
-			return f.tallyText(&s.secrets)
+			return more(f, &s.secrets, maxRows, decodeText)
 		case 13:
 			return f.tallyText(&s.afterBoot)
 		}

@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -66,6 +68,7 @@ type cluster struct {
 	bootPolls   int
 	headRefusal bool                               // refusals come in the headers alone
 	vars        map[string][]node                  // by org and kind, such as "/env"
+	member      bool                               // the key is not the one of an admin
 	change      func(machine node)                 // edits each machine that a reply shows
 	over        map[string]func(r request) *answer // takes the place of a call, unless it gives nil
 
@@ -318,12 +321,16 @@ func (c *cluster) answer(ctx context.Context, r request) *answer {
 	text := func(key string) string { s, _ := r.in[key].(string); return s }
 	switch r.method {
 	case "ListOrgs":
-		return c.good("ListOrgsResponse", node{"orgs": []node{{"id": "other", "name": "Other", "slug": "other"}, {"id": testOrg, "name": "Burst", "slug": "burst-ci"}}, "default_org_id": "other"})
+		return c.good("ListOrgsResponse", node{"orgs": []node{{"id": "other", "name": "Other", "slug": "other"}, {"id": testOrg, "name": "Burst", "slug": "burst-ci", "is_admin": !c.member}}, "default_org_id": "other"})
 	case "ListVars":
 		if o := text("org"); o != "" && o != "burst-ci" {
 			return c.refuse(5, "org not found: "+o, "")
 		}
-		return c.good("VarListReply", node{"vars": c.vars[text("org")+"/"+text("kind")]})
+		rows := c.vars[text("org")+"/"+text("kind")]
+		if text("org") == "" && text("kind") == "secret" { // live boxd.sh shows those of the org here too
+			rows = slices.Concat(rows, c.vars["burst-ci/secret"])
+		}
+		return c.good("VarListReply", node{"vars": c.bound(rows)})
 	}
 	if org := text("org") + text("org_id"); org != "" && org != testOrg {
 		return c.refuse(7, "you are no member of "+org, "")
@@ -385,6 +392,54 @@ func (c *cluster) answer(ctx context.Context, r request) *answer {
 	return c.read(vm.guest, r)
 }
 
+// bound adds how many machines have each secret.
+func (c *cluster) bound(rows []node) []node {
+	var out []node
+	for _, row := range rows {
+		row, n := maps.Clone(row), 0
+		for _, vm := range c.vms {
+			spec, _ := vm.node["spec"].(node)
+			if names, _ := spec["secrets"].([]string); slices.Contains(names, fmt.Sprint(row["name"])) {
+				n++
+			}
+		}
+		if n > 0 {
+			row["bound_machines"] = n
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+// env is what a new machine gets: each secret that it asked for, and all that reach every machine.
+// Only a secret with hosts comes as a placeholder.
+func (c *cluster) env(asked []string) (env []string, missing bool) {
+	found := 0
+	for _, s := range c.vars["burst-ci/secret"] {
+		wanted := slices.Contains(asked, fmt.Sprint(s["name"]))
+		if wanted {
+			found++
+		}
+		if !wanted && s["scope"] == "unattached" {
+			continue
+		}
+		value := "raw-" + hidden
+		if hosts, _ := s["domains"].([]string); len(hosts) > 0 {
+			value = placeholder
+		}
+		env = append(env, fmt.Sprint(s["name"], "=", value))
+	}
+	return env, found != len(asked)
+}
+
+// posixShell is the strictest sh that this host has. The one of boxd is dash.
+func posixShell() string {
+	if path, err := exec.LookPath("dash"); err == nil {
+		return path
+	}
+	return "/bin/sh"
+}
+
 func (c *cluster) create(region string, in node) *answer {
 	spec, _ := in["spec"].(node)
 	config, _ := in["config"].(node)
@@ -397,6 +452,11 @@ func (c *cluster) create(region string, in node) *answer {
 	}
 	if c.find(region, in["name"]) != nil {
 		return c.refuse(6, "the name is taken", "")
+	}
+	secrets, _ := spec["secrets"].([]string)
+	env, missing := c.env(secrets)
+	if missing {
+		return c.refuse(3, "spec.secrets: no such secret", "")
 	}
 	c.made++
 	now := time.Now()
@@ -414,7 +474,8 @@ func (c *cluster) create(region string, in node) *answer {
 	}
 	if c.guests {
 		vm.guest = providertest.NewShellGuest(c.t)
-		vm.guest.Alias, vm.guest.Shell = workDir, []string{"sh", "-c"}
+		vm.guest.Alias, vm.guest.Shell = workDir, []string{posixShell(), "-c"}
+		vm.guest.Env = env
 	}
 	c.vms = append(c.vms, vm)
 	return c.good("CreateVmResponse", node{"vm_id": vm.node["vm_id"], "name": in["name"], "status": "starting", "machine": c.show(vm)})

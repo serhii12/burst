@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -44,7 +45,7 @@ func wantMachine() machine {
 		suspendAfter: 8, hibernateAfter: 13, isolated: true, noSSH: true, copied: true, networks: 3, egress: []string{"none"}, labels: map[string]string{"k": "v", "k2": "v2"},
 		spec: &machineSpec{
 			version: 1, size: "2x8", labels: map[string]string{"a": "b", "c": ""}, isolated: true, egress: []string{"a.example", "b.example"}, based: true, assigned: true,
-			networks: 2, env: 3, connections: 1, agents: 4, secrets: 5, afterBoot: 6,
+			networks: 2, env: 3, connections: 1, agents: 4, secrets: []string{"s1", "s2", "s3", "s4", "s5"}, afterBoot: 6,
 		},
 		born: &machineSpec{size: "4x16"},
 	}
@@ -111,7 +112,17 @@ func TestWireMatchesVendor(t *testing.T) {
 		}
 	}
 
+	rows, err := decodeSecrets(v.encode("VarListReply", node{"vars": []node{
+		{"name": "A_KEY", "kind": "secret", "scope": "unattached", "domains": []string{"a.example", "b.example"}, "bound_machines": 7, "replace_in": []string{"headers", "url"}},
+		{"name": "B_KEY", "value": "hidden"}, {},
+	}}))
+	if want := []secretRow{{name: "A_KEY", kind: "secret", scope: "unattached", domains: []string{"a.example", "b.example"}, replaceIn: []string{"headers", "url"}}, {name: "B_KEY", valued: true}, {}}; err != nil || !reflect.DeepEqual(rows, want) {
+		t.Errorf("secrets:\n got %+v %v\nwant %+v", rows, err, want)
+	}
+
 	create := createRequest{name: "b-l1", org: "o", size: "2x8", labels: map[string]string{"a": "b", "c": "d"}, egress: []string{"a.example", "b.example"}, deleteAfter: 3900}
+	agent := create
+	agent.secrets = []string{"A_KEY", "B_TOKEN"}
 	for name, tt := range map[string]struct {
 		message string
 		got     []byte
@@ -134,6 +145,12 @@ func TestWireMatchesVendor(t *testing.T) {
 			"config": node{"srf": node{"auto_suspend_timeout_secs": uint64(0)}, "network": node{"ssh": false}, "idle_ignore_outbound": false},
 			"spec":   node{"version": uint64(1), "size": "2x8", "labels": map[string]string{"a": "b", "c": "d"}, "isolated": true, "egress": []string{"a.example", "b.example"}},
 		}},
+		"create with secrets": {"CreateVmRequest", agent.encode(), node{
+			"name": "b-l1", "org": "o", "shared": true, "delete_after_secs": uint64(3900), "os": "linux",
+			"config": node{"srf": node{"auto_suspend_timeout_secs": uint64(0)}, "network": node{"ssh": false}, "idle_ignore_outbound": false},
+			"spec": node{"version": uint64(1), "size": "2x8", "labels": map[string]string{"a": "b", "c": "d"}, "isolated": true, "egress": []string{"a.example", "b.example"},
+				"secrets": []string{"A_KEY", "B_TOKEN"}},
+		}},
 	} {
 		got, err := v.decode(tt.message, tt.got, true)
 		if err != nil || !reflect.DeepEqual(got, tt.want) {
@@ -141,6 +158,30 @@ func TestWireMatchesVendor(t *testing.T) {
 		}
 		if again := v.encode(tt.message, tt.want); string(again) != string(tt.got) {
 			t.Errorf("%s: an official encoder writes %x, not %x", name, again, tt.got)
+		}
+	}
+}
+
+// TestStrictCreateKeepsItsBytes: a profile without secrets sends what it sent before there were any.
+func TestStrictCreateKeepsItsBytes(t *testing.T) {
+	const golden = "0a04622d6c31 42" + "0a 22020800 2a020800 3800" + "4a016f 5001 7a" + "2f 0801 1a03327838 22060a01611201622206 0a0163120164 3001 3a09612e6578616d706c65 3a09622e6578616d706c65" + "8001bc1e 9201056c696e7578"
+	got := createRequest{name: "b-l1", org: "o", size: "2x8", labels: map[string]string{"a": "b", "c": "d"}, egress: []string{"a.example", "b.example"}, deleteAfter: 3900}.encode()
+	if want := unhex(t, golden); string(got) != string(want) {
+		t.Errorf("sent %x, want %x", got, want)
+	}
+}
+
+func TestSecretsAreReadStrictly(t *testing.T) {
+	for name, tt := range map[string]struct {
+		in string
+		ok bool
+	}{
+		"nothing": {"", true}, "an empty row": {"0a00", true}, "a count": {"0a023807", true}, "an empty value": {"0a022200", true},
+		"a new field of the list": {"1200", false}, "a new field of a row": {"0a024a00", false}, "the field that is gone": {"0a022a00", false}, "a row that is none": {"0a01ff", false},
+		"two scopes": {"0a041a001a00", false}, "two names": {"0a040a000a00", false}, "two values": {"0a0422002200", false}, "hosts as a number": {"0a023001", false}, "a row as a number": {"0801", false},
+	} {
+		if _, err := decodeSecrets(unhex(t, tt.in)); (err == nil) != tt.ok {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }
@@ -248,6 +289,7 @@ func FuzzParse(f *testing.F) {
 	f.Add(uint8(5), v.encode("CreateVmResponse", node{"vm_id": "v", "machine": fullMachine()}))
 	f.Add(uint8(9), v.encode("ExecChunk", node{"data": []byte("x"), "exit_code": -1, "is_stderr": true}))
 	f.Add(uint8(10), v.encode("FsReadChunk", node{"entry": node{"path": []byte("/f"), "size": 3}, "eof": true}))
+	f.Add(uint8(1), v.encode("VarListReply", node{"vars": []node{{"name": "A_KEY", "kind": "secret", "scope": "unattached", "domains": []string{"a.example"}, "replace_in": []string{"headers"}}}}))
 	f.Add(uint8(2), v.encode("ListRegionsResponse", node{"regions": []node{{"id": "fra", "latitude": 1.5}}, "org_id": "o"}))
 	all := decoders()
 	f.Fuzz(func(t *testing.T, which uint8, b []byte) {
@@ -261,6 +303,24 @@ func FuzzParse(f *testing.F) {
 			return // broken in a field that burst never reads
 		}
 		text := func(n node, name string) string { s, _ := n[name].(string); return s }
+		if message == "VarListReply" {
+			rows, err := decodeSecrets(b)
+			if err != nil {
+				return
+			}
+			vars, _ := n["vars"].([]node)
+			if len(vars) != len(rows) || got != len(rows) {
+				t.Fatalf("%x: %+v is not %+v", b, rows, n)
+			}
+			for i, s := range rows {
+				hosts, _ := vars[i]["domains"].([]string)
+				places, _ := vars[i]["replace_in"].([]string)
+				if s.name != text(vars[i], "name") || s.kind != text(vars[i], "kind") || s.scope != text(vars[i], "scope") || s.valued != (text(vars[i], "value") != "") || !slices.Equal(hosts, s.domains) || !slices.Equal(places, s.replaceIn) {
+					t.Fatalf("%x: %+v is not %+v", b, s, vars[i])
+				}
+			}
+			return
+		}
 		switch got := got.(type) {
 		case machine:
 			labels, _ := n["labels"].(map[string]string)
