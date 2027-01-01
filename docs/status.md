@@ -27,6 +27,7 @@ No row in this table proves that a real account works.
 | The same on [E2B](providers/e2b.md), built with `-tags experimental_adapters` | [e2b_test.go](../internal/provider/e2b/e2b_test.go), [experimental_on_test.go](../internal/app/experimental_on_test.go) |
 | Stop a run before the upload when the source contains a secret | [source_test.go](../internal/source/source_test.go) |
 | Check each returned patch in a temporary Git index, and refuse a hostile one | [patch_test.go](../internal/patch/patch_test.go) |
+| Fork a golden template on [Boat](providers/boat.md#fork-a-golden-template) with `fork_of`, and never delete the template | [fork_test.go](../internal/provider/boat/fork_test.go), [app_test.go](../internal/app/app_test.go) |
 | Delete expired sandboxes, and leave a sandbox without a valid signature alone | [reap_test.go](../internal/engine/reap_test.go) |
 | Finish and delete every sandbox of a wave while nobody reads the output | [wire_test.go](../internal/app/wire_test.go) |
 | Finish a job after a crash without starting it a second time | [reap_test.go](../internal/engine/reap_test.go) |

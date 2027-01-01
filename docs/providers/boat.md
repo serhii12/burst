@@ -1,12 +1,12 @@
 # Boat
 
-Run `burst` jobs on Boat with the stock image. You do not need a template.
+Run `burst` jobs on Boat with the stock image, or fork your own template.
 
 | | |
 |---|---|
 | Status | Verified live 2026-12-31. See [status.md](../status.md) |
 | Build | Default |
-| At the deadline | Boat stops the sandbox and erases its disk. The reaper deletes the record |
+| At the deadline | Boat stops the sandbox and erases its disk. The disk of a fork stays. The reaper deletes the rest |
 | Longest TTL | `24h` |
 | Dashboard | <https://boat.dev/dashboard> |
 | Key actions | <https://docs.boat.dev/api-keys/scopes> |
@@ -51,6 +51,41 @@ You need the `boat` CLI, `jq` and a config from `burst init`.
 
 For a personal account, set `account_id` to your account ID and leave out `org`.
 
+## Fork a golden template
+
+A template is a stopped sandbox with your tools in it. Each job gets a fork of it. This works on the $20 plan.
+
+1. Make a sandbox without your logins. Install your tools in it, then stop it. Replace `bx_YOUR_ID` with its ID.
+
+   ```bash
+   boat --org team_YOUR_ID new --no-env --no-auto-stop
+   boat --org team_YOUR_ID stop bx_YOUR_ID
+   ```
+
+2. Make the Mode A key again, and add `sandbox.fork` to its actions.
+
+3. Set `fork_of` in the profile, and put the same ID in `protected_ids` of the account. Without that, `burst` exits with `4`.
+
+   ```json
+   "accounts": {
+     "boat-main": { "provider": "boat", "account_id": "team_YOUR_ID", "key_file": "secrets/boat.key", "max_live": 5, "protected_ids": ["bx_YOUR_ID"] }
+   },
+   "profiles": {
+     "boat": { "account": "boat-main", "options": { "org": "team_YOUR_ID", "fork_of": "bx_YOUR_ID" } }
+   }
+   ```
+
+4. Copy `protected_ids` to the config of each Mode B host.
+
+5. Run `burst doctor`. It checks the template and creates no sandbox.
+
+- The template must be stopped, have snapshots on and have no `burst.*` label. A sandbox that `burst` made has snapshots off.
+- A fork gets no variables, labels or logins of the template. `burst` runs nothing in it before Boat confirms that.
+- Without network options in the profile, the template must have an open network. With them, the fork gets the rules of the profile.
+- Boat can delete the disk of a stopped sandbox after 14 days. `burst doctor` warns 3 days before. Resume and stop the template to keep it.
+- Boat keeps the disk of a stopped fork too. Run `burst reap` to delete it.
+- `fork_of` and `from` exclude each other.
+
 ## Add a reaper key
 
 A Mode B host needs only `sandbox.read` and `sandbox.delete`:
@@ -66,5 +101,6 @@ Do not use the `ci` preset. It has `sandbox.delete-own`, which deletes only the 
 - `from` starts a sandbox from a saved snapshot. It needs the $100 plan and the key action `snapshot.read`.
 - `--size l` needs the $100 plan.
 - `egress`, `deny_egress` and `inbound` need the $500 plan and the key action `network.write`.
+- Each sandbox has an `ASCII_TOKEN` from Boat that can open its own ports. `burst` removes it from the environment of a job. A job can still read it in `~/.bashrc`. `"inbound": "boat-only"` stops its use.
 - Boat limits starts per minute, hour and day. `burst` reads these limits and waits.
 - A deletion can take hours. `burst reap` shows it as `pending` and exits with `3` until it is done.
