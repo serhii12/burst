@@ -277,3 +277,33 @@ test("an onResult that throws stops the jobs, and one that hangs can't hold a st
   const got = await client(t, `${LINE} await line(0); await signals(1); await done(3);`).wave({ shards: 1, command: ["x"] }, { signal: stop.signal, onResult: () => (stop.abort(), new Promise(() => {})) });
   assert.deepEqual([got.exit, got.debt, got.results.length], [3, true, 1]);
 });
+
+test("an observer can't change what the call returns", async (t) => {
+  const body = `${LINE} await line(1, { skipped: ["a"] }); await line(0); await done(0);`;
+  const got = await client(t, body).wave({ shards: 2, command: ["x"] }, {
+    onResult: (r) => {
+      const fields = r as unknown as { index?: unknown; task?: unknown; skipped?: string[] };
+      fields.index = "last";
+      fields.skipped?.push("mine");
+      delete fields.task;
+    },
+  });
+  assert.deepEqual(got.results.map((r) => [r.index, r.task, r.skipped]), [[0, "t0", undefined], [1, "t1", ["a"]]]);
+});
+
+test("a failure elsewhere ends onResult at once", async (t) => {
+  for (const [body, onEvent] of [
+    [`await event("e");`, () => { throw new Error("mine"); }],
+    [`await print("nonsense\\n");`, undefined],
+  ] as const) {
+    const seen: (number | undefined)[] = [];
+    const err = await failure(client(t, `${LINE} await line(0); await line(1); await line(2); await new Promise((r) => setTimeout(r, 200)); ${body} await signals(1); await done(3);`).wave({ shards: 3, command: ["x"] }, {
+      ...(onEvent && { onEvent }),
+      onResult: async (r) => {
+        seen.push(r.index);
+        await new Promise((end) => setTimeout(end, 500));
+      },
+    }));
+    assert.deepEqual([err.debt, err.results.length, seen], [true, 3, [0]]);
+  }
+});

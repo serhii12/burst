@@ -13,6 +13,8 @@ from ._stream import EXITS, HOLDS, Lines, Seen, Tail
 #: way out: it would wait for the pipe and not for its sandboxes.
 MAX_WAITING_EVENTS: Final = 4096
 MAX_WAITING_BYTES: Final = 16 * 1024 * 1024
+#: How many seconds an observer that still runs has to end once the call was stopped.
+MAX_STOPPED: Final = 1.0
 
 
 @dataclass(frozen=True)

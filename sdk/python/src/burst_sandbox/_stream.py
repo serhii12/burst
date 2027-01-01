@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import math
 from collections.abc import Iterator
@@ -182,7 +183,8 @@ class Seen:
                 return cast(EventRecord, record)
             case "ResultRecord":
                 self.results.append(cast(ResultRecord, record))
-                return self.results[-1]
+                # The observer gets one of its own, so nothing that it writes there reaches the outcome.
+                return copy.deepcopy(self.results[-1])
             case "StatusRecord":
                 self.leases.append(cast(StatusRecord, record))
             case "CheckRecord":

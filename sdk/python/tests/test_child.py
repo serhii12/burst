@@ -17,7 +17,7 @@ from unittest import mock
 from support import Case
 
 from burst_sandbox import AsyncBurst, Burst, BurstError, EventRecord, ResultRecord, RunOutcome, Stop, WaveOutcome
-from burst_sandbox import _async
+from burst_sandbox import _async, _sync
 from burst_sandbox._session import MAX_WAITING_BYTES
 from burst_sandbox._stream import MAX_LINE, MAX_STDERR
 
@@ -309,6 +309,52 @@ class Results(Clean):
         return caught.exception
 
 
+    def test_an_observer_can_not_change_what_the_call_returns(self) -> None:
+        def spoil(result: ResultRecord) -> None:
+            fields: dict[str, Any] = result  # type: ignore[assignment]
+            fields["index"] = "last"
+            fields.setdefault("skipped", []).append("mine")
+            del fields["task"]
+
+        body = 'say({"event": "result", "index": 1, "task": "t1", "outcome": "ok", "cleanup": "confirmed", "skipped": ["a"]}); line(0); done(%d)'
+        for got in self.waves(body % 0, spoil):
+            assert isinstance(got, WaveOutcome), got
+            self.assertEqual([(r["index"], r["task"], r.get("skipped")) for r in got.results], [(0, "t0", None), (1, "t1", ["a"])])
+
+        def spoil_and_fail(result: ResultRecord) -> None:
+            spoil(result)
+            raise RuntimeError("mine")
+
+        for err in self.waves(body.replace("done", "signals(1); done") % 3, spoil_and_fail):
+            assert isinstance(err, BurstError), err
+            self.assertEqual((err.exit, err.debt, [r["index"] for r in err.results]), (3, True, [0, 1]))
+
+    def test_a_failure_elsewhere_ends_on_result_at_once(self) -> None:
+        for body, on_event in (
+            ('line(0); line(1); line(2); time.sleep(0.2); event("e"); signals(1); done(3)', True),
+            ('line(0); line(1); line(2); time.sleep(0.2); say(b"nonsense\\n"); signals(1); done(3)', False),
+        ):
+            seen: list[int] = []
+            failing = threading.Event()
+
+            def fail(_: EventRecord) -> None:
+                raise RuntimeError("mine")
+
+            def on_result(result: ResultRecord) -> None:
+                seen.append(result["index"])
+                failing.wait(0.5)
+
+            async def on_result_too(result: ResultRecord) -> None:
+                seen.append(result["index"])
+                await asyncio.sleep(0.5)
+
+            for err in self.waves(body, on_result, on_result_too, fail if on_event else None):
+                with self.subTest(on_event=on_event):
+                    assert isinstance(err, BurstError), err
+                    self.assertEqual((err.debt, len(err.results)), (True, 3))
+            self.assertEqual(seen, [0, 0], "one for each Adapter")
+
+
 LOOP = 'event("up"); signals(1); result("a"); done(130)'
 STUBBORN = 'event("up"); signals(1); event("stopping"); signals(2); result(str(at[1] - at[0])); done(3)'
 
@@ -367,6 +413,75 @@ class Sync(Clean):
             if isinstance(caught.exception, BurstError):
                 self.assertTrue(caught.exception.debt)
                 self.assertIsInstance(caught.exception.__cause__, KeyboardInterrupt)
+
+    def hanging(self, exit: int, *, stop: Stop | None = None, on_event: OnEvent | None = None, body: str = "", then: Callable[[], object] = lambda: None) -> WaveOutcome:
+        """Runs a wave whose on_result hangs. Once burst has ended, it calls then from another thread."""
+        go_on, shown, calls = threading.Event(), threading.Event(), list[int]()
+        ended, steer = threading.Event(), _sync._Child._steer
+
+        def on_result(result: ResultRecord) -> None:
+            calls.append(result["index"])
+            shown.set()
+            go_on.wait(20)
+
+        def steered(child: _sync._Child, popen: subprocess.Popen[bytes]) -> None:
+            steer(child, popen)
+            ended.set()
+
+        def later() -> None:
+            ended.wait(20)
+            time.sleep(0.1)  # the call waits for on_result now
+            then()
+
+        before = set(threading.enumerate())
+        helper = threading.Thread(target=later)
+        helper.start()
+        start = time.monotonic()
+        try:
+            with mock.patch.object(_sync._Child, "_steer", steered):
+                return Burst(binary=self.fake(LINE + "line(0); line(1); " + body + f"done({exit})")).wave(shards=2, command=["x"], on_event=on_event, on_result=on_result, stop=stop)
+        finally:
+            took = time.monotonic() - start
+            shown.wait(5)
+            go_on.set()
+            helper.join()
+            for thread in set(threading.enumerate()) - before:
+                thread.join(5)
+            self.assertLess(took, 5)
+            self.assertEqual(calls, [0], "the call was over, and on_result still ran")
+
+    def test_an_on_result_that_hangs_hides_no_debt_from_a_ctrl_c(self) -> None:
+        with self.assertRaises(BurstError) as caught:
+            self.hanging(3, then=lambda: os.kill(os.getpid(), signal.SIGINT))
+        self.assertEqual((caught.exception.exit, caught.exception.debt, len(caught.exception.results)), (3, True, 2))
+        self.assertIsInstance(caught.exception.__cause__, KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.hanging(0, then=lambda: os.kill(os.getpid(), signal.SIGINT))
+
+    def test_the_handlers_of_the_caller_are_back_once_burst_has_ended(self) -> None:
+        def mine(*_: object) -> None:
+            raise TimeoutError("mine")
+
+        old = signal.signal(signal.SIGTERM, mine)
+        try:
+            with self.assertRaisesRegex(TimeoutError, "mine"):
+                self.hanging(0, then=lambda: os.kill(os.getpid(), signal.SIGTERM))
+            self.assertEqual(signal.getsignal(signal.SIGTERM), mine)
+        finally:
+            signal.signal(signal.SIGTERM, old)
+
+    def test_an_on_result_that_hangs_can_not_hold_a_stopped_call(self) -> None:
+        def raises(_: EventRecord) -> None:
+            raise RuntimeError("mine")
+
+        early, late = Stop(), Stop()
+        got = self.hanging(3, stop=early, body='time.sleep(0.2); event("up"); signals(1); ', on_event=lambda _: early.stop())
+        self.assertEqual((got.exit, got.debt, len(got.results)), (3, True, 2))
+        got = self.hanging(3, stop=late, then=late.stop)
+        self.assertEqual((got.exit, got.debt, len(got.results)), (3, True, 2))
+        with self.assertRaises(BurstError) as caught:
+            self.hanging(3, body='time.sleep(0.2); event("up"); signals(1); ', on_event=raises)
+        self.assertEqual((caught.exception.debt, str(caught.exception.__cause__)), (True, "mine"))
 
     def test_another_thread_can_stop_and_abort(self) -> None:
         got: list[RunOutcome] = []
@@ -503,6 +618,31 @@ class Async(Clean):
                 err = self.after_the_end(f'event("up"); event("more"); done({exit})', hang, 0)
                 self.assertIsInstance(err, BurstError)
                 self.assertEqual((getattr(err, "exit"), getattr(err, "debt"), str(err.__cause__)), (exit, exit == 3, "on_event never ended"))
+
+    def test_an_observer_that_cancels_itself_after_the_end_is_a_failure(self) -> None:
+        async def gives_up(_: object) -> None:
+            await self.over.wait()
+            raise asyncio.CancelledError("mine")
+
+        async def main(watch: str, exit: int) -> BurstError:
+            self.over, lost = asyncio.Event(), _async._Child.connection_lost
+
+            def ended(child: _async._Child, exc: Exception | None) -> None:
+                lost(child, exc)
+                self.over.set()
+
+            observer: dict[str, Any] = {watch: gives_up}
+            with mock.patch.object(_async._Child, "connection_lost", ended), self.assertRaises(BurstError) as caught:
+                await AsyncBurst(binary=self.fake(LINE + f'event("up"); line(0); done({exit})')).wave(shards=1, command=["x"], **observer)
+            self.assertEqual(asyncio.all_tasks(), {asyncio.current_task()})
+            return caught.exception
+
+        for watch in ("on_event", "on_result"):
+            for exit in (0, 3):
+                with self.subTest((watch, exit)):
+                    err = asyncio.run(main(watch, exit))
+                    self.assertEqual((err.exit, err.debt, str(err.__cause__)), (exit, exit == 3, "mine"))
+                    self.assertIn(f"{watch} failed", str(err))
 
     def test_the_time_limit_is_for_each_event_and_not_for_all(self) -> None:
         async def slow(_: EventRecord) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import math
 import os
@@ -14,7 +15,8 @@ from unittest import mock
 
 from support import ROOT, Case, executable
 
-from burst_sandbox import BurstError, JobInput, _argv
+import burst_sandbox
+from burst_sandbox import BurstError, JobInput, _argv, _records
 from burst_sandbox import _binary
 from burst_sandbox._lifecycle import ABORT_AFTER, Happening, State, step
 from burst_sandbox._session import Session
@@ -45,6 +47,21 @@ def after(command: str, *lines: str) -> Seen:
     for line in lines:
         seen.add(line)
     return seen
+
+
+class Package(Case):
+    def test_every_word_and_record_of_a_call_has_a_public_name(self) -> None:
+        # These belong to commands that the SDK doesn't have.
+        private = {"DemoRecord", "DemoStep", "VersionRecord", "WireRecord", "FORMS"}
+        made = {name for name in vars(_records) if name[0].isupper()} - {"Final", "Literal", "NotRequired", "TypedDict"} - private
+        self.assertIn("Posture", made)
+        self.assertEqual(made - set(burst_sandbox.__all__), set())
+        for name in burst_sandbox.__all__:
+            self.assertTrue(hasattr(burst_sandbox, name), name)
+
+    def test_the_async_adapter_knows_each_type(self) -> None:
+        tree = ast.parse((ROOT / "sdk/python/src/burst_sandbox/_async.py").read_text())
+        self.assertEqual([node.lineno for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "Any"], [])
 
 
 class Stream(Case):

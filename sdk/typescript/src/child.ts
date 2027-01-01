@@ -75,6 +75,7 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
   };
   const fail = (message: string, cause: unknown): void => {
     failure ??= { message, cause };
+    results.halt();
     move("stop");
   };
   const events = new Observer("onEvent", watch.onEvent, MAX_LAST_MS, (cause) => fail("onEvent failed, so the jobs were stopped", cause));
@@ -87,7 +88,7 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
       for (const line of lines.push(chunk)) {
         const { kind, record } = seen.add(line);
         if (kind === "EventRecord") events.offer(record, Buffer.byteLength(line));
-        else if (kind === "ResultRecord") results.offer(record, 0); // there are never more than jobs
+        else if (kind === "ResultRecord") results.offer(structuredClone(record), 0); // never more than jobs, and nothing that onResult writes reaches the outcome
       }
     } catch (cause) {
       broken = true;
@@ -177,6 +178,7 @@ class Observer<T> {
   #bytes = 0;
   #busy: Promise<void> | undefined;
   #failed = false;
+  #halted = false;
   readonly #name: string;
   readonly #see: ((record: T) => unknown) | undefined;
   readonly #last: number;
@@ -190,7 +192,7 @@ class Observer<T> {
   }
 
   offer(record: T, size: number): void {
-    if (this.#failed || this.#see === undefined) return;
+    if (this.#failed || this.#halted || this.#see === undefined) return;
     if (this.#busy === undefined) {
       this.#show(record);
       return;
@@ -199,6 +201,12 @@ class Observer<T> {
     this.#bytes += size;
     // Slowing burst down is no way out: it would wait for the pipe and not for its sandboxes.
     if (size > 0 && (this.#waiting.length > MAX_WAITING_EVENTS || this.#bytes > MAX_WAITING_BYTES)) this.#fail(new Error(`${this.#name} is too slow for the events of this call`));
+  }
+
+  /** Shows nothing more, because the call has failed already. */
+  halt(): void {
+    this.#halted = true;
+    this.#waiting = [];
   }
 
   /** Waits for the last record, but not for an onEvent that hangs. After a stop it hurries. */

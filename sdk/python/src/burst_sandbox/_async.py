@@ -8,7 +8,7 @@ import subprocess
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
-from typing import Any, Final, Generic, TypeVar, Unpack, cast
+from typing import Final, Generic, TypeVar, Unpack, cast
 
 from . import _argv
 from ._argv import ApplyOptions, CollectOptions, DoctorOptions, Invocation, ReapOptions, RunOptions, WaveOptions
@@ -17,6 +17,7 @@ from ._errors import BurstError
 from ._lifecycle import Happening, State, step
 from ._records import EventRecord, JobInput, ResultRecord
 from ._session import (
+    MAX_STOPPED,
     MAX_WAITING_BYTES,
     MAX_WAITING_EVENTS,
     ApplyOutcome,
@@ -33,10 +34,9 @@ from ._session import (
 OnEvent = Callable[[EventRecord], Awaitable[object] | object]
 OnResult = Callable[[ResultRecord], Awaitable[object] | object]
 
-#: How many seconds one on_event may take after the end of burst, and how many it has to end
-#: after a cancel. An on_event that swallows the first cancel gets one more.
+#: How many seconds one on_event may take after the end of burst. After a cancel it has MAX_STOPPED,
+#: and one that swallows the first cancel gets that once more.
 MAX_LAST: Final = 5.0
-MAX_STOPPED: Final = 1.0
 
 
 class AsyncBurst:
@@ -103,7 +103,7 @@ class AsyncBurst:
         loop = asyncio.get_running_loop()
         argv = [find_binary() if self._binary is None else given_binary(self._binary), call.args[0], *([f"--config={self._config}"] if self._config is not None else []), *call.args[1:]]
         child = _Child(loop, Session(call), call.stdin)
-        observers: list[tuple[asyncio.Task[None], _Feed[Any]]] = []
+        observers: list[tuple[asyncio.Task[None], _Feed[EventRecord] | _Feed[ResultRecord]]] = []
         if on_event is not None:
             child.events = _Feed("on_event", MAX_LAST)
             observers.append((asyncio.create_task(child.observe(child.events, on_event)), child.events))
@@ -171,7 +171,7 @@ class _Child(asyncio.SubprocessProtocol):
         self.events: _Feed[EventRecord] | None = None
         self.results: _Feed[ResultRecord] | None = None
 
-    async def outlive(self, goal: asyncio.Future[Any]) -> bool:
+    async def outlive(self, goal: asyncio.Future[T]) -> bool:
         """Waits for goal, also through a cancel of this task. It returns whether there was one."""
         canceled = False
         while not goal.done():
@@ -183,7 +183,7 @@ class _Child(asyncio.SubprocessProtocol):
                 canceled = True
         return canceled
 
-    async def finish(self, observer: asyncio.Task[None], feed: _Feed[Any]) -> bool:
+    async def finish(self, observer: asyncio.Task[None], feed: _Feed[EventRecord] | _Feed[ResultRecord]) -> bool:
         """Waits for the last record, but not for an on_event that hangs. A cancel ends the wait, and it returns whether there was one."""
         while not observer.done():
             left = None if feed.last is None else feed.since + feed.last - self._loop.time()
@@ -232,6 +232,8 @@ class _Child(asyncio.SubprocessProtocol):
 
     async def observe(self, feed: _Feed[T], see: Callable[[T], Awaitable[object] | object]) -> None:
         """Shows one record after the other, until the last one."""
+        task = asyncio.current_task()
+        assert task is not None
         while True:
             while not feed.waiting:
                 if self.closed.done():
@@ -248,7 +250,8 @@ class _Child(asyncio.SubprocessProtocol):
                     feed.since = self._loop.time()
                     await answer
             except (Exception, asyncio.CancelledError) as cause:
-                if isinstance(cause, asyncio.CancelledError) and self.closed.done():
+                # Only drop() cancels this task after the end. Any other CancelledError is one of see.
+                if isinstance(cause, asyncio.CancelledError) and self.closed.done() and task.cancelling():
                     raise
                 self.fail(f"{feed.name} failed, so the jobs were stopped", cause)
 
