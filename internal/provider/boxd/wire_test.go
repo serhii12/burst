@@ -60,7 +60,7 @@ func reader[T any](decode func([]byte) (T, error)) func([]byte) (any, error) {
 func decoders() map[string]func([]byte) (any, error) {
 	return map[string]func([]byte) (any, error){
 		"ListOrgsResponse": reader(decodeOrgs), "VarListReply": reader(decodeVars), "ListRegionsResponse": reader(decodeRegions), "GetOrgMachineDefaultsResponse": reader(decodeSizes),
-		"GetOrgMachineLimitResponse": reader(decodeLimit), "CreateVmResponse": reader(decodeCreated), "GetVmResponse": reader(decodeOneMachine), "ListVmsResponse": reader(decodeRows),
+		"GetOrgMachineLimitResponse": reader(decodeLimit), "GetOrgProxyAuthDefaultResponse": reader(decodeProxyAuth), "CreateVmResponse": reader(decodeCreated), "GetVmResponse": reader(decodeOneMachine), "ListVmsResponse": reader(decodeRows),
 		"DestroyVmResponse": reader(decodeNothing), "ExecChunk": reader(decodeOutput), "FsReadChunk": reader(decodePiece), "FsWriteResponse": reader(decodeWritten),
 	}
 }
@@ -84,6 +84,7 @@ func TestWireMatchesVendor(t *testing.T) {
 			sizesReply{usual: machineSize{2, 3}, ceiling: machineSize{4, 5}, granted: []machineSize{{6, 7}}}},
 		"GetOrgMachineLimitResponse": {node{"org_id": "o", "org_name": "n", "max_vms": 3, "vm_count": 4, "is_owner": true, "requested_at": 6, "requested_max_vms": 7},
 			limitReply{org: "o", most: 3, now: 4, owner: true}},
+		"GetOrgProxyAuthDefaultResponse": {node{"enabled": true}, true},
 		"CreateVmResponse": {node{"vm_id": "vm_1", "name": "n", "public_ip": "192.0.2.1", "url": "u", "image": "i", "status": "starting", "boot_time_ms": 7, "paused_automations": 8, "machine": fullMachine()},
 			createReply{id: "vm_1", name: "n", status: "starting", machine: &m}},
 		"GetVmResponse": {fullMachine(), m},
@@ -134,6 +135,7 @@ func TestWireMatchesVendor(t *testing.T) {
 		"regions":  {"ListRegionsRequest", encodeName("o"), node{"org_id": "o"}},
 		"sizes":    {"GetOrgMachineDefaultsRequest", encodeName("o"), node{"org_id": "o"}},
 		"limit":    {"GetOrgMachineLimitRequest", encodeName("o"), node{"org_id": "o"}},
+		"proxies":  {"GetOrgProxyAuthDefaultRequest", encodeName("o"), node{"org_id": "o"}},
 		"machine":  {"GetVmRequest", encodeName("v"), node{"vm_id": "v"}},
 		"destroy":  {"DestroyVmRequest", encodeName("v"), node{"vm_id": "v"}},
 		"rows":     {"ListVmsRequest", encodeRowsRequest("o"), node{"org": "o", "with_elsewhere": true}},
@@ -282,7 +284,7 @@ func FuzzParse(f *testing.F) {
 	v := readVendor(f)
 	names := []string{
 		"ListOrgsResponse", "VarListReply", "ListRegionsResponse", "GetOrgMachineDefaultsResponse", "GetOrgMachineLimitResponse", "CreateVmResponse",
-		"GetVmResponse", "ListVmsResponse", "DestroyVmResponse", "ExecChunk", "FsReadChunk", "FsWriteResponse",
+		"GetVmResponse", "ListVmsResponse", "DestroyVmResponse", "ExecChunk", "FsReadChunk", "FsWriteResponse", "GetOrgProxyAuthDefaultResponse",
 	}
 	f.Add(uint8(6), v.encode("GetVmResponse", fullMachine()))
 	f.Add(uint8(7), v.encode("ListVmsResponse", node{"vms": []node{fullMachine()}, "elsewhere": []node{{"region": "nyc", "count": 2}}}))
@@ -293,6 +295,9 @@ func FuzzParse(f *testing.F) {
 	f.Add(uint8(1), unhex(f, "0a01ff"))     // a row that is none
 	f.Add(uint8(1), unhex(f, "0a033201ff")) // a host that is no UTF-8
 	f.Add(uint8(2), v.encode("ListRegionsResponse", node{"regions": []node{{"id": "fra", "latitude": 1.5}}, "org_id": "o"}))
+	f.Add(uint8(12), v.encode("GetOrgProxyAuthDefaultResponse", node{"enabled": true}))
+	f.Add(uint8(12), unhex(f, "08010800")) // on, and then off
+	f.Add(uint8(12), unhex(f, "08011001")) // and a field that nobody knows
 	all := decoders()
 	f.Fuzz(func(t *testing.T, which uint8, b []byte) {
 		message := names[int(which)%len(names)]
@@ -343,6 +348,10 @@ func FuzzParse(f *testing.F) {
 			data, _ := n["data"].([]byte)
 			if _, there := n["exit_code"]; string(data) != string(got.data) || there != got.hasExit {
 				t.Fatalf("%x: %+v is not %+v", b, got, n)
+			}
+		case bool:
+			if on, _ := n["enabled"].(bool); on != got || got && len(b) != 2 {
+				t.Fatalf("%x: %v is not %+v", b, got, n)
 			}
 		case struct{}:
 			if len(b) != 0 {

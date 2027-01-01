@@ -1,4 +1,4 @@
-// A slice of the boxd API: the 12 calls that burst makes and every type that they name.
+// A slice of the boxd API: the 13 calls that burst makes and every type that they name.
 // Declarations are verbatim. The comments of the vendor are left out.
 //
 // Source:  https://github.com/boxd-sh/sdk/blob/main/proto/api.proto
@@ -13,6 +13,7 @@ service BoxdApi {
   rpc ListRegions(ListRegionsRequest) returns (ListRegionsResponse);
   rpc GetOrgMachineDefaults(GetOrgMachineDefaultsRequest) returns (GetOrgMachineDefaultsResponse);
   rpc GetOrgMachineLimit(GetOrgMachineLimitRequest) returns (GetOrgMachineLimitResponse);
+  rpc GetOrgProxyAuthDefault(GetOrgProxyAuthDefaultRequest) returns (GetOrgProxyAuthDefaultResponse);
   rpc CreateVm(CreateVmRequest) returns (CreateVmResponse);
   rpc GetVm(GetVmRequest) returns (GetVmResponse);
   rpc ListVms(ListVmsRequest) returns (ListVmsResponse);
@@ -344,6 +345,14 @@ message GetOrgMachineLimitResponse {
   bool   is_owner = 5;
   int64  requested_at      = 6;
   uint32 requested_max_vms = 7;
+}
+
+message GetOrgProxyAuthDefaultRequest {
+  string org_id = 1;
+}
+
+message GetOrgProxyAuthDefaultResponse {
+  bool enabled = 1;
 }
 
 message ListRegionsRequest {

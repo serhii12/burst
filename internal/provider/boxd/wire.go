@@ -531,6 +531,17 @@ type machineSpec struct {
 	networks, env, connections, agents, afterBoot int
 }
 
+func decodeProxyAuth(b []byte) (bool, error) {
+	on := false
+	err := parse(b, 1, func(f field) error {
+		if f.number != 1 { // a new field could weaken what the first one says
+			return f.unknown()
+		}
+		return f.bool(&on)
+	})
+	return on, err
+}
+
 func decodeSpec(b []byte, depth int) (machineSpec, error) {
 	var s machineSpec
 	err := parse(b, depth, func(f field) error {

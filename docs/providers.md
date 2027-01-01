@@ -132,11 +132,12 @@ go install -tags experimental_adapters ./cmd/burst
 
 - **Use an org and an account without any variable or secret.** boxd puts each one of them into every machine, your personal ones too. `burst` asks for them before a wave, and before a `burst collect` works in a machine. It refuses when there is one. It can't see one that somebody adds after that, so keep the org for burst alone.
 - Every machine is shared with the org. A private one would be invisible to the key of a reaper, and "not found" would look like "deleted".
+- **Turn on the sign-in for web addresses:** `boxd manage defaults set proxy-auth on`. Else anybody can open a dev server in a machine at `https://NAME.boxd.sh`, whatever `egress` says. `burst` asks before a wave and before each create, and refuses with `proxy_auth_off`.
 - `region` is optional. Without it, machines go to the home region of the org. `burst reap` asks every region where the org can have machines. It fails when boxd counts some in a region that it can't ask.
 - `egress` takes at most 256 hosts, `*.` wildcards, addresses and ranges. `"deny_egress": true` closes the network. Without either, the network is open.
 - Sizes are 2 vCPU with 8 GiB, 4 with 16 and 8 with 32. That is twice the memory of most clouds here. A large one may need a grant from boxd.
 - boxd deletes a machine at the deadline by itself, in any state. The longest TTL is 23h50m.
-- `burst` turns the idle suspend off. It can't turn off a hibernation that the cluster sets, so it refuses a machine that would hibernate before its deadline. Use a shorter `--ttl` then.
+- `burst` turns the idle suspend off. It can't turn off a hibernation that the cluster sets, so it refuses a machine that would hibernate before its deadline. On `boxd.sh` that is 4 hours, so use `--ttl 3h50m` or less.
 - An ID holds its region, such as `fra/vm_1`. Reports drop the slash and show `fravm_1`. The leases keep the exact ID.
 - Set `base_url` in the account for a cluster of your own, such as `"base_url": "https://boxd.example.com"`. The port is 9443 unless you name one. The key only goes to that host and to hosts below it, always over HTTPS and never through a proxy. The certificate must be one that this machine trusts. `burst doctor` compares the clock with your cluster then, never with boxd.sh.
 - An older cluster that doesn't take API keys directly answers with `key_not_direct`.

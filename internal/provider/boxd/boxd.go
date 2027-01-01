@@ -136,6 +136,9 @@ func (a *Adapter) Preflight(ctx context.Context) (info provider.AccountInfo, err
 	if err := a.checkVars(ctx, e, ""); err != nil {
 		return info, err
 	}
+	if err := a.checkProxies(ctx, e); err != nil {
+		return info, err
+	}
 	d, err := a.load(ctx, e, true)
 	if err != nil {
 		return info, err
@@ -193,6 +196,17 @@ func (a *Adapter) member(ctx context.Context, e errand) (*orgRow, error) {
 	return nil, f
 }
 
+// The public address of a machine finds a dev server by itself, also in one that is isolated.
+func (a *Adapter) checkProxies(ctx context.Context, e errand) error {
+	closed, err := unary(ctx, a, call{errand: e, method: getProxyAuth, lane: a.base, message: encodeName(a.c.Account.AccountID), replay: true}, decodeProxyAuth)
+	if err != nil || closed {
+		return err
+	}
+	f := provider.Reject(provider.FaultConfig, name, e.op, "the org leaves https://NAME.boxd.sh of each sandbox open to the internet, run: boxd manage defaults set proxy-auth on")
+	f.Status, f.Code = http.StatusOK, "proxy_auth_off"
+	return f
+}
+
 // Only the name of the machine keeps two creates of one lease apart, so a name that is taken is
 // looked at.
 func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observation, error) {
@@ -219,6 +233,9 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 		if err := a.checkVars(ctx, e, ""); err != nil {
 			return none, unsent(err)
 		}
+	}
+	if err := a.checkProxies(ctx, e); err != nil {
+		return none, unsent(err)
 	}
 	r, err := unary(ctx, a, call{errand: e, method: createVM, lane: l, message: createRequest{
 		name: s.Owner.Name(), org: a.c.Account.AccountID, size: size, labels: labels, egress: a.c.Egress, secrets: a.c.AllowHostBoundSecrets,
