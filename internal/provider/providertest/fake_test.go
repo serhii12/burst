@@ -1082,3 +1082,23 @@ own 'echo $$ > burst/pid; exec 3>"$1"; echo $$ >&3; exec sleep 30' x "$1"; own "
 		t.Errorf("the process that Destroy can't know: %v", err)
 	}
 }
+
+func TestDestroyEndsARecordedProcessFirst(t *testing.T) {
+	if _, err := exec.LookPath("perl"); err != nil {
+		t.Skip("no perl to start a session")
+	}
+	g := NewShellGuest(t)
+	g.killPIDOnly = true
+	life, ended := NewLifeline(t), make(chan struct{})
+	go func() {
+		defer close(ended)
+		g.spawn(t.Context(), []string{"bash", "-c", `mkdir burst; perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c 'echo $$ > burst/pid; exec 3>"$1"; echo $$ >&3; exec sleep 8' x "$1" &`, "x", life.Path}, time.Minute)
+	}()
+	life.PID()
+	begun := time.Now()
+	g.Destroy()
+	if took := time.Since(begun); took > 4*time.Second {
+		t.Errorf("Destroy waited %s for a process that it can end", took)
+	}
+	<-ended
+}

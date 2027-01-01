@@ -140,7 +140,6 @@ func (g *ShellGuest) Destroy() {
 	if !g.end(sessions) {
 		return
 	}
-	g.commands.Wait()
 	for range 3 {
 		for _, name := range []string{"cpid", "pid"} {
 			raw, _ := os.ReadFile(filepath.Join(g.WorkDir(), name))
@@ -148,6 +147,7 @@ func (g *ShellGuest) Destroy() {
 				syscall.Kill(-pid, syscall.SIGKILL)
 			}
 		}
+		g.commands.Wait()
 		if os.RemoveAll(g.Root) == nil {
 			return
 		}
