@@ -342,6 +342,7 @@ func TestCreateRefusesBadSpecs(t *testing.T) {
 		kind   provider.FaultKind
 	}{
 		"reaper":         {func(c *Config) { c.ReaperOnly = true }, func(*provider.Spec) {}, provider.FaultConfig},
+		"another size":   {func(c *Config) { c.Size = provider.SizeSmall }, func(s *provider.Spec) { s.Size = provider.SizeLarge }, provider.FaultConfig},
 		"no owner":       {nil, func(s *provider.Spec) { s.Owner = provider.Owner{} }, provider.FaultTerminal},
 		"other account":  {nil, func(s *provider.Spec) { s.Owner.AccountID = "x" }, provider.FaultTerminal},
 		"other cloud":    {nil, func(s *provider.Spec) { s.Owner.Provider = "boat" }, provider.FaultTerminal},
