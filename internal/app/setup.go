@@ -169,7 +169,8 @@ const exampleConfig = `{
     "hvn-main": { "provider": "heaven", "account_id": "00000000-0000-0000-0000-000000000000", "key_file": "secrets/heaven.key",
                   "max_live": 30, "starts_per_min": 20, "starts_per_hour": 200, "starts_per_day": 600, "max_http_inflight": 40 },
     "boat-main": { "provider": "boat", "account_id": "team_replace_me", "key_file": "secrets/boat.key",
-                   "max_live": 30, "starts_per_min": 10, "starts_per_hour": 55, "starts_per_day": 180, "max_http_inflight": 64 },
+                   "max_live": 30, "starts_per_min": 10, "starts_per_hour": 55, "starts_per_day": 180, "max_http_inflight": 64,
+                   "protected_ids": ["bx_replace_me"] },
     "a37-main": { "provider": "agent37", "account_id": "a37-burst", "key_file": "secrets/agent37.key",
                   "max_live": 16, "starts_per_min": 10, "starts_per_hour": 120, "starts_per_day": 400, "max_http_inflight": 32 }
   },
@@ -197,7 +198,7 @@ const reaperConfig = `{
   "accounts": {
     "ibx-main": { "provider": "instabox", "account_id": "ws_replace_me", "key_file": "secrets/instabox.key", "max_live": 1 },
     "hvn-main": { "provider": "heaven", "account_id": "00000000-0000-0000-0000-000000000000", "key_file": "secrets/heaven.key", "max_live": 1 },
-    "boat-main": { "provider": "boat", "account_id": "team_replace_me", "key_file": "secrets/boat.key", "max_live": 1 },
+    "boat-main": { "provider": "boat", "account_id": "team_replace_me", "key_file": "secrets/boat.key", "max_live": 1, "protected_ids": ["bx_replace_me"] },
     "a37-main": { "provider": "agent37", "account_id": "a37-burst", "key_file": "secrets/agent37.key", "max_live": 1 }
   }
 }

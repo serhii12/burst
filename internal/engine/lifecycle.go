@@ -63,7 +63,7 @@ func resumed(l lease.Lease) runState {
 	switch l.Phase {
 	case lease.Reserved, lease.Creating:
 		s.stage = stageCreating
-	case lease.Running: // the start may never have happened, and starting twice is safe
+	case lease.Running:
 		s.stage, s.started = stageStarting, true
 	case lease.Collecting:
 		s.stage, s.started = stageCollecting, true
@@ -104,10 +104,22 @@ func (s runState) ended(w lease.Work) runState {
 	return s
 }
 
+// distrusted drops what an earlier process wrote down, because nobody may look into the sandbox again.
+func (s runState) distrusted(w lease.Work) runState {
+	s.work = w
+	return s
+}
+
 func (s runState) repeated() runState {
 	if s.stage == stageStarting {
 		s.work = lease.Work{}
 	}
+	return s
+}
+
+// barren keeps everything in the sandbox: no job ran there, or nobody may trust its work.
+func (s runState) barren() runState {
+	s.started = false
 	return s
 }
 
@@ -158,15 +170,18 @@ const (
 	followStop
 	followEnded
 	followLost
+	followAbsent
+	followUnproven
 )
 
 const overflow = "the log went over its limit, the rest was cut"
 
 type watch struct {
-	halted  bool
-	left    time.Duration
-	overdue bool
-	quiet   time.Duration
+	halted   bool
+	left     time.Duration
+	unproven bool // no sign of the job in the time that its start gets
+	overdue  bool // after a look that found the job still busy, so a job that ended in time stays good
+	quiet    time.Duration
 }
 
 func (w watch) next() (followAction, lease.Work) {
@@ -175,6 +190,8 @@ func (w watch) next() (followAction, lease.Work) {
 		return followStop, lease.Work{Outcome: lease.OutcomeCanceled, Detail: "canceled"}
 	case w.left < workMargin:
 		return followStop, lease.Work{Outcome: lease.OutcomeExpired, Detail: "the job used up its ttl"}
+	case w.unproven:
+		return followUnproven, lease.Work{}
 	case w.overdue:
 		return followStop, lease.Work{Outcome: lease.OutcomeInfraFailed, Detail: "the job wrapper ignored its own timeout"}
 	case w.quiet > 0:
@@ -187,6 +204,8 @@ func heard(res guest.PollResult, offset int64) (followAction, lease.Work) {
 	switch {
 	case res.Lost:
 		return followLost, lease.Work{}
+	case res.Absent:
+		return followAbsent, lease.Work{}
 	case offset < res.Size:
 		return followMore, lease.Work{}
 	case res.Done:

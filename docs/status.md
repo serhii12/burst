@@ -28,6 +28,8 @@ No row in this table proves that a real account works.
 | Stop a run before the upload when the source contains a secret | [source_test.go](../internal/source/source_test.go) |
 | Check each returned patch in a temporary Git index, and refuse a hostile one | [patch_test.go](../internal/patch/patch_test.go) |
 | Delete expired sandboxes, and leave a sandbox without a valid signature alone | [reap_test.go](../internal/engine/reap_test.go) |
+| Finish and delete every sandbox of a wave while nobody reads the output | [wire_test.go](../internal/app/wire_test.go) |
+| Finish a job after a crash without starting it a second time | [reap_test.go](../internal/engine/reap_test.go) |
 | Call `burst` from TypeScript on Node 22 or newer | [blackbox.test.ts](../sdk/typescript/test/blackbox.test.ts) |
 | Call `burst` from Python 3.11 or newer, with threads or asyncio | [test_blackbox.py](../sdk/python/tests/test_blackbox.py) |
 | Install with `install.sh`, and refuse a file with a wrong checksum | [install_test.go](../internal/app/install_test.go) |

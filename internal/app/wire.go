@@ -53,7 +53,7 @@ func encode[T record](v T) ([]byte, error) {
 
 // put needs the lock.
 func (a *app) put(raw []byte, err error) {
-	if _, lost := a.Stdout.Write(raw); err == nil {
+	if lost := post(a.Stdout, raw); err == nil {
 		err = lost
 	}
 	if a.writeErr == nil {
@@ -62,24 +62,26 @@ func (a *app) put(raw []byte, err error) {
 }
 
 type resultLine struct {
-	Event   string        `json:"event"`
-	Lease   string        `json:"lease,omitempty"`
-	Task    string        `json:"task,omitempty"`
-	Profile string        `json:"profile,omitempty"`
-	Outcome lease.Outcome `json:"outcome"`
-	Cleanup lease.Cleanup `json:"cleanup"`
-	Exit    *int          `json:"exit,omitempty"`
-	Verdict string        `json:"verdict,omitempty"`
-	Patch   string        `json:"patch,omitempty"`
-	Report  string        `json:"report,omitempty"`
-	Skipped []string      `json:"skipped,omitempty"`
-	Detail  string        `json:"detail,omitempty"`
-	Next    string        `json:"next,omitzero"`
+	Event   string           `json:"event"`
+	Index   *int             `json:"index,omitempty"`
+	Lease   string           `json:"lease,omitempty"`
+	Task    string           `json:"task,omitempty"`
+	Profile string           `json:"profile,omitempty"`
+	Posture provider.Posture `json:"posture,omitempty"`
+	Outcome lease.Outcome    `json:"outcome"`
+	Cleanup lease.Cleanup    `json:"cleanup"`
+	Exit    *int             `json:"exit,omitempty"`
+	Verdict string           `json:"verdict,omitempty"`
+	Patch   string           `json:"patch,omitempty"`
+	Report  string           `json:"report,omitempty"`
+	Skipped []string         `json:"skipped,omitempty"`
+	Detail  string           `json:"detail,omitempty"`
+	Next    string           `json:"next,omitzero"`
 }
 
 func resultOf(l lease.Lease) resultLine {
 	return resultLine{
-		Event: "result", Lease: l.ID, Task: l.Name, Profile: l.Profile, Outcome: l.Outcome,
+		Event: "result", Lease: l.ID, Task: l.Name, Profile: l.Profile, Posture: l.Posture, Outcome: l.Outcome,
 		Cleanup: cmp.Or(l.Cleanup, lease.CleanupNone),
 		Exit:    l.Exit, Verdict: l.Verdict, Patch: l.PatchSHA, Report: reportDir(l), Skipped: l.Skipped, Detail: l.Detail,
 	}
@@ -120,6 +122,7 @@ type statusLine struct {
 	Pool       string              `json:"pool"`
 	Account    provider.AccountKey `json:"account"`
 	Profile    string              `json:"profile"`
+	Posture    provider.Posture    `json:"posture,omitempty"`
 	Phase      lease.Phase         `json:"phase"`
 	Attempt    int                 `json:"attempt"`
 	Created    time.Time           `json:"created"`
@@ -142,7 +145,7 @@ type statusLine struct {
 
 func statusOf(l lease.Lease) statusLine {
 	return statusLine{
-		Event: "status", Lease: l.ID, Wave: l.Wave, Task: l.Name, Pool: l.Pool, Account: l.Account, Profile: l.Profile,
+		Event: "status", Lease: l.ID, Wave: l.Wave, Task: l.Name, Pool: l.Pool, Account: l.Account, Profile: l.Profile, Posture: l.Posture,
 		Phase: l.Phase, Attempt: l.Attempt, Created: l.Created, Updated: l.Updated, Expires: l.Expires, RemoteID: l.RemoteID, Repo: l.Repo,
 		Outcome: l.Outcome, Exit: l.Exit, Cleanup: l.Cleanup, Evidence: l.Evidence, Detail: l.Detail,
 		Patch: l.PatchSHA, PatchBytes: l.PatchBytes, Verdict: l.Verdict, Report: reportDir(l), Skipped: l.Skipped, Debt: l.Debt(),
@@ -473,7 +476,7 @@ func (a *app) conclude(ctx context.Context, name string, code int, err error) in
 // settle keeps a command from passing for a success when a record got lost. It never
 // touches another code, above all not the one for a sandbox that may still exist.
 func (a *app) settle(ctx context.Context, code int) int {
-	lost := a.stdout.flush(a.Abort)
+	lost := a.stdout.flush()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.json && a.writeErr == nil {

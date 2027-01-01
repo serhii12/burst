@@ -6,6 +6,7 @@ from typing import Final, Literal, NotRequired, TypedDict
 EventKind = Literal[
     "exported",
     "left_out",
+    "waiting",
     "creating",
     "uploading",
     "started",
@@ -32,6 +33,12 @@ class EventRecord(TypedDict):
     # Job output for the kind log, else a note for a person.
     text: NotRequired[str]
 
+
+# Whose logins the sandbox could use. Missing for a strict one, which holds none.
+Posture = Literal[
+    "agent_proxy",
+    "agent_login",
+]
 
 # How the work ended. Empty means not yet.
 Outcome = Literal[
@@ -68,11 +75,14 @@ class ResultRecord(TypedDict):
     """How one job ended, and whether its sandbox is gone."""
 
     event: Literal["result"]
+    # Place of the job in the wave, from 0. Results come as the jobs end, in any order. Missing after collect.
+    index: NotRequired[int]
     # Missing when the job never got a sandbox.
     lease: NotRequired[str]
     # Name of the job.
     task: NotRequired[str]
     profile: NotRequired[str]
+    posture: NotRequired[Posture]
     outcome: Outcome
     cleanup: Cleanup
     # Exit code of the job itself.
@@ -151,6 +161,7 @@ class StatusRecord(TypedDict):
     pool: str
     account: Account
     profile: str
+    posture: NotRequired[Posture]
     phase: Phase
     attempt: int
     created: str
@@ -417,9 +428,9 @@ WireRecord = (
 # What each record holds, for a check at run time. A list has the only words that fit, and a field with a question mark may be missing.
 FORMS: Final[dict[str, object]] = {
     "EventRecord": { "time": "string", "event": "EventKind", "lease?": "string", "task?": "string", "profile?": "string", "text?": "string" },
-    "ResultRecord": { "event": ["result"], "lease?": "string", "task?": "string", "profile?": "string", "outcome": "Outcome", "cleanup": "Cleanup", "exit?": "integer", "verdict?": "VerdictLevel", "patch?": "string", "report?": "string", "skipped?": "string[]", "detail?": "string", "next?": "string" },
+    "ResultRecord": { "event": ["result"], "index?": "count", "lease?": "string", "task?": "string", "profile?": "string", "posture?": "Posture", "outcome": "Outcome", "cleanup": "Cleanup", "exit?": "integer", "verdict?": "VerdictLevel", "patch?": "string", "report?": "string", "skipped?": "string[]", "detail?": "string", "next?": "string" },
     "DoneRecord": { "event": ["done"], "wave": "string", "exit": "ExitCode", "next?": "string" },
-    "StatusRecord": { "event": ["status"], "lease": "string", "wave?": "string", "task?": "string", "pool": "string", "account": "Account", "profile": "string", "phase": "Phase", "attempt": "count", "created": "string", "updated": "string", "expires": "string", "remote_id?": "string", "repo?": "string", "outcome": "Outcome", "exit?": "integer", "cleanup": "Cleanup", "evidence?": "Evidence", "detail?": "string", "patch?": "string", "patch_bytes?": "count", "verdict?": "VerdictLevel", "report?": "string", "skipped?": "string[]", "debt": "boolean" },
+    "StatusRecord": { "event": ["status"], "lease": "string", "wave?": "string", "task?": "string", "pool": "string", "account": "Account", "profile": "string", "posture?": "Posture", "phase": "Phase", "attempt": "count", "created": "string", "updated": "string", "expires": "string", "remote_id?": "string", "repo?": "string", "outcome": "Outcome", "exit?": "integer", "cleanup": "Cleanup", "evidence?": "Evidence", "detail?": "string", "patch?": "string", "patch_bytes?": "count", "verdict?": "VerdictLevel", "report?": "string", "skipped?": "string[]", "debt": "boolean" },
     "VerdictRecord": { "version": "count", "sha256": "string", "bytes": "count", "policy_hash": "string", "files": "VerdictFile[]", "findings": "VerdictFinding[]", "level": "VerdictLevel" },
     "ReapReportRecord": { "time": "string", "busy?": "boolean", "accounts": "ReapAccount[]" },
     "CheckRecord": { "check": "string", "level": "CheckLevel", "detail?": "string", "next?": "string" },
@@ -432,12 +443,13 @@ FORMS: Final[dict[str, object]] = {
     "ReapAccount": { "account": "string", "seen": "count", "kept": "count", "deleted": "count", "pending": "count", "failed": "count", "alerts": "count", "debt?": "count", "list_ok": "boolean", "errors?": "string[]", "items?": "ReapItem[]" },
     "ReapItem": { "action": "ReapAction", "reason": "string", "id?": "string", "lease?": "string" },
     "ExitCode": [0, 1, 2, 3, 4, 130],
-    "EventKind": ["exported", "left_out", "creating", "uploading", "started", "log", "collecting", "deleting", "finished", "retry", "warning", "alert", "cleanup_failed"],
+    "EventKind": ["exported", "left_out", "waiting", "creating", "uploading", "started", "log", "collecting", "deleting", "finished", "retry", "warning", "alert", "cleanup_failed"],
     "Outcome": ["", "ok", "job_failed", "infra_failed", "canceled", "expired", "lost", "log_overflow", "patch_rejected"],
     "Cleanup": ["none", "pending", "removing", "confirmed", "blocked"],
     "Phase": ["reserved", "creating", "ready", "running", "collecting", "deleting", "deleted", "abandoned"],
     "Evidence": ["provider_confirmed", "op_completed", "not_found_verified", "abandoned_uncreated"],
     "VerdictLevel": ["", "clean", "warn", "reject"],
+    "Posture": ["agent_proxy", "agent_login"],
     "CheckLevel": ["ok", "warn", "fail"],
     "ReapAction": ["keep", "delete", "would_delete", "pending", "failed", "alert", "close"],
     "DemoStep": ["secret_scan", "clean_job", "hostile_patch", "done"],

@@ -15,11 +15,14 @@ export interface EventRecord {
 /** How one job ended, and whether its sandbox is gone. */
 export interface ResultRecord {
   readonly event: "result";
+  /** Place of the job in the wave, from 0. Results come as the jobs end, in any order. Missing after collect. */
+  readonly index?: number;
   /** Missing when the job never got a sandbox. */
   readonly lease?: string;
   /** Name of the job. */
   readonly task?: string;
   readonly profile?: string;
+  readonly posture?: Posture;
   readonly outcome: Outcome;
   readonly cleanup: Cleanup;
   /** Exit code of the job itself. */
@@ -56,6 +59,7 @@ export interface StatusRecord {
   readonly pool: string;
   readonly account: Account;
   readonly profile: string;
+  readonly posture?: Posture;
   readonly phase: Phase;
   readonly attempt: number;
   readonly created: string;
@@ -246,7 +250,7 @@ export type ExitCode =
   | 130; // Interrupted. Every sandbox is gone.
 
 /** What happened. */
-export type EventKind = "exported" | "left_out" | "creating" | "uploading" | "started" | "log" | "collecting" | "deleting" | "finished" | "retry" | "warning" | "alert" | "cleanup_failed";
+export type EventKind = "exported" | "left_out" | "waiting" | "creating" | "uploading" | "started" | "log" | "collecting" | "deleting" | "finished" | "retry" | "warning" | "alert" | "cleanup_failed";
 
 /** How the work ended. Empty means not yet. */
 export type Outcome = "" | "ok" | "job_failed" | "infra_failed" | "canceled" | "expired" | "lost" | "log_overflow" | "patch_rejected";
@@ -262,6 +266,9 @@ export type Evidence = "provider_confirmed" | "op_completed" | "not_found_verifi
 
 /** How a review ended. Empty means that there was none. */
 export type VerdictLevel = "" | "clean" | "warn" | "reject";
+
+/** Whose logins the sandbox could use. Missing for a strict one, which holds none. */
+export type Posture = "agent_proxy" | "agent_login";
 
 /** How a check of the doctor ended. */
 export type CheckLevel = "ok" | "warn" | "fail";
@@ -291,9 +298,9 @@ export type WireRecord =
 /** What each record holds, for a check at run time. A list has the only words that fit, and a field with a question mark may be missing. */
 export const FORMS = {
   "EventRecord": { "time": "string", "event": "EventKind", "lease?": "string", "task?": "string", "profile?": "string", "text?": "string" },
-  "ResultRecord": { "event": ["result"], "lease?": "string", "task?": "string", "profile?": "string", "outcome": "Outcome", "cleanup": "Cleanup", "exit?": "integer", "verdict?": "VerdictLevel", "patch?": "string", "report?": "string", "skipped?": "string[]", "detail?": "string", "next?": "string" },
+  "ResultRecord": { "event": ["result"], "index?": "count", "lease?": "string", "task?": "string", "profile?": "string", "posture?": "Posture", "outcome": "Outcome", "cleanup": "Cleanup", "exit?": "integer", "verdict?": "VerdictLevel", "patch?": "string", "report?": "string", "skipped?": "string[]", "detail?": "string", "next?": "string" },
   "DoneRecord": { "event": ["done"], "wave": "string", "exit": "ExitCode", "next?": "string" },
-  "StatusRecord": { "event": ["status"], "lease": "string", "wave?": "string", "task?": "string", "pool": "string", "account": "Account", "profile": "string", "phase": "Phase", "attempt": "count", "created": "string", "updated": "string", "expires": "string", "remote_id?": "string", "repo?": "string", "outcome": "Outcome", "exit?": "integer", "cleanup": "Cleanup", "evidence?": "Evidence", "detail?": "string", "patch?": "string", "patch_bytes?": "count", "verdict?": "VerdictLevel", "report?": "string", "skipped?": "string[]", "debt": "boolean" },
+  "StatusRecord": { "event": ["status"], "lease": "string", "wave?": "string", "task?": "string", "pool": "string", "account": "Account", "profile": "string", "posture?": "Posture", "phase": "Phase", "attempt": "count", "created": "string", "updated": "string", "expires": "string", "remote_id?": "string", "repo?": "string", "outcome": "Outcome", "exit?": "integer", "cleanup": "Cleanup", "evidence?": "Evidence", "detail?": "string", "patch?": "string", "patch_bytes?": "count", "verdict?": "VerdictLevel", "report?": "string", "skipped?": "string[]", "debt": "boolean" },
   "VerdictRecord": { "version": "count", "sha256": "string", "bytes": "count", "policy_hash": "string", "files": "VerdictFile[]", "findings": "VerdictFinding[]", "level": "VerdictLevel" },
   "ReapReportRecord": { "time": "string", "busy?": "boolean", "accounts": "ReapAccount[]" },
   "CheckRecord": { "check": "string", "level": "CheckLevel", "detail?": "string", "next?": "string" },
@@ -306,12 +313,13 @@ export const FORMS = {
   "ReapAccount": { "account": "string", "seen": "count", "kept": "count", "deleted": "count", "pending": "count", "failed": "count", "alerts": "count", "debt?": "count", "list_ok": "boolean", "errors?": "string[]", "items?": "ReapItem[]" },
   "ReapItem": { "action": "ReapAction", "reason": "string", "id?": "string", "lease?": "string" },
   "ExitCode": [0, 1, 2, 3, 4, 130],
-  "EventKind": ["exported", "left_out", "creating", "uploading", "started", "log", "collecting", "deleting", "finished", "retry", "warning", "alert", "cleanup_failed"],
+  "EventKind": ["exported", "left_out", "waiting", "creating", "uploading", "started", "log", "collecting", "deleting", "finished", "retry", "warning", "alert", "cleanup_failed"],
   "Outcome": ["", "ok", "job_failed", "infra_failed", "canceled", "expired", "lost", "log_overflow", "patch_rejected"],
   "Cleanup": ["none", "pending", "removing", "confirmed", "blocked"],
   "Phase": ["reserved", "creating", "ready", "running", "collecting", "deleting", "deleted", "abandoned"],
   "Evidence": ["provider_confirmed", "op_completed", "not_found_verified", "abandoned_uncreated"],
   "VerdictLevel": ["", "clean", "warn", "reject"],
+  "Posture": ["agent_proxy", "agent_login"],
   "CheckLevel": ["ok", "warn", "fail"],
   "ReapAction": ["keep", "delete", "would_delete", "pending", "failed", "alert", "close"],
   "DemoStep": ["secret_scan", "clean_job", "hostile_patch", "done"],

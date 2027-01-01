@@ -7,7 +7,7 @@ import type { Known } from "./errors.js";
 import type { Invocation } from "./argv.js";
 import { START, step } from "./lifecycle.js";
 import type { Happening } from "./lifecycle.js";
-import type { EventRecord, ExitCode } from "./records.gen.js";
+import type { EventRecord, ExitCode, ResultRecord } from "./records.gen.js";
 import { Lines, Seen, isExitCode } from "./stream.js";
 
 export const MAX_STDERR = 64 * 1024;
@@ -16,6 +16,7 @@ export const MAX_WAITING_BYTES = 16 * 1024 * 1024;
 /** How long one onEvent may take after the end of burst, and all of them after a stop. */
 export const MAX_LAST_MS = 5000;
 export const MAX_STOPPED_MS = 1000;
+const NO_LIMIT_MS = 2 ** 31 - 1; // the longest timer of Node, 24 days
 
 /** How to watch and stop one call. */
 export interface CallOptions {
@@ -25,6 +26,12 @@ export interface CallOptions {
   readonly abort?: AbortSignal;
   /** Sees each event in order. A promise is awaited before the next event. When it throws, the jobs are stopped. */
   readonly onEvent?: (event: EventRecord) => unknown;
+  /**
+   * Sees the result of each job as soon as that job has ended and its sandbox is settled, while the others
+   * still run. A promise is awaited before the next result, but holds up no event. It may take as
+   * long as it needs: the call waits for it, unless it was stopped. When it throws, the jobs are stopped.
+   */
+  readonly onResult?: (result: ResultRecord) => unknown;
 }
 
 export interface Host {
@@ -68,17 +75,20 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
   };
   const fail = (message: string, cause: unknown): void => {
     failure ??= { message, cause };
+    results.halt();
     move("stop");
   };
-  const observer = new Observer(watch.onEvent, (cause) => fail("onEvent failed, so the jobs were stopped", cause));
+  const events = new Observer("onEvent", watch.onEvent, MAX_LAST_MS, (cause) => fail("onEvent failed, so the jobs were stopped", cause));
+  const results = new Observer("onResult", watch.onResult, NO_LIMIT_MS, (cause) => fail("onResult failed, so the jobs were stopped", cause));
 
   child.stderr?.on("data", (chunk: Buffer) => tail.add(chunk));
   child.stdout?.on("data", (chunk: Buffer) => {
     if (broken) return; // keep reading, or burst waits for the pipe and not for its sandboxes
     try {
       for (const line of lines.push(chunk)) {
-        const event = seen.add(line);
-        if (event !== undefined) observer.offer(event, Buffer.byteLength(line));
+        const { kind, record } = seen.add(line);
+        if (kind === "EventRecord") events.offer(record, Buffer.byteLength(line));
+        else if (kind === "ResultRecord") results.offer(structuredClone(record), 0); // never more than jobs, and nothing that onResult writes reaches the outcome
       }
     } catch (cause) {
       broken = true;
@@ -103,7 +113,8 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
       });
       child.once("close", (...how) => resolve(how));
     });
-    await observer.end(stopped.signal);
+    await Promise.all([events.end(stopped.signal), results.end(stopped.signal)]);
+    seen.arrange();
   } finally {
     move("closed");
     clearTimeout(timer);
@@ -161,48 +172,59 @@ class Tail {
   }
 }
 
-/** Calls onEvent for one event after the other. A slow one gets a queue, and that has an end. */
-class Observer {
-  #waiting: { readonly event: EventRecord; readonly size: number }[] = [];
+/** Shows one record after the other. A slow observer gets a queue, and that has an end. */
+class Observer<T> {
+  #waiting: { readonly record: T; readonly size: number }[] = [];
   #bytes = 0;
   #busy: Promise<void> | undefined;
   #failed = false;
-  readonly #see: CallOptions["onEvent"];
+  #halted = false;
+  readonly #name: string;
+  readonly #see: ((record: T) => unknown) | undefined;
+  readonly #last: number;
   readonly #onFail: (cause: unknown) => void;
 
-  constructor(see: CallOptions["onEvent"], onFail: (cause: unknown) => void) {
+  constructor(name: string, see: ((record: T) => unknown) | undefined, last: number, onFail: (cause: unknown) => void) {
+    this.#name = name;
     this.#see = see;
+    this.#last = last;
     this.#onFail = onFail;
   }
 
-  offer(event: EventRecord, size: number): void {
-    if (this.#failed || this.#see === undefined) return;
+  offer(record: T, size: number): void {
+    if (this.#failed || this.#halted || this.#see === undefined) return;
     if (this.#busy === undefined) {
-      this.#show(event);
+      this.#show(record);
       return;
     }
-    this.#waiting.push({ event, size });
+    this.#waiting.push({ record, size });
     this.#bytes += size;
     // Slowing burst down is no way out: it would wait for the pipe and not for its sandboxes.
-    if (this.#waiting.length > MAX_WAITING_EVENTS || this.#bytes > MAX_WAITING_BYTES) this.#fail(new Error("onEvent is too slow for the events of this call"));
+    if (size > 0 && (this.#waiting.length > MAX_WAITING_EVENTS || this.#bytes > MAX_WAITING_BYTES)) this.#fail(new Error(`${this.#name} is too slow for the events of this call`));
   }
 
-  /** Waits for the last event, but not for an onEvent that hangs. After a stop it hurries. */
+  /** Shows nothing more, because the call has failed already. */
+  halt(): void {
+    this.#halted = true;
+    this.#waiting = [];
+  }
+
+  /** Waits for the last record, but not for an onEvent that hangs. After a stop it hurries. */
   async end(stopped: AbortSignal): Promise<void> {
     while (this.#busy !== undefined && !this.#failed && !stopped.aborted) {
-      if (!(await within(MAX_LAST_MS, this.#busy, stopped)) && !stopped.aborted) this.#fail(new Error("onEvent never ended"));
+      if (!(await within(this.#last, this.#busy, stopped)) && !stopped.aborted) this.#fail(new Error(`${this.#name} never ended`));
     }
     if (stopped.aborted) await within(MAX_STOPPED_MS, this.#drained());
-    this.#failed = true; // nothing may call onEvent after the end of the call
+    this.#failed = true; // nothing may call an observer after the end of the call
   }
 
   async #drained(): Promise<void> {
     while (this.#busy !== undefined && !this.#failed) await this.#busy;
   }
 
-  #show(event: EventRecord): void {
+  #show(record: T): void {
     try {
-      const answer = this.#see?.(event);
+      const answer = this.#see?.(record);
       if (typeof answer !== "object" || answer === null || !("then" in answer)) return;
       this.#busy = Promise.resolve(answer).then(() => this.#next(), (cause: unknown) => this.#fail(cause));
     } catch (cause) {
@@ -216,7 +238,7 @@ class Observer {
       const first = this.#waiting.shift();
       if (first === undefined) return;
       this.#bytes -= first.size;
-      this.#show(first.event);
+      this.#show(first.record);
     }
   }
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import math
 import os
@@ -14,7 +15,8 @@ from unittest import mock
 
 from support import ROOT, Case, executable
 
-from burst_sandbox import BurstError, JobInput, _argv
+import burst_sandbox
+from burst_sandbox import BurstError, JobInput, _argv, _records
 from burst_sandbox import _binary
 from burst_sandbox._lifecycle import ABORT_AFTER, Happening, State, step
 from burst_sandbox._session import Session
@@ -45,6 +47,21 @@ def after(command: str, *lines: str) -> Seen:
     for line in lines:
         seen.add(line)
     return seen
+
+
+class Package(Case):
+    def test_every_word_and_record_of_a_call_has_a_public_name(self) -> None:
+        # These belong to commands that the SDK doesn't have.
+        private = {"DemoRecord", "DemoStep", "VersionRecord", "WireRecord", "FORMS"}
+        made = {name for name in vars(_records) if name[0].isupper()} - {"Final", "Literal", "NotRequired", "TypedDict"} - private
+        self.assertIn("Posture", made)
+        self.assertEqual(made - set(burst_sandbox.__all__), set())
+        for name in burst_sandbox.__all__:
+            self.assertTrue(hasattr(burst_sandbox, name), name)
+
+    def test_the_async_adapter_knows_each_type(self) -> None:
+        tree = ast.parse((ROOT / "sdk/python/src/burst_sandbox/_async.py").read_text())
+        self.assertEqual([node.lineno for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "Any"], [])
 
 
 class Stream(Case):
@@ -140,8 +157,13 @@ class Stream(Case):
     def test_each_command_has_its_own_records_in_one_order(self) -> None:
         for command in ("run", "wave", "collect"):
             after(command, EVENT, EVENT, RESULT, RESULT, error(2), done(2))
+            if command == "wave":
+                after(command, EVENT, RESULT, EVENT, RESULT, EVENT, error(2), done(2))
+            else:
+                with self.assertRaisesRegex(ValueError, "no place"):
+                    after(command, RESULT, EVENT)
             after(command, error(4))
-            for lines in ((RESULT, EVENT), (done(0), done(0)), (error(2), error(2)), (done(0), RESULT), (REPORT,), (check("ok"),)):
+            for lines in ((done(0), EVENT), (error(2), RESULT), (done(0), done(0)), (error(2), error(2)), (done(0), RESULT), (REPORT,), (check("ok"),)):
                 with self.assertRaisesRegex(ValueError, "no place"):
                     after(command, *lines)
         after("reap", REPORT, error(1))
@@ -195,8 +217,8 @@ class Stream(Case):
 class Arguments(Case):
     def test_options_become_flags_and_a_value_never_becomes_a_flag(self) -> None:
         self.assertEqual(
-            _argv.run(["bash", "-c", "--json"], {"name": "--all", "profiles": ["a", "b"], "reports": ["x", "y"], "strict": True, "no_collect_on_cancel": False, "max_log": 5}).args,
-            ("run", "--json", "--profile=a,b", "--strict", "--report=x", "--report=y", "--max-log=5", "--name=--all", "--", "bash", "-c", "--json"),
+            _argv.run(["bash", "-c", "--json"], {"name": "--all", "profiles": ["a", "b"], "reports": ["x", "y"], "strict": True, "no_collect_on_cancel": False, "max_log": 5, "max_report": 6}).args,
+            ("run", "--json", "--profile=a,b", "--strict", "--report=x", "--report=y", "--max-log=5", "--max-report=6", "--name=--all", "--", "bash", "-c", "--json"),
         )
         self.assertEqual(
             _argv.wave(None, 3, ["t", "{i}"], {"parallel": 2, "size": "s"}).args, ("wave", "--json", "--size=s", "--parallel=2", "--shards=3", "--", "t", "{i}")

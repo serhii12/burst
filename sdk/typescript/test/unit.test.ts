@@ -118,10 +118,12 @@ test("each exit code needs a reason", () => {
 });
 
 test("each command has its own records, in one order", () => {
+  after("wave", EVENT, RESULT, EVENT, RESULT, EVENT, error(2), done(2));
+  for (const command of ["run", "collect"]) assert.throws(() => after(command, RESULT, EVENT), /no place/, command);
   for (const command of ["run", "wave", "collect"]) {
     after(command, EVENT, EVENT, RESULT, RESULT, error(2), done(2));
     after(command, error(4));
-    for (const lines of [[RESULT, EVENT], [done(0), done(0)], [error(2), error(2)], [done(0), RESULT], [REPORT], [check("ok")]]) assert.throws(() => after(command, ...lines), /no place/, `${command} ${lines}`);
+    for (const lines of [[done(0), EVENT], [error(2), RESULT], [done(0), done(0)], [error(2), error(2)], [done(0), RESULT], [REPORT], [check("ok")]]) assert.throws(() => after(command, ...lines), /no place/, `${command} ${lines}`);
   }
   after("reap", REPORT, error(1));
   after("doctor", check("ok"), check("ok"), error(1));
@@ -131,8 +133,8 @@ test("each command has its own records, in one order", () => {
 });
 
 test("options become flags, and a value never becomes a flag", () => {
-  assert.deepEqual(argv.run(["bash", "-c", "--json"], { name: "--all", profiles: ["a", "b"], reports: ["x", "y"], strict: true, noCollectOnCancel: false, maxLog: 5 }).args, [
-    "run", "--json", "--profile=a,b", "--strict", "--report=x", "--report=y", "--max-log=5", "--name=--all", "--", "bash", "-c", "--json",
+  assert.deepEqual(argv.run(["bash", "-c", "--json"], { name: "--all", profiles: ["a", "b"], reports: ["x", "y"], strict: true, noCollectOnCancel: false, maxLog: 5, maxReport: 6 }).args, [
+    "run", "--json", "--profile=a,b", "--strict", "--report=x", "--report=y", "--max-log=5", "--max-report=6", "--name=--all", "--", "bash", "-c", "--json",
   ]);
   assert.deepEqual(argv.wave({ shards: 3, command: ["t", "{i}"] }, { parallel: 2, size: "s" }).args, ["wave", "--json", "--size=s", "--parallel=2", "--shards=3", "--", "t", "{i}"]);
   assert.deepEqual(argv.apply("l1", { check: true, threeWay: true, allowPaths: ["-x"] }).args, ["apply", "--json", "--check", "--3way", "--allow-path=-x", "l1"]);

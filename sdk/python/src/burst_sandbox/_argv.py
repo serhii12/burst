@@ -43,6 +43,8 @@ class JobOptions(TypedDict, total=False):
     attempts: int
     #: Log limit of each job in bytes.
     max_log: int
+    #: Limit of all reports of a job in bytes, up to 256 MiB.
+    max_report: int
 
 
 class RunOptions(JobOptions, total=False):
@@ -119,6 +121,7 @@ _JOB: Final[Flags] = {
     "reports": ("report", "each"),
     "attempts": ("attempts", "count"),
     "max_log": ("max-log", "count"),
+    "max_report": ("max-report", "count"),
 }
 
 

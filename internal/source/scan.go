@@ -253,6 +253,21 @@ func (s *scanner) result() error {
 	return &SecretError{Findings: s.found}
 }
 
+func FileHoldsToken(ctx context.Context, name string) (string, bool, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return "", false, err
+	}
+	defer f.Close()
+	s := newScanner(nil, nil)
+	// Only here: a tree may name a placeholder, but what an agent sends home must not.
+	s.rules = append(s.rules, rule{id: "proxy_placeholder", prefix: "bxds_", min: 8, extra: "_-"})
+	if _, err := s.scan(name, fsx.Stoppable(ctx, f)); err != nil || len(s.found) == 0 {
+		return "", false, err
+	}
+	return s.found[0].Rule, true, nil
+}
+
 func HoldsToken(text string, own []fsx.Secret) (string, bool) {
 	s := newScanner(own, nil)
 	s.window([]byte(text), len(text), '\n', true)

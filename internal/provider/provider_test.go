@@ -2,8 +2,10 @@ package provider_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"strings"
 	"testing"
@@ -212,5 +214,118 @@ func TestFaultText(t *testing.T) {
 	now := time.Now()
 	if w := (&provider.Fault{RetryAfter: time.Second, RetryAt: now.Add(5 * time.Second)}).Wait(now); w != 5*time.Second {
 		t.Errorf("Wait = %s", w)
+	}
+}
+
+func TestPosture(t *testing.T) {
+	type row struct {
+		Posture provider.Posture `json:"posture,omitempty"`
+	}
+	for p, want := range map[provider.Posture]string{provider.PostureStrict: `{}`, provider.PostureAgentProxy: `{"posture":"agent_proxy"}`, provider.PostureAgentLogin: `{"posture":"agent_login"}`} {
+		raw, err := json.Marshal(row{p})
+		var back row
+		if err != nil || string(raw) != want || json.Unmarshal(raw, &back) != nil || back.Posture != p {
+			t.Errorf("%d: %s %v, back %d", p, raw, err, back.Posture)
+		}
+		if got, ok := provider.ParsePosture(p.String()); !ok || got != p {
+			t.Errorf("%q: %d", p, got)
+		}
+	}
+	if _, err := json.Marshal(row{provider.PostureAgentLogin + 1}); err == nil {
+		t.Error("wrote a posture that nobody knows")
+	}
+	got := row{provider.PostureAgentProxy}
+	if err := json.Unmarshal([]byte(`{"posture":"root"}`), &got); err == nil {
+		t.Errorf("read a posture that nobody knows as %q", got.Posture)
+	}
+	if (provider.Traits{}).Posture != provider.PostureStrict {
+		t.Error("an Adapter that says nothing isn't strict")
+	}
+}
+
+// touched fails a test that lets a request through, and lists one sandbox.
+type touched struct {
+	provider.Provider
+	calls []string
+	sb    provider.Sandbox
+}
+
+func (c *touched) call(op string, ref provider.Ref) { c.calls = append(c.calls, op+" "+ref.ID) }
+
+func (*touched) Traits() provider.Traits { return provider.Traits{Provider: "x"} }
+
+func (c *touched) Inspect(_ context.Context, ref provider.Ref) (provider.Observation, error) {
+	c.call("inspect", ref)
+	return provider.Observation{Ref: ref}, nil
+}
+
+func (c *touched) List(context.Context, string) iter.Seq2[provider.Sandbox, error] {
+	return func(yield func(provider.Sandbox, error) bool) {
+		other := c.sb
+		other.ID = "other"
+		_ = yield(c.sb, nil) && yield(other, nil)
+	}
+}
+
+func (c *touched) Exec(_ context.Context, ref provider.Ref, _ provider.Command) (provider.ExecResult, error) {
+	c.call("exec", ref)
+	return provider.ExecResult{}, nil
+}
+
+func (c *touched) Put(_ context.Context, ref provider.Ref, _ string, _ io.ReaderAt, _ int64) error {
+	c.call("put", ref)
+	return nil
+}
+
+func (c *touched) Get(_ context.Context, ref provider.Ref, _ string, _ io.Writer, _ int64) (int64, error) {
+	c.call("get", ref)
+	return 0, nil
+}
+
+func (c *touched) Delete(_ context.Context, ref provider.Ref, _ string) (provider.Observation, error) {
+	c.call("delete", ref)
+	return provider.Observation{Ref: ref}, nil
+}
+
+func TestProtect(t *testing.T) {
+	owner := provider.Owner{Lease: "l1", Sig: "s"}
+	labels := map[string]string{provider.LabelLease: "l1"}
+	c := &touched{sb: provider.Sandbox{ID: "golden", Owner: owner, RawLabels: labels}}
+	if provider.Protect(c, nil) != provider.Provider(c) {
+		t.Error("a wrapper that protects nothing")
+	}
+	p, ctx := provider.Protect(c, []string{"golden"}), t.Context()
+	all := func(ref provider.Ref) map[string]error {
+		_, inspect := p.Inspect(ctx, ref)
+		_, exec := p.Exec(ctx, ref, provider.Command{})
+		_, get := p.Get(ctx, ref, "", nil, 0)
+		_, remove := p.Delete(ctx, ref, "k")
+		return map[string]error{"inspect": inspect, "exec": exec, "put": p.Put(ctx, ref, "", nil, 0), "get": get, "delete": remove}
+	}
+	for op, err := range all(provider.Ref{ID: "golden", DeleteOp: "op"}) {
+		if f := provider.AsFault(err); f == nil || f.Code != provider.CodeProtected || f.Effect != provider.EffectRejected || f.Kind != provider.FaultIsolation {
+			t.Errorf("%s: %v", op, err)
+		}
+	}
+	if len(c.calls) != 0 {
+		t.Errorf("the cloud saw %v", c.calls)
+	}
+	for op, err := range all(provider.Ref{ID: "other"}) {
+		if err != nil {
+			t.Errorf("%s: %v", op, err)
+		}
+	}
+	if len(c.calls) != 5 {
+		t.Errorf("the cloud saw %v", c.calls)
+	}
+	var rows []provider.Sandbox
+	for sb, err := range p.List(ctx, "p") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, sb)
+	}
+	if len(rows) != 2 || rows[0].Owner != (provider.Owner{}) || rows[0].RawLabels[provider.LabelLease] != "l1" || rows[1].Owner != owner {
+		t.Errorf("%+v", rows)
 	}
 }

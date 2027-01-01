@@ -3,6 +3,9 @@ package lease
 import (
 	"cmp"
 	"fmt"
+	"time"
+
+	"github.com/serhii12/burst/internal/provider"
 )
 
 type Phase string
@@ -178,12 +181,25 @@ func (e BootEnds) step(l Lease) (Lease, error) {
 	return l, err
 }
 
-type JobBegins struct{ MaxLog int64 }
+type JobBegins struct {
+	MaxLog int64
+	Until  time.Time
+}
 
 func (e JobBegins) step(l Lease) (Lease, error) {
 	l, err := l.enter(Running)
-	l.MaxLog = e.MaxLog
+	l.MaxLog, l.RunUntil = e.MaxLog, e.Until.UTC().Round(0)
 	return l, err
+}
+
+type StartConfirmed struct{}
+
+func (StartConfirmed) step(l Lease) (Lease, error) {
+	if l.Phase != Running {
+		return l, misfit(l, "no job is starting")
+	}
+	l.StartAck = true
+	return l, nil
 }
 
 type JobEnds struct{ Work Work }
@@ -323,7 +339,12 @@ func (l Lease) Validate() error {
 	}
 	booted := l.Phase == Ready || l.Phase == Running || l.Phase == Collecting
 	collected := l.Phase == Collecting || l.Phase == Deleting || l.Phase == Deleted
+	began := l.Phase == Running || collected
 	switch {
+	case l.TimeoutNS < 0 || l.MaxReport < 0 || l.Size > provider.SizeLarge || l.Posture > provider.PostureAgentLogin:
+		return misfit(l, "a limit, the size or the posture is out of range")
+	case !began && (l.StartAck || !l.RunUntil.IsZero()):
+		return misfit(l, "no job can have begun")
 	case !cleanup:
 		return misfit(l, "the cleanup can't be %q", l.Cleanup)
 	case !sandbox:

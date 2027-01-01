@@ -24,6 +24,7 @@ const (
 	confirmLimit  = 20 * time.Second
 	reapConfirm   = 5 * time.Second
 	lockLimit     = 10 * time.Second
+	agentMaxTTL   = 12 * time.Hour
 )
 
 const (
@@ -33,6 +34,7 @@ const (
 	errRemoving  = engineError("the cloud accepted the delete but hasn't finished it")
 	errStuck     = engineError("every slot belongs to a sandbox that may still exist, run: burst reap")
 	errForeign   = engineError("the cloud doesn't prove that it's ours")
+	errPaysTwice = engineError("--retry-after-start could pay for the same agent work twice, so only a strict profile takes it")
 	errOwed      = engineError("a deletion for this lease is still open, run: burst reap")
 )
 
@@ -58,6 +60,8 @@ type Profile struct {
 	BootTimeout  time.Duration
 	NativeDelete bool
 }
+
+func (p Profile) posture() provider.Posture { return p.Provider.Traits().Posture }
 
 type Event struct {
 	Time    time.Time `json:"time"`
@@ -98,10 +102,14 @@ func New(o Options) *Engine {
 			o.Profiles[i].BootTimeout = 180 * time.Second
 		}
 	}
-	return &Engine{
+	e := &Engine{
 		store: o.Store, keys: o.Keys, pool: o.Pool, profiles: o.Profiles, policy: o.Policy,
-		patchDir: o.PatchDir, events: o.Events, gate: newGate(o.Store),
+		patchDir: o.PatchDir, events: o.Events,
 	}
+	e.gate = newGate(o.Store, func(l lease.Lease, until time.Time) {
+		e.emit("waiting", l, "every start of this time window is used, the next one is free at %s", until.UTC().Format(time.RFC3339))
+	})
+	return e
 }
 
 func (e *Engine) emit(kind string, l lease.Lease, format string, args ...any) {
@@ -160,9 +168,21 @@ func (e *Engine) ask(ctx context.Context, profiles []Profile) []PreflightResult 
 	return out
 }
 
-func (e *Engine) Check(names []string, ttl time.Duration, sourceBytes int64) error {
-	_, err := e.eligible(names, ttl, sourceBytes)
-	return err
+type Choice struct {
+	Profiles []string
+	Posture  provider.Posture
+}
+
+func (e *Engine) Check(names []string, ttl time.Duration, sourceBytes int64) (Choice, error) {
+	profiles, err := e.eligible(names, ttl, sourceBytes)
+	if err != nil {
+		return Choice{}, err
+	}
+	c := Choice{Posture: profiles[0].posture()}
+	for _, p := range profiles {
+		c.Profiles = append(c.Profiles, p.Name)
+	}
+	return c, nil
 }
 
 type Task struct {
@@ -172,6 +192,7 @@ type Task struct {
 	NeedPatch   bool
 	AllowBinary bool
 	Reports     []string
+	MaxReport   int64
 }
 
 type Source struct {
@@ -246,6 +267,17 @@ func (e *Engine) eligible(names []string, ttl time.Duration, sourceBytes int64) 
 			return nil, fmt.Errorf("profile %q is not in the config: %w", n, errNoProfile)
 		}
 	}
+	var named []Profile
+	for _, p := range e.profiles {
+		if slices.Contains(names, p.Name) {
+			named = append(named, p)
+		}
+	}
+	for _, p := range named {
+		if p.posture() != named[0].posture() {
+			return nil, fmt.Errorf("profiles %s and %s have different postures, so one run can't use both: %w", named[0].Name, p.Name, errNoProfile)
+		}
+	}
 	var out []Profile
 	var why []error
 	for _, p := range e.profiles {
@@ -254,6 +286,10 @@ func (e *Engine) eligible(names []string, ttl time.Duration, sourceBytes int64) 
 		}
 		t := p.Provider.Traits()
 		switch {
+		case len(names) == 0 && t.Posture != provider.PostureStrict:
+			why = append(why, fmt.Errorf("%s: its posture is %s, so it only runs with --profile %s", p.Name, t.Posture, p.Name))
+		case t.Posture != provider.PostureStrict && ttl > agentMaxTTL:
+			why = append(why, fmt.Errorf("%s: ttl %s is over the limit of %s for the posture %s", p.Name, ttl, agentMaxTTL, t.Posture))
 		case ttl > t.MaxTTL:
 			why = append(why, fmt.Errorf("%s: ttl %s is over its limit of %s", p.Name, ttl, t.MaxTTL))
 		case sourceBytes > t.MaxSourceBytes:

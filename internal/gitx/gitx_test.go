@@ -104,6 +104,10 @@ func TestRules(t *testing.T) {
 		".ssh/.env.example": true, "a/.git/config": true, "x/.git": true, ".gitignore": false,
 		".github/workflows/ci.yml": true, ".GitHub/x": true, "a/.github/x": false,
 		"deep/x.txt": true, "deep/a/b/x.txt": true, "deep/a/y.txt": false,
+		".claude/.credentials.json": true, "a/.claude/.credentials.json": true, ".claude/projects/p/s.jsonl": true, ".claude.json": true, ".codex/auth.json": true,
+		".codex/sessions/a/b.jsonl": true, ".config/gh/hosts.yml": true, ".config/gcloud/x": true, "h/.docker/config.json": true, ".kube/config": true, ".cargo/credentials.toml": true,
+		".claude/skills/x/SKILL.md": false, ".claude/commands/go.md": false, ".claude/settings.json": false, ".claude/hooks/h.sh": false, ".codex/config.toml": false,
+		".cargo/config.toml": false, "docker/config.json": false, ".config/gh/config.yml": false,
 		"terraform.tfstate.backup": true, "src/main.go": false, "\u212aeys/a.\u212aEY": true,
 	} {
 		if _, got := r.Match(name); got != want {

@@ -24,6 +24,22 @@ Two kinds of host need keys:
 
 `burst doctor` checks a Mode A host. `burst doctor --reaper` checks a Mode B host. It only proves that a key can list. A missing delete permission shows at the first real delete.
 
+## Protected sandboxes
+
+`protected_ids` in an account lists sandboxes that `burst` must never touch, such as a golden template:
+
+```json
+"boat-main": { "provider": "boat", "account_id": "team_...", "key_file": "secrets/boat.key", "max_live": 30, "protected_ids": ["bx_..."] }
+```
+
+- Copy the list to the config of each Mode B host. A host without it doesn't know about the template.
+- Use the exact ID of the cloud. For boxd that is the one with the region, such as `fra/vm_1`, and not the short form in a report.
+- When such a sandbox carries the labels of a lease, `burst reap` shows an alert and deletes nothing.
+
+## A create without an answer
+
+When a cloud doesn't answer a create, `burst` looks twice for the new sandbox. If the list doesn't show it, the lease stays open, `burst` exits with `3`, and the lease keeps its slot. `burst reap` deletes the sandbox when it shows up. After the expiry plus `reap.skew` and `reap.create_grace`, a complete list without it closes the lease.
+
 ## InstaBox
 
 | | |
@@ -158,4 +174,4 @@ Nobody has run it against the real E2B yet. It was built from the public E2B doc
 - **The Hobby plan ends a sandbox after one hour.** Keep `--ttl` at `55m` or less there. A longer one fails at the first create, not in `burst doctor`, because the key can't read the plan.
 - When the credits run out, a sandbox that runs can still cost money until its deadline.
 - E2B counts only the running sandboxes of a list. If a proxy drops the word that more pages follow, `burst` sees missing running ones and deletes nothing. It can't notice a missing paused one.
-- If E2B doesn't answer a create and shows the new sandbox in its list more than two seconds later, `burst` takes it for never made. It then runs until its deadline or until the next `burst reap` after its expiry.
+- If E2B doesn't answer a create and shows the new sandbox in its list more than two seconds later, `burst` exits with `3` and keeps the lease open. Run `burst reap` to delete the sandbox. Until then it keeps its slot.

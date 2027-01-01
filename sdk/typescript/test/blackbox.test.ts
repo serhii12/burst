@@ -101,6 +101,9 @@ describe("burst with a cloud in memory", { concurrency: true }, () => {
     const b = burst({ binary: m.simulated, cwd: m.repo });
     const jobs = await b.wave({ jobs: [{ name: "good", argv: ["true"], no_patch: true }, { name: "bad", command: "exit 3" }] }, { parallel: 2 });
     assert.deepEqual([jobs.exit, jobs.results.map((r) => [r.task, r.outcome, r.exit])], [1, [["good", "ok", 0], ["bad", "job_failed", 3]]]);
+    const live: (string | undefined)[] = [];
+    const mixed = await b.wave({ jobs: [{ name: "slow", command: "sleep 4" }, { name: "quick", argv: ["true"] }] }, { patch: "never", parallel: 2, onResult: (r) => void live.push(`${r.task} ${r.cleanup}`) });
+    assert.deepEqual([live, mixed.results.map((r) => [r.index, r.task])], [["quick confirmed", "slow confirmed"], [[0, "slow"], [1, "quick"]]]);
     const said = new Set<string | undefined>();
     const shards = await b.wave({ shards: 3, command: ["echo", "{i}/{n}"] }, { patch: "never", onEvent: (e) => void (e.event === "log" && said.add(e.text)) });
     assert.deepEqual([shards.exit, shards.results.length, [...said].sort()], [0, 3, ["1/3\n", "2/3\n", "3/3\n"]]);

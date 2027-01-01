@@ -60,6 +60,7 @@ type config struct {
 		MaxAttempts int      `json:"max_attempts"`
 		PatchMode   string   `json:"patch_mode"`
 		MaxLog      int64    `json:"max_log"`
+		MaxReport   int64    `json:"max_report"`
 	} `json:"defaults"`
 	Reap struct {
 		Skew        duration `json:"skew"`
@@ -105,6 +106,8 @@ type accountConfig struct {
 	StartsPerDay    int    `json:"starts_per_day"`
 	MaxHTTPInFlight int    `json:"max_http_inflight"`
 	HTTPPerMin      int    `json:"http_per_min"`
+
+	ProtectedIDs []string `json:"protected_ids,omitempty"`
 }
 
 type profileConfig struct {
@@ -133,6 +136,7 @@ func defaults() config {
 	c.Defaults.TTL, c.Defaults.JobTimeout = duration(45*time.Minute), duration(30*time.Minute)
 	c.Defaults.Size, c.Defaults.Parallel, c.Defaults.MaxAttempts = "medium", 8, 2
 	c.Defaults.PatchMode, c.Defaults.MaxLog = "auto", 16<<20
+	c.Defaults.MaxReport = 64 << 20
 	c.Reap.Skew, c.Reap.OrphanGrace = duration(2*time.Minute), duration(15*time.Minute)
 	c.Reap.CreateGrace, c.Reap.PerAccount = duration(10*time.Minute), duration(40*time.Second)
 	c.Source.MaxBytes, c.Source.MaxFile = 512<<20, 64<<20
@@ -148,6 +152,14 @@ const (
 	reaperOnly
 )
 
+// The decoder ignores the case of a field and takes the last of two, so a second "Protected_IDs" would
+// open what the first one closes. Only accounts, profiles and reap keys have names of the user.
+func unambiguous(raw []byte) error {
+	return httpx.UnambiguousBut(raw, func(path []string) bool {
+		return len(path) == 1 && (path[0] == "accounts" || path[0] == "profiles") || slices.Equal(path, []string{"reap_keys", "files"})
+	})
+}
+
 // The file decides where keys come from, so it and its directory must be private.
 func loadConfig(path string, u use) (config, error) {
 	c := defaults()
@@ -155,7 +167,7 @@ func loadConfig(path string, u use) (config, error) {
 	if err != nil {
 		return c, err
 	}
-	if err := strict(raw, &c); err != nil {
+	if err := errors.Join(strict(raw, &c), unambiguous(raw)); err != nil {
 		return c, fmt.Errorf("config %s: %w", path, err)
 	}
 	c.dir = filepath.Dir(path)
@@ -180,6 +192,7 @@ func (c config) check(u use) error {
 	want(okSize, "defaults.size must be small, medium or large")
 	want(slices.Contains([]string{"auto", "always", "never"}, c.Defaults.PatchMode), "defaults.patch_mode must be auto, always or never")
 	want(c.Defaults.Parallel > 0 && c.Defaults.MaxAttempts > 0 && c.Defaults.MaxLog > 0, "defaults: parallel, max_attempts and max_log must be positive")
+	want(c.Defaults.MaxReport > 0 && c.Defaults.MaxReport <= maxReport, "defaults.max_report must be 1 to %d", maxReport)
 	want(c.Source.MaxBytes > 0 && c.Source.MaxFile > 0, "source: limits must be positive")
 	want(c.Patch.MaxBytes > 0 && c.Patch.MaxBlob > 0 && c.Patch.MaxExpanded > 0 && c.Patch.MaxFiles > 0, "patch: limits must be positive")
 	want(time.Duration(c.Reap.Skew) >= 30*time.Second && time.Duration(c.Reap.Skew) <= 10*time.Minute, "reap.skew must be 30s to 10m")
@@ -211,6 +224,10 @@ func (c config) check(u use) error {
 		}
 		want(a.MaxLive > 0, "account %s: max_live must be positive", name)
 		want(a.StartsPerMin >= 0 && a.StartsPerHour >= 0 && a.StartsPerDay >= 0 && a.MaxHTTPInFlight >= 0 && a.HTTPPerMin >= 0, "account %s: a limit is negative", name)
+		for i, id := range a.ProtectedIDs {
+			want(id != "" && !strings.ContainsFunc(id, func(r rune) bool { return r <= ' ' || r > '~' }), "account %s: protected_ids: entry %d is no sandbox ID", name, i+1)
+			want(slices.Index(a.ProtectedIDs, id) == i, "account %s: protected_ids has an ID twice", name)
+		}
 		want(used[name] || u == reaperOnly, "account %s has no profile, so nothing would clean it up", name)
 		want(seen[k] == "", "accounts %s and %s are the same cloud account", name, seen[k])
 		seen[k] = name

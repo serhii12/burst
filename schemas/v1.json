@@ -75,6 +75,11 @@
         "event": {
           "const": "result"
         },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Place of the job in the wave, from 0. Results come as the jobs end, in any order. Missing after collect."
+        },
         "lease": {
           "type": "string",
           "description": "Missing when the job never got a sandbox."
@@ -85,6 +90,9 @@
         },
         "profile": {
           "type": "string"
+        },
+        "posture": {
+          "$ref": "#/$defs/Posture"
         },
         "outcome": {
           "$ref": "#/$defs/Outcome"
@@ -180,6 +188,9 @@
         },
         "profile": {
           "type": "string"
+        },
+        "posture": {
+          "$ref": "#/$defs/Posture"
         },
         "phase": {
           "$ref": "#/$defs/Phase"
@@ -747,6 +758,7 @@
       "enum": [
         "exported",
         "left_out",
+        "waiting",
         "creating",
         "uploading",
         "started",
@@ -818,6 +830,14 @@
         "clean",
         "warn",
         "reject"
+      ]
+    },
+    "Posture": {
+      "description": "Whose logins the sandbox could use. Missing for a strict one, which holds none.",
+      "type": "string",
+      "enum": [
+        "agent_proxy",
+        "agent_login"
       ]
     },
     "CheckLevel": {

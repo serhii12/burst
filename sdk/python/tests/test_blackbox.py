@@ -121,6 +121,9 @@ class WithACloudInMemory(BlackBox):
             got = b.wave([{"name": "good", "argv": ["true"], "no_patch": True}, {"name": "bad", "command": "exit 3"}], parallel=2)
             self.assertEqual((got.exit, [(r["task"], r["outcome"], r["exit"]) for r in got.results]), (1, [("good", "ok", 0), ("bad", "job_failed", 3)]))
             self.assertIsNone(got.problem)
+            live: list[str] = []
+            mixed = b.wave([{"name": "slow", "command": "sleep 4"}, {"name": "quick", "argv": ["true"]}], patch="never", parallel=2, on_result=lambda r: live.append(f"{r['task']} {r['cleanup']}"))
+            self.assertEqual((live, [(r["index"], r["task"]) for r in mixed.results]), (["quick confirmed", "slow confirmed"], [(0, "slow"), (1, "quick")]))
             said: set[str] = set()
             got = b.wave(shards=3, command=["echo", "{i}/{n}"], patch="never", on_event=lambda e: said.add(e["text"]) if e["event"] == "log" else None)
             self.assertEqual((got.exit, len(got.results), said), (0, 3, {"1/3\n", "2/3\n", "3/3\n"}))

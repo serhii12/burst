@@ -21,8 +21,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/serhii12/burst/internal/engine"
@@ -343,11 +345,11 @@ func samples(t *testing.T) []sample {
 			engine.Event{Time: at, Kind: "log", Lease: id, Task: "lint", Profile: "fast", Text: "größe <ok> 漢字\n"},
 			engine.Event{Time: at, Kind: "exported"}),
 		sampleOf(t, "ResultRecord",
-			resultLine{Event: "result", Lease: id, Task: "lint", Profile: "fast", Outcome: lease.OutcomeJobFailed, Cleanup: lease.CleanupConfirmed, Exit: &exit, Verdict: patch.Warn, Patch: sum, Report: "report", Skipped: []string{"big.bin"}, Detail: "exit 7", Next: "burst apply " + id + " --check"},
+			resultLine{Event: "result", Index: new(3), Lease: id, Task: "lint", Profile: "fast", Posture: provider.PostureAgentProxy, Outcome: lease.OutcomeJobFailed, Cleanup: lease.CleanupConfirmed, Exit: &exit, Verdict: patch.Warn, Patch: sum, Report: "report", Skipped: []string{"big.bin"}, Detail: "exit 7", Next: "burst apply " + id + " --check"},
 			resultOf(lease.Lease{Outcome: lease.OutcomeInfraFailed})),
 		sampleOf(t, "DoneRecord", doneLine{Event: "done", Wave: wave, Exit: engine.ExitDebt, Next: "burst reap"}, doneLine{Event: "done", Wave: wave}),
 		sampleOf(t, "StatusRecord",
-			statusLine{Event: "status", Lease: id, Wave: wave, Task: "lint", Pool: "p0123456789abcdef", Account: account, Profile: "fast", Phase: lease.Deleting, Attempt: 2, Created: at, Updated: at, Expires: later,
+			statusLine{Event: "status", Lease: id, Wave: wave, Task: "lint", Pool: "p0123456789abcdef", Account: account, Profile: "fast", Posture: provider.PostureAgentLogin, Phase: lease.Deleting, Attempt: 2, Created: at, Updated: at, Expires: later,
 				RemoteID: remote, Repo: "/work/repo", Outcome: lease.OutcomeOK, Exit: &exit, Cleanup: lease.CleanupRemoving, Evidence: lease.EvidenceProvider, Detail: "slow", Patch: sum, PatchBytes: 9007199254740993, Verdict: patch.Clean, Report: "report", Skipped: []string{"big.bin"}, Debt: true},
 			statusOf(lease.Lease{ID: id, Pool: "p0123456789abcdef", Account: account, Profile: "fast", Phase: lease.Reserved, Created: at, Updated: at, Expires: later, Cleanup: lease.CleanupNone})),
 		sampleOf(t, "VerdictRecord",
@@ -632,7 +634,7 @@ func TestWireEnums(t *testing.T) {
 		"ExitCode": exits, "EventKind": kinds, "CheckLevel": levels, "VerdictLevel": append(verdicts, ""), "ErrorCode": constants(own, of("errorCode")),
 		"Outcome": constants(leases, of("Outcome")), "Cleanup": constants(leases, of("Cleanup")), "Phase": constants(leases, of("Phase")),
 		"Evidence": constants(leases, of("Evidence")), "ReapAction": constants(engines, of("reapAction")),
-		"DemoStep": constants(own, of("demoStep")),
+		"DemoStep": constants(own, of("demoStep")), "Posture": {provider.PostureAgentProxy.String(), provider.PostureAgentLogin.String()},
 	} {
 		var got []string
 		for _, raw := range d.Defs.get(name).Enum {
@@ -713,7 +715,7 @@ func (h *host) checkWire(args []string, code int, out string) {
 		}
 	}
 	grammar, known := map[string]string{
-		"run": `^E*R*(X?D|X)$`, "wave": `^E*R*(X?D|X)$`, "collect": `^E*R*(X?D|X)$`, "status": `^S*X?$`, "apply": `^V?X?$`,
+		"run": `^E*R*(X?D|X)$`, "wave": `^[ER]*(X?D|X)$`, "collect": `^E*R*(X?D|X)$`, "status": `^S*X?$`, "apply": `^V?X?$`,
 		"reap": `^P?X?$`, "doctor": `^C*X?$`, "cancel": `^X?$`, "prune": `^X?$`, "init": `^X?$`,
 		"demo": `^(D{4}|X)$`, "version": `^[VX]$`, "upgrade": `^[VX]$`,
 	}[args[0]]
@@ -1412,4 +1414,246 @@ func python(d *schema) string {
 	fmt.Fprintf(&b, "\n# %s\nWireRecord = (\n    %s\n)\n", d.Description, strings.Join(names, "\n    | "))
 	fmt.Fprintf(&b, "\n# %s\nFORMS: Final[dict[str, object]] = {\n%s}\n", aboutForms, forms(d, "    "))
 	return b.String()
+}
+
+// TestAReaderThatStallsHoldsNoSandbox runs a wave into a real pipe that nobody reads, with no Ctrl-C.
+// The jobs must end and their sandboxes must go. When the reader comes back, every record is there.
+func TestAReaderThatStallsHoldsNoSandbox(t *testing.T) {
+	for _, format := range []string{"json", "text"} {
+		t.Run(format, func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, "fake")
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			args := []string{"wave", "--repo", h.repo, "--shards", "3", "--no-patch"}
+			if format == "json" {
+				args = append(args, "--json")
+			}
+			args = append(args, "--", "bash", "-c", "head -c 400000 /dev/zero | tr '\\0' 'x' | fold -w 100; sleep 1; echo; echo end {i}")
+			code, ended := 0, make(chan struct{})
+			go func() {
+				defer close(ended)
+				code = Main(t.Context(), h.env(args, w, io.Discard))
+				w.Close()
+			}()
+			for start := time.Now(); h.fake.Calls("delete") < 3 || len(h.fake.IDs()) > 0; time.Sleep(20 * time.Millisecond) {
+				if time.Since(start) > 30*time.Second {
+					t.Fatalf("nobody reads, and %v still cost money", h.fake.IDs())
+				}
+			}
+			select {
+			case <-ended:
+				t.Error("the pipe took everything, so this test proves nothing")
+			case <-time.After(1500 * time.Millisecond): // longer than the patience with a reader after a Ctrl-C
+			}
+			out, err := io.ReadAll(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-ended
+			for i := range 3 {
+				if !strings.Contains(string(out), fmt.Sprintf("end %d", i+1)) {
+					t.Errorf("the end of job %d is missing", i+1)
+				}
+			}
+			if code != engine.ExitOK {
+				t.Errorf("exit %d", code)
+			}
+			if format == "json" {
+				h.checkWire(args, code, string(out))
+				if n := strings.Count(string(out), `{"event":"result"`); n != 3 || !strings.HasSuffix(string(out), "\"exit\":0}\n") {
+					t.Errorf("%d results", n)
+				}
+			}
+			for _, l := range h.leases() {
+				if log, err := os.ReadFile(h.store().Path(l.ID, "out.log")); err != nil || len(log) < 400000 || l.Phase != lease.Deleted {
+					t.Errorf("%s: %d bytes %v", l.Phase, len(log), err)
+				}
+			}
+		})
+	}
+}
+
+// gated is a reader that takes nothing until it is opened.
+type gated struct {
+	output
+	open chan struct{}
+}
+
+func (g *gated) Write(p []byte) (int, error) { <-g.open; return g.output.Write(p) }
+
+// TestAFullQueueLosesOnlyLiveLines: more output than memory should hold. A record is never lost, the
+// stream says where lines are missing, and nobody waits for a reader that takes nothing.
+func TestAFullQueueLosesOnlyLiveLines(t *testing.T) {
+	out := &gated{open: make(chan struct{})}
+	a := &app{json: true, stdout: newOutlet(out, t.Context().Done(), nil)}
+	a.Stdout, a.Stderr = a.stdout, io.Discard
+	text := strings.Repeat("x", 1<<20) + "\n"
+	log := func() { a.event(engine.Event{Time: time.Now(), Kind: "log", Task: "t", Text: text}) }
+	began := make(chan struct{})
+	go func() {
+		defer close(began)
+		for range 50 {
+			log()
+		}
+		a.event(engine.Event{Time: time.Now(), Kind: "deleting"})
+		a.tell(engine.Result{Lease: lease.Lease{Outcome: lease.OutcomeOK}}, new(0))
+	}()
+	select {
+	case <-began:
+	case <-time.After(20 * time.Second):
+		t.Fatal("a worker waits for the reader")
+	}
+	close(out.open)
+	if err := a.stdout.flush(); err != nil {
+		t.Fatal(err)
+	}
+	log() // there is room again
+	if code := a.summary(t.Context(), "w1", false, engine.ExitOK, nil); code != engine.ExitOK {
+		t.Errorf("exit %d", code)
+	}
+	a.stdout.flush()
+	d, kinds := readSchema(t), []string{}
+	for text := range strings.Lines(out.String()) {
+		var rec struct{ Event string }
+		if _, bad := d.recordOf([]byte(text)); len(bad) > 0 {
+			t.Fatalf("%.200q: %q", text, bad)
+		}
+		json.Unmarshal([]byte(text), &rec)
+		kinds = append(kinds, rec.Event)
+	}
+	kept := slices.Index(kinds, "warning")
+	if kept < 25 || kept > 32 || !slices.Equal(kinds[kept:], []string{"warning", "deleting", "result", "log", "done"}) {
+		t.Errorf("%d lines, then %v", kept, kinds[max(kept, 0):])
+	}
+}
+
+// steady is a reader that is slow and never stops.
+type steady struct{ took int }
+
+func (s *steady) Write(p []byte) (int, error) {
+	time.Sleep(10 * time.Millisecond)
+	s.took += len(p)
+	return len(p), nil
+}
+
+// TestOnlyAStalledReaderLosesLines: three times of what the queue holds comes at once. Who reads all the
+// time gets everything, and who reads nothing costs each worker one short wait.
+func TestOnlyAStalledReaderLosesLines(t *testing.T) {
+	const workers, each = 4, 24
+	line := bytes.Repeat([]byte("x"), 1<<20)
+	flood := func(o *outlet) (taken int64) {
+		var n atomic.Int64
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for range each {
+					if offer(o, line) {
+						n.Add(1)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		return n.Load()
+	}
+	synctest.Test(t, func(t *testing.T) {
+		out := &steady{}
+		o := newOutlet(out, t.Context().Done(), nil)
+		if n := flood(o); n != workers*each || o.flush() != nil || out.took != workers*each<<20 {
+			t.Errorf("%d of %d lines, %d bytes", n, workers*each, out.took)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		out := &gated{open: make(chan struct{})}
+		o := newOutlet(out, t.Context().Done(), nil)
+		start := time.Now()
+		if n := flood(o); n != outputRoom>>20 || time.Since(start) > outputPatience {
+			t.Errorf("%d lines after %s", n, time.Since(start))
+		}
+		close(out.open)
+		o.flush()
+	})
+	synctest.Test(t, func(t *testing.T) { // a stop ends the wait for a reader that is only slow
+		leaving, out := make(chan struct{}), &steady{}
+		o := newOutlet(out, leaving, nil)
+		time.AfterFunc(50*time.Millisecond, func() { close(leaving) })
+		start := time.Now()
+		if n := flood(o); n == workers*each || time.Since(start) > 100*time.Millisecond {
+			t.Errorf("%d lines after %s", n, time.Since(start))
+		}
+		o.flush()
+	})
+}
+
+// TestAWrittenParcelIsLetGo: the queue of a long wave must not keep what it has written.
+func TestAWrittenParcelIsLetGo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		out := &gated{open: make(chan struct{})}
+		o := newOutlet(out, t.Context().Done(), nil)
+		for range 5 {
+			post(o, []byte("x"))
+		}
+		synctest.Wait()
+		o.mu.Lock()
+		behind := o.waiting
+		o.mu.Unlock()
+		close(out.open)
+		o.flush()
+		if len(behind) != 4 || slices.ContainsFunc(behind, func(p *parcel) bool { return p != nil }) || o.waiting != nil {
+			t.Errorf("%d parcels waited, still there: %v, queue %v", len(behind), behind, o.waiting)
+		}
+	})
+}
+
+// TestAStoppedCommandGivesAStalledReaderUp: after a Ctrl-C burst must end, also when nobody reads.
+func TestAStoppedCommandGivesAStalledReaderUp(t *testing.T) {
+	for name, stop := range map[string]func(leaving, abort chan struct{}){
+		"a stop":   func(leaving, _ chan struct{}) { close(leaving) },
+		"an abort": func(_, abort chan struct{}) { close(abort) },
+	} {
+		leaving, abort, out := make(chan struct{}), make(chan struct{}), &gated{open: make(chan struct{})}
+		o := newOutlet(out, leaving, abort)
+		if err := post(o, []byte("a")); err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(100*time.Millisecond, func() { stop(leaving, abort) })
+		start := time.Now()
+		if err := o.flush(); !errors.Is(err, errStalled) || time.Since(start) > 5*time.Second {
+			t.Errorf("%s: %v after %s", name, err, time.Since(start))
+		}
+		if post(o, []byte("b")) == nil || offer(o, []byte("c")) {
+			t.Errorf("%s: a reader that was given up gets more", name)
+		}
+		close(out.open)
+	}
+}
+
+// TestResultsComeWhileOthersRun: the second job waits for a file that the test makes only after it saw the
+// result of the first one.
+func TestResultsComeWhileOthersRun(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	gate := filepath.Join(h.home, "gate")
+	h.stdin = `{"name":"slow","command":"while [ ! -e '` + gate + `' ]; do sleep 0.1; done"}` + "\n" + `{"name":"quick","argv":["true"]}` + "\n"
+	var live output
+	go func() {
+		for !strings.Contains(live.String(), `{"event":"result","index":1,"lease":"`) && t.Context().Err() == nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if ids := h.fake.IDs(); len(ids) != 1 || strings.Contains(live.String(), `"index":0`) {
+			t.Errorf("at the first result: %v", ids)
+		}
+		os.WriteFile(gate, nil, 0o600)
+	}()
+	code, out, errs := h.runCtx(t.Context(), &live, "wave", "--repo", h.repo, "--jobs", "-", "--parallel", "2", "--no-patch", "--timeout", "1m", "--json")
+	if code != 0 || strings.Count(out, `"event":"result"`) != 2 || strings.Contains(out, `"posture"`) {
+		t.Errorf("exit %d\n%s%s", code, out, errs)
+	}
+	if code, out, _ := h.run("collect", h.leases()[0].ID, "--json"); code != 0 || strings.Contains(out, `"index"`) {
+		t.Errorf("collect: exit %d %s", code, out)
+	}
 }

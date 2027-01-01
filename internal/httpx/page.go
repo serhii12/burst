@@ -82,10 +82,20 @@ func fold(name string) string {
 
 const maxDepth = 64
 
+// In labels of the user, "Env" and "env" are two names.
 func Unambiguous(raw []byte) error {
+	return UnambiguousBut(raw, func(path []string) bool {
+		last := path[len(path)-1]
+		return last == "labels" || last == "metadata"
+	})
+}
+
+// UnambiguousBut asks for each object below the top whether its names may differ in case alone. Names
+// that are the same to the letter are always refused.
+func UnambiguousBut(raw []byte, free func(path []string) bool) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber() // a huge number is no reason to refuse a reply
-	if err := distinct(dec, false, maxDepth); err != nil {
+	if err := distinct(dec, free, nil); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
@@ -94,8 +104,7 @@ func Unambiguous(raw []byte) error {
 	return nil
 }
 
-// In labels of the user, "Env" and "env" are two names.
-func distinct(dec *json.Decoder, labels bool, depth int) error {
+func distinct(dec *json.Decoder, free func(path []string) bool, path []string) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -104,10 +113,14 @@ func distinct(dec *json.Decoder, labels bool, depth int) error {
 	if !nested {
 		return nil
 	}
-	if depth == 0 {
+	if len(path) == maxDepth {
 		return errors.New("the JSON value is nested too deeply")
 	}
 	names := Keys{}
+	add := names.Add
+	if len(path) > 0 && free(path) {
+		add = names.exact
+	}
 	for dec.More() {
 		name := ""
 		if open == '{' {
@@ -116,15 +129,11 @@ func distinct(dec *json.Decoder, labels bool, depth int) error {
 				return err
 			}
 			name, _ = key.(string)
-			add := names.Add
-			if labels {
-				add = names.exact
-			}
 			if err := add(name); err != nil {
 				return err
 			}
 		}
-		if err := distinct(dec, name == "labels" || name == "metadata", depth-1); err != nil {
+		if err := distinct(dec, free, append(path, name)); err != nil {
 			return err
 		}
 	}

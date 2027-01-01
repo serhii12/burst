@@ -34,6 +34,8 @@ export interface JobOptions {
   readonly attempts?: number;
   /** Log limit of each job in bytes. */
   readonly maxLog?: number;
+  /** Limit of all reports of a job in bytes, up to 256 MiB. */
+  readonly maxReport?: number;
 }
 
 export interface RunOptions extends JobOptions {
@@ -165,6 +167,7 @@ function jobFlags(o: JobOptions): string[] {
     ...each("report", o.reports),
     ...count("attempts", o.attempts),
     ...count("max-log", o.maxLog),
+    ...count("max-report", o.maxReport),
   ];
 }
 

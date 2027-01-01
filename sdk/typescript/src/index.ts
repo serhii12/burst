@@ -46,7 +46,7 @@ export interface RunOutcome extends CallOutcome {
 
 export interface WaveOutcome extends CallOutcome {
   readonly wave?: string;
-  /** One for each job, in the order of the jobs. */
+  /** One for each job, in the order of the jobs. `onResult` has each one earlier. */
   readonly results: readonly ResultRecord[];
 }
 

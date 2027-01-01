@@ -13,7 +13,11 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-const uploadsAtOnce = 4
+const (
+	uploadsAtOnce   = 4
+	downloadsAtOnce = 4
+	reviewsAtOnce   = 2
+)
 
 type WaveSpec struct {
 	Source          Source
@@ -26,7 +30,11 @@ type WaveSpec struct {
 	RetryAfterStart bool
 	SkipOnCancel    bool
 	Abort           <-chan struct{}
+	// OnResult hears of each task once, as soon as its sandbox is settled. Many goroutines call it.
+	OnResult func(Result)
 }
+
+type slots struct{ upload, download, review chan struct{} }
 
 type ticket struct{ index, attempt int }
 
@@ -41,20 +49,23 @@ func (e *Engine) Wave(ctx context.Context, w WaveSpec) ([]Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if w.RetryAfterStart && profiles[0].posture() != provider.PostureStrict {
+		return nil, errPaysTwice
+	}
 	e.ask(ctx, slices.DeleteFunc(slices.Clone(profiles), e.gate.checked))
 	results := make([]Result, len(w.Tasks))
 	queue := make(chan ticket, len(w.Tasks)) // room for all, so a retry never blocks
 	for i := range w.Tasks {
 		queue <- ticket{i, 1}
 	}
-	upload := make(chan struct{}, uploadsAtOnce)
+	turns := slots{make(chan struct{}, uploadsAtOnce), make(chan struct{}, downloadsAtOnce), make(chan struct{}, reviewsAtOnce)}
 	var mu sync.Mutex
 	open := len(w.Tasks)
 	var wg sync.WaitGroup
 	for range min(max(w.Parallel, 1), len(w.Tasks)) {
 		wg.Go(func() {
 			for t := range queue {
-				res := e.attempt(ctx, w, profiles, t, upload)
+				res := e.attempt(ctx, w, profiles, t, turns)
 				again := res.again == retryFree || res.again == retryWanted && w.RetryAfterStart
 				if again && t.attempt < max(w.MaxAttempts, 1) && ctx.Err() == nil && !e.store.WaveCanceled(w.Source.Wave) {
 					e.emit("retry", res.Lease, "attempt %d of %d", t.attempt+1, w.MaxAttempts)
@@ -62,6 +73,9 @@ func (e *Engine) Wave(ctx context.Context, w WaveSpec) ([]Result, error) {
 					continue
 				}
 				res.Index = t.index
+				if w.OnResult != nil {
+					w.OnResult(res)
+				}
 				mu.Lock()
 				results[t.index] = res
 				if open--; open == 0 {
@@ -75,11 +89,12 @@ func (e *Engine) Wave(ctx context.Context, w WaveSpec) ([]Result, error) {
 	return results, nil
 }
 
-func (e *Engine) attempt(ctx context.Context, w WaveSpec, profiles []Profile, t ticket, upload chan struct{}) Result {
+func (e *Engine) attempt(ctx context.Context, w WaveSpec, profiles []Profile, t ticket, turns slots) Result {
 	task := w.Tasks[t.index]
 	draft := lease.Lease{
 		Wave: w.Source.Wave, Name: task.Name, Pool: e.pool, Repo: w.Source.Repo,
 		NoPatch: task.NoPatch, NeedPatch: task.NeedPatch, AllowBinary: task.AllowBinary, Reports: task.Reports,
+		MaxReport: task.MaxReport, Size: w.Size, TimeoutNS: int64(task.Job.Timeout),
 	}
 	held, p, err := e.gate.place(ctx, profiles, draft, w.TTL)
 	if err != nil {
@@ -90,7 +105,7 @@ func (e *Engine) attempt(ctx context.Context, w WaveSpec, profiles []Profile, t 
 		return Result{Lease: draft, Err: err}
 	}
 	r := newRun(e, held, p, w.Source)
-	r.abort, r.upload, r.noSave = w.Abort, upload, w.SkipOnCancel
+	r.abort, r.turns, r.noSave, r.lull = w.Abort, turns, w.SkipOnCancel, lullOf(min(w.Parallel, len(w.Tasks)))
 	res := r.job(ctx, task, w.Size, w.TTL, t.attempt)
 	if !res.started && crowded(res.Err) && e.gate.owed(ctx, []Profile{p}, draft) {
 		res.Err = errors.Join(res.Err, errStuck)
@@ -158,6 +173,8 @@ func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, 
 			return Result{Lease: r.held.Lease(), Err: err}, nil
 		}
 	case !r.state.started:
+	case r.p.posture() != l.Posture:
+		r.state = r.state.distrusted(verdictOn(lease.OutcomeInfraFailed, "the posture of profile %s has changed since the sandbox was made, so nothing runs there", l.Profile))
 	case seen.usable():
 		r.resume(ctx, l)
 	case seen.lost():
@@ -173,17 +190,18 @@ func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, 
 
 func (r *run) resume(ctx context.Context, l lease.Lease) {
 	r.guest = guest.New(r.exec, l.WorkDir, l.GuestUser)
-	switch {
-	case r.state.stage == stageStarting && r.halted(ctx) != nil:
-		_, why := watch{halted: true}.next()
-		r.stop(ctx, why)
-	case r.state.stage == stageStarting:
-		r.state = r.state.repeated()
-		err := r.guest.Start(ctx)
-		if err == nil {
-			err = r.follow(ctx, l.Expires)
+	if l.Posture != provider.PostureStrict {
+		if err := r.guest.AgentScan(ctx, l.Posture); err != nil {
+			r.fail(ctx, err)
+			r.state = r.state.barren()
+			return
 		}
-		if err != nil {
+	}
+	switch {
+	case r.state.stage == stageStarting:
+		// The start is never sent again, because nobody can tell whether the first one still arrives.
+		r.state = r.state.repeated()
+		if err := r.follow(ctx, true); err != nil {
 			r.fail(ctx, err)
 		}
 	case r.state.work.Outcome != lease.OutcomeNone:

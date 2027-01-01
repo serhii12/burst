@@ -88,6 +88,9 @@ const AccountLane = "account"
 
 func ProfileLane(name string) string { return "profile:" + name }
 
+// The other reasons with a RetryAt name a full window of starts.
+const ReasonCooldown = "cooldown"
+
 type Denied struct {
 	Reason  string
 	RetryAt time.Time
@@ -114,7 +117,7 @@ func (a *Account) admit(l Lease, lim Limits, now time.Time) *Denied {
 	maps.DeleteFunc(a.Cooldowns, func(_ string, t time.Time) bool { return !t.After(now) })
 	for _, lane := range []string{AccountLane, ProfileLane(l.Profile)} {
 		if t, ok := a.Cooldowns[lane]; ok {
-			return &Denied{Reason: "cooldown", RetryAt: t}
+			return &Denied{Reason: ReasonCooldown, RetryAt: t}
 		}
 	}
 	if reason := a.full(l, lim); reason != "" {

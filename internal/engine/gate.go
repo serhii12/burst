@@ -19,6 +19,7 @@ const (
 
 type gate struct {
 	store *lease.Store
+	waits func(l lease.Lease, until time.Time)
 	turn  chan struct{} // one placement at a time, so waiters don't crowd the disk
 
 	mu     sync.Mutex
@@ -26,8 +27,8 @@ type gate struct {
 	known  admission
 }
 
-func newGate(s *lease.Store) *gate {
-	return &gate{store: s, turn: make(chan struct{}, 1), notify: make(chan struct{}), known: admission{}}
+func newGate(s *lease.Store, waits func(l lease.Lease, until time.Time)) *gate {
+	return &gate{store: s, waits: waits, turn: make(chan struct{}, 1), notify: make(chan struct{}), known: admission{}}
 }
 
 func (g *gate) wake() {
@@ -117,15 +118,23 @@ type offer struct {
 	p      Profile
 	causes []error
 	opens  time.Time
+	window time.Time // when a full window of starts has room again
 	full   bool
 	stuck  int
 }
 
 func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, ttl time.Duration) (offer, error) {
 	var o offer
-	soon := func(t time.Time) {
-		if o.opens.IsZero() || t.Before(o.opens) {
-			o.opens = t
+	sooner := func(old, t time.Time) time.Time {
+		if old.IsZero() || t.Before(old) {
+			return t
+		}
+		return old
+	}
+	soon := func(t time.Time, window bool) {
+		o.opens = sooner(o.opens, t)
+		if window {
+			o.window = sooner(o.window, t)
 		}
 	}
 	for _, p := range profiles {
@@ -136,7 +145,7 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 		}
 		t := p.Provider.Traits()
 		l2 := draft
-		l2.ID, l2.Account, l2.Profile, l2.AwakeMiB = provider.NewLeaseID(), t.Account, p.Name, t.AwakeMiB
+		l2.ID, l2.Account, l2.Profile, l2.AwakeMiB, l2.Posture = provider.NewLeaseID(), t.Account, p.Name, t.AwakeMiB, t.Posture
 		l2.Expires = time.Now().Add(ttl).UTC().Truncate(time.Second)
 		switch l.state {
 		case laneUnchecked:
@@ -150,7 +159,7 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 				o.stuck++
 				g.apply(p, gateEvent{kind: debtStays})
 			default:
-				soon(l.again)
+				soon(l.again, l.state == laneReask)
 			}
 			continue
 		}
@@ -165,9 +174,9 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 			o.stuck++
 		case denied.Ask:
 			g.apply(p, gateEvent{kind: windowFilled, again: denied.RetryAt})
-			soon(denied.RetryAt)
+			soon(denied.RetryAt, true)
 		case !denied.RetryAt.IsZero():
-			soon(denied.RetryAt)
+			soon(denied.RetryAt, denied.Reason != lease.ReasonCooldown)
 		default:
 			o.full = true
 		}
@@ -212,7 +221,7 @@ func (g *gate) place(ctx context.Context, profiles []Profile, draft lease.Lease,
 	case <-ctx.Done():
 		return nil, Profile{}, ctx.Err()
 	}
-	for {
+	for told := false; ; {
 		if g.store.WaveCanceled(draft.Wave) {
 			return nil, Profile{}, errCanceled
 		}
@@ -232,6 +241,10 @@ func (g *gate) place(ctx context.Context, profiles []Profile, draft lease.Lease,
 		}
 		if g.recheck(ctx, profiles) {
 			continue
+		}
+		if !told && !o.window.IsZero() {
+			told = true
+			g.waits(draft, o.window)
 		}
 		wait := cancelLook
 		if !o.opens.IsZero() {

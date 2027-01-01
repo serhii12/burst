@@ -127,6 +127,7 @@ Each line of `jobs.jsonl` is one job:
 ```
 
 - `burst` sends `HEAD` and your changes to tracked files. Add `--include PATH` for an untracked file.
+- `--max-report BYTES` raises the limit for the files of `--report`, from 64 MiB up to 256 MiB.
 - `--env-file PATH` sends variables for one job. `burst` refuses its own keys and personal login tokens.
 - Press Ctrl-C once to stop the job, collect its results and delete the sandbox. A second Ctrl-C stops the cleanup and exits with `3`.
 - Run `burst collect LEASE` within 15 minutes after a crash. After that, the reaper can delete the sandbox.
@@ -168,6 +169,8 @@ if got.result and "patch" in got.result:
     b.apply(got.result["lease"], check=True)
 ```
 
+With `--json`, a wave prints the `result` of each job as soon as its sandbox is settled, while other jobs still run. The SDKs pass it to `onResult` or `on_result`.
+
 See the [TypeScript SDK](sdk/typescript/README.md) for Node 22 or newer and the [Python SDK](sdk/python/README.md) for Python 3.11 or newer. The packages are not on npm or PyPI yet.
 
 ## Review a patch
@@ -204,6 +207,8 @@ These files use the path `/usr/local/bin/burst`. Change the path when `command -
 To clean up from a second host, use the same pool. Run `burst init --pool <POOL_ID>` there and copy `secrets/reap-k1.key` with mode `0600`.
 
 For the strictest setup, run `burst reap --stateless` as a separate Linux user with keys that only list and delete. Check that host with `burst doctor --reaper`.
+
+To keep a sandbox that you use as a template, add its ID to `protected_ids` of the account. Do this in the config of every host, also the ones that only reap. `burst` then never runs a command in it and never deletes it.
 
 On a shared Linux machine, root can block users or directories in `/etc/burst/policy.json`. When this file is invalid, `burst` exits with `4`.
 

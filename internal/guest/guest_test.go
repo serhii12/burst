@@ -546,6 +546,107 @@ func TestProbe(t *testing.T) {
 	})
 }
 
+// TestTheProbeStaysAsItIs pins the script, because strict profiles rely on exactly this one.
+func TestTheProbeStaysAsItIs(t *testing.T) {
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(probeScript))); got != "73e77b3c80198b74610c7bc186ccbe88d96656ab054810bfd34567a15358cd81" {
+		t.Errorf("the probe has the digest %s now", got)
+	}
+}
+
+func TestAgentScan(t *testing.T) {
+	const proxy, login = provider.PostureAgentProxy, provider.PostureAgentLogin
+	long := strings.Repeat("a1", 12)
+	placeholder := "ANTHROPIC_API_KEY=bxds_" + long
+	for name, tt := range map[string]struct {
+		file, text   string
+		proxy, login bool // whether it is a taint
+	}{
+		"nothing":               {"", "", false, false},
+		"another placeholder":   {"env", "OPENAI_API_KEY=bxds_" + long, false, false},
+		"a GitHub login":        {".config/gh/hosts.yml", "github.com:\n", true, true},
+		"an npm token":          {".npmrc", "//registry.npmjs.org/:_authToken=x\n", true, true},
+		"an npm registry":       {".npmrc", "registry=https://r.example\n", false, false},
+		"a registry login":      {".docker/config.json", `{"auths": {"r": {"auth": "eA=="}}}`, true, true},
+		"no registry login":     {".docker/config.json", `{"auths": {}}`, false, false},
+		"a cluster login":       {".kube/config", "users:\n- name: u\n  user:\n    token: x\n", true, true},
+		"no cluster login":      {".kube/config", "users: null\n", false, false},
+		"a real model login":    {".claude/.credentials.json", `{"accessToken":"sk-ant-` + `oat01-x"}`, true, false},
+		"a refresh token":       {".codex/auth.json", `{"tokens": {"refresh_token": "x"}}`, true, false},
+		"a placeholder":         {".codex/auth.json", `{"OPENAI_API_KEY":"placeholder","refresh_token":""}`, false, false},
+		"a model key in env":    {"env", "ANTHROPIC_API_KEY=sk-ant-" + "api03-x", true, false},
+		"a cloud key in env":    {"env", "X=npm_" + long, true, true},
+		"harmless words in env": {"env", "npm_config_user_agent=npm", false, false},
+	} {
+		for posture, taint := range map[provider.Posture]bool{proxy: tt.proxy, login: tt.login} {
+			for shell, argv := range shells() {
+				t.Run(fmt.Sprintf("%s/%s/%s", name, posture, shell), func(t *testing.T) {
+					t.Parallel()
+					vm := providertest.NewShellGuest(t)
+					vm.Shell = argv
+					vm.Env = []string{placeholder}
+					exec := execOn(vm)
+					if tt.file == "env" {
+						exec = func(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
+							return execOn(vm)(ctx, "export '"+tt.text+"'\n"+script, limit)
+						}
+					} else if tt.file != "" {
+						file := filepath.Join(vm.Root, "home", tt.file)
+						os.MkdirAll(filepath.Dir(file), 0o700)
+						os.WriteFile(file, []byte(tt.text), 0o600)
+					}
+					err := New(exec, vm.WorkDir(), "").AgentScan(t.Context(), posture)
+					if (err != nil) != taint || taint && provider.AsFault(err).Kind != provider.FaultIsolation || taint && strings.Contains(err.Error(), long) {
+						t.Errorf("%v", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestAnAgentNeedsAProvenLogin: a clean sandbox isn't enough for the proxy. Without a placeholder the
+// agent has no login, and what only resembles one is no proof.
+func TestAnAgentNeedsAProvenLogin(t *testing.T) {
+	long := strings.Repeat("a1", 12)
+	for name, tt := range map[string]struct {
+		env  []string
+		want string
+	}{
+		"nothing":                      {nil, "agent_auth_missing"},
+		"an empty key":                 {[]string{"ANTHROPIC_API_KEY="}, "agent_auth_missing"},
+		"only the prefix":              {[]string{"ANTHROPIC_API_KEY=bxds_"}, "agent_auth_missing"},
+		"a placeholder inside a value": {[]string{"NOTE=see bxds_" + long}, "agent_auth_missing"},
+		"a placeholder in a note":      {[]string{"NOTE=bxds_" + long}, "agent_auth_missing"},
+		"a name that only ends in key": {[]string{"MONKEY=bxds_" + long}, "agent_auth_missing"},
+		"a short placeholder":          {[]string{"ANTHROPIC_API_KEY=bxds_abc"}, "agent_auth_missing"},
+		"one character too few":        {[]string{"ANTHROPIC_API_KEY=bxds_1234567"}, "agent_auth_missing"},
+		"the shortest placeholder":     {[]string{"ANTHROPIC_API_KEY=bxds_12345678"}, ""},
+		"a token":                      {[]string{"ANTHROPIC_AUTH_TOKEN=bxds_" + long}, ""},
+		"a secret":                     {[]string{"PROXY_SECRET=bxds_" + long}, ""},
+		"a placeholder":                {[]string{"ANTHROPIC_API_KEY=bxds_" + long}, ""},
+		"a placeholder and a raw key":  {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "OTHER=sk-ant-" + "api03-x"}, "raw_agent_secret"},
+	} {
+		for shell, argv := range shells() {
+			t.Run(name+"/"+shell, func(t *testing.T) {
+				t.Parallel()
+				vm := providertest.NewShellGuest(t)
+				vm.Shell, vm.Env = argv, tt.env
+				g := New(execOn(vm), vm.WorkDir(), "")
+				err := g.AgentScan(t.Context(), provider.PostureAgentProxy)
+				if (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("%v, want %q", err, tt.want)
+				}
+				if missing := tt.want == "agent_auth_missing"; missing && err != nil && provider.AsFault(err).Kind != provider.FaultConfig {
+					t.Errorf("%+v", err)
+				}
+				if err := g.AgentScan(t.Context(), provider.PostureAgentLogin); err != nil {
+					t.Errorf("a login of its own needs no placeholder: %v", err)
+				}
+			})
+		}
+	}
+}
+
 func TestUnpackRefusesOtherContent(t *testing.T) {
 	r := setup(t, nil, "sha1", map[string]string{"a": "a"})
 	if err := r.Unpack(t.Context(), strings.Repeat("0", 64), r.base, "sha1"); err == nil || !strings.Contains(err.Error(), "digest") {

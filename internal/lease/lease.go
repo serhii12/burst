@@ -33,6 +33,12 @@ type Lease struct {
 	Expires   time.Time `json:"expires"`
 	AwakeMiB  int64     `json:"awake_mib,omitempty"`
 
+	Posture   provider.Posture `json:"posture,omitempty"`
+	Size      provider.Size    `json:"size,omitempty"`
+	TimeoutNS int64            `json:"timeout_ns,omitempty"`
+	RunUntil  time.Time        `json:"run_until,omitzero"`
+	StartAck  bool             `json:"start_ack,omitempty"`
+
 	RemoteID string `json:"remote_id,omitempty"`
 	// Named is when this host first knew RemoteID, so the cloud had surely counted
 	// the start by then.
@@ -46,6 +52,7 @@ type Lease struct {
 	GuestUser string    `json:"guest_user,omitempty"`
 	LogOffset int64     `json:"log_offset"`
 	MaxLog    int64     `json:"max_log,omitempty"`
+	MaxReport int64     `json:"max_report,omitempty"`
 
 	NoPatch     bool     `json:"no_patch,omitempty"`
 	NeedPatch   bool     `json:"need_patch,omitempty"`
