@@ -132,6 +132,11 @@ func (e *Engine) attempt(ctx context.Context, w WaveSpec, profiles []Profile, t 
 
 func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, src Source, wait bool) (Result, error) {
 	var held *lease.Held
+	if l, err := e.store.Get(id); err != nil {
+		return Result{}, err
+	} else if l.Kind == lease.KindSession {
+		return Result{}, ErrSession
+	}
 	for {
 		h, ok, err := e.store.TryAcquire(id)
 		if err != nil {

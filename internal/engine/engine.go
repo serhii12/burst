@@ -39,6 +39,13 @@ const (
 	errOwed      = engineError("a deletion for this lease is still open, run: burst reap")
 )
 
+// The caller says what to do instead, so these are open.
+const (
+	ErrSession   = engineError("it is a session and no job")
+	ErrNoSession = engineError("it is a job and no session")
+	ErrBooting   = engineError("the session is still starting")
+)
+
 type engineError string
 
 func (e engineError) Error() string { return string(e) }

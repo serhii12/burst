@@ -229,8 +229,16 @@ func (r *run) hold(ctx context.Context) error {
 
 // A new call ID for each try is safe, because each guest script may run twice.
 func (r *run) exec(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
+	return r.execTimes(ctx, script, limit, r.state.stage.tries())
+}
+
+func (r *run) execOnce(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
+	return r.execTimes(ctx, script, limit, 1)
+}
+
+func (r *run) execTimes(ctx context.Context, script string, limit time.Duration, tries int) (provider.ExecResult, error) {
 	var res provider.ExecResult
-	err := r.call(ctx, r.state.stage.tries(), func() error {
+	err := r.call(ctx, tries, func() error {
 		l := r.held.Lease()
 		r.seq++
 		cmd := provider.Command{CallID: fmt.Sprintf("%s-%d", l.ID, r.seq), Script: script, Timeout: min(limit, time.Until(l.Expires)-execMargin, provider.MaxExecTimeout)}
@@ -461,7 +469,7 @@ func (r *run) abandon() error {
 	return r.held.Apply(lease.NothingCreated{Work: r.state.work})
 }
 
-func (r *run) prepare(ctx context.Context, t Task) error {
+func (r *run) survey(ctx context.Context) (guest.ProbeResult, error) {
 	r.guest = guest.New(r.exec, r.held.Lease().WorkDir, "")
 	minFree := max(r.src.Manifest.Bytes*8, 512<<20) >> 10
 	probe, err := r.guest.Probe(ctx, guest.ProbeOptions{User: r.p.GuestUser, Tools: r.p.Tools, WaitDocker: r.p.WaitDocker, MinFreeKiB: minFree})
@@ -472,9 +480,14 @@ func (r *run) prepare(ctx context.Context, t Task) error {
 		if k := provider.AsFault(err).Kind; k == provider.FaultConfig || k == provider.FaultIsolation {
 			r.e.gate.report(ctx, r.p, err)
 		}
-		return err
+		return probe, err
 	}
-	if err := r.held.Probed(probe.WorkDir, probe.User); err != nil {
+	return probe, r.held.Probed(probe.WorkDir, probe.User)
+}
+
+func (r *run) prepare(ctx context.Context, t Task) error {
+	probe, err := r.survey(ctx)
+	if err != nil {
 		return err
 	}
 	files, err := r.guest.JobFiles(t.Job, probe.HasTimeout)
@@ -485,24 +498,30 @@ func (r *run) prepare(ctx context.Context, t Task) error {
 		return err
 	}
 	defer func() { <-r.turns.upload }()
+	if err := r.sendSource(ctx); err != nil {
+		return err
+	}
+	if err := r.sendScript(ctx, files); err != nil {
+		return err
+	}
+	return r.guest.Unpack(ctx, r.src.Manifest.SHA256, r.src.Manifest.BaseTree, r.src.Manifest.ObjectFormat)
+}
+
+func (r *run) sendSource(ctx context.Context) error {
 	r.e.emit("uploading", r.held.Lease(), "%d bytes", r.src.Manifest.Bytes)
 	tar, err := r.e.store.Disk().Open(r.src.Manifest.TarPath(r.src.Dir))
 	if err != nil {
 		return fmt.Errorf("open source: %w", err)
 	}
 	defer tar.Close()
-	if err := r.put(ctx, guest.SourceFile, tar, r.src.Manifest.Bytes); err != nil {
+	return r.put(ctx, guest.SourceFile, tar, r.src.Manifest.Bytes)
+}
+
+func (r *run) sendScript(ctx context.Context, files guest.Files) error {
+	if err := r.put(ctx, guest.ScriptFile, bytes.NewReader(files.Script), int64(len(files.Script))); err != nil || files.Env == nil {
 		return err
 	}
-	if err := r.put(ctx, guest.ScriptFile, bytes.NewReader(files.Script), int64(len(files.Script))); err != nil {
-		return err
-	}
-	if files.Env != nil {
-		if err := r.put(ctx, guest.EnvFile, bytes.NewReader(files.Env), int64(len(files.Env))); err != nil {
-			return err
-		}
-	}
-	return r.guest.Unpack(ctx, r.src.Manifest.SHA256, r.src.Manifest.BaseTree, r.src.Manifest.ObjectFormat)
+	return r.put(ctx, guest.EnvFile, bytes.NewReader(files.Env), int64(len(files.Env)))
 }
 
 func (r *run) put(ctx context.Context, name string, data io.ReaderAt, size int64) error {
