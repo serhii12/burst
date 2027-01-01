@@ -365,6 +365,7 @@ func (m *execMachine) refused(f *provider.Fault) {
 // At a deadline envd kills one PID and leaves its children, so this waits for the whole process group
 // and kills it first. Stderr moves to fd 3, because Bash writes its own notes on jobs to fd 2.
 const execSupervisor = `exec 3>&2 2>/dev/null
+export -n SHELLOPTS BASHOPTS
 set -m || exit 125
 /bin/sh -c "$1" </dev/null 2>&3 3>&- & p=$!
 exec 3>&-
@@ -378,10 +379,12 @@ func startFrame(script string, seconds int64) ([]byte, error) {
 		Cmd  string   `json:"cmd"`
 		Args []string `json:"args"`
 	}
+	// With -p Bash takes no startup file, option or function from the template. Its own options are no
+	// business of the script, so the supervisor doesn't hand them on.
 	payload, err := json.Marshal(struct {
 		Process process `json:"process"`
 		Stdin   bool    `json:"stdin"`
-	}{process{"bash", []string{"--noprofile", "--norc", "-c", execSupervisor, "burst", script, strconv.FormatInt(seconds, 10)}}, false})
+	}{process{"bash", []string{"--noprofile", "--norc", "-p", "-c", execSupervisor, "burst", script, strconv.FormatInt(seconds, 10)}}, false})
 	if err != nil {
 		return nil, err
 	}

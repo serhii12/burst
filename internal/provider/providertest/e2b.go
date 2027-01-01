@@ -130,7 +130,7 @@ func (c *E2B) run(w http.ResponseWriter, r *http.Request, vm *simVM) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(body[5:]))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&q); err != nil || q.Process.Cmd != "bash" || len(q.Process.Args) != 7 || !slices.Equal(q.Process.Args[:3], []string{"--noprofile", "--norc", "-c"}) || q.Process.Args[4] != "burst" || q.Stdin == nil || *q.Stdin {
+	if err := dec.Decode(&q); err != nil || q.Process.Cmd != "bash" || len(q.Process.Args) != 8 || !slices.Equal(q.Process.Args[:4], []string{"--noprofile", "--norc", "-p", "-c"}) || q.Process.Args[5] != "burst" || q.Stdin == nil || *q.Stdin {
 		c.T.Errorf("e2b: the command is %.200s (%v)", body[5:], err)
 		return
 	}

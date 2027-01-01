@@ -10,7 +10,10 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"os"
+	"os/exec"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1575,11 +1578,66 @@ func TestExecEndsTheWholeCommand(t *testing.T) {
 		if err := json.Unmarshal(call.Body[headSize:], &sent); err != nil {
 			t.Fatal(err)
 		}
-		if want := []string{"--noprofile", "--norc", "-c", execSupervisor, "burst", tt.script, tt.seconds}; sent.Process.Cmd != "bash" || !slices.Equal(sent.Process.Args, want) {
+		if want := []string{"--noprofile", "--norc", "-p", "-c", execSupervisor, "burst", tt.script, tt.seconds}; sent.Process.Cmd != "bash" || !slices.Equal(sent.Process.Args, want) {
 			t.Errorf("%s: sends %q %q", tt.about, sent.Process.Cmd, sent.Process.Args)
 		}
 		if got := call.Header.Get("Connect-Timeout-Ms"); got != tt.limit {
 			t.Errorf("%s: envd gets %s ms, want %s", tt.about, got, tt.limit)
+		}
+	}
+}
+
+// TestSupervisorIgnoresTheTemplate: a template can set what each Bash reads at its start. That is
+// for the script, and must not reach the supervisor.
+func TestSupervisorIgnoresTheTemplate(t *testing.T) {
+	startup := t.TempDir() + "/startup"
+	if err := os.WriteFile(startup, []byte("set -e\nwait() { exit 77; }\ntrap 'exit 78' EXIT\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for about, bash := range map[string]string{"newest": "bash", "oldest": "/bin/bash"} {
+		for _, hostile := range []string{"BASH_ENV=" + startup, "SHELLOPTS=errexit", "BASHOPTS=extdebug", "POSIXLY_CORRECT=1", "BASH_FUNC_wait%%=() { exit 77; }", "wait=() { exit 77; }"} {
+			t.Run(about+" Bash, "+strings.SplitN(hostile, "=", 2)[0], func(t *testing.T) {
+				t.Parallel()
+				env := []string{"PATH=/usr/bin:/bin", "HOME=/nowhere", hostile}
+				run := func(name string, args ...string) (string, int) {
+					t.Helper()
+					held, hold, err := os.Pipe()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer held.Close()
+					cmd := exec.CommandContext(t.Context(), name, args...)
+					cmd.Env, cmd.ExtraFiles = env, []*os.File{hold, hold} // the supervisor takes fd 3, so fd 4 shows who is left
+					out, err := cmd.CombinedOutput()
+					if _, failed := errors.AsType[*exec.ExitError](err); err != nil && !failed {
+						t.Fatal(err)
+					}
+					hold.Close()
+					held.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+					if _, err := held.Read(make([]byte, 1)); err != io.EOF {
+						t.Errorf("%q: a process is left: %v", args[len(args)-2:], err)
+					}
+					return string(out), cmd.ProcessState.ExitCode()
+				}
+				supervised := func(script string) (string, int) {
+					frame, err := startFrame(script, 1)
+					var sent struct{ Process struct{ Args []string } }
+					if err = errors.Join(err, json.Unmarshal(frame[headSize:], &sent)); err != nil {
+						t.Fatal(err)
+					}
+					return run(bash, sent.Process.Args...)
+				}
+				for script, want := range map[string]int{"true": 0, "exit 3": 3, "sleep 2": 124} {
+					if out, exit := supervised(script); exit != want || out != "" {
+						t.Errorf("%q: exit %d, %q", script, exit, out)
+					}
+				}
+				own := regexp.MustCompile(`(?m)^(_|SHLVL|SHELLOPTS|BASHOPTS)=.*\n`)
+				plain, _ := run("/bin/sh", "-c", "env | LC_ALL=C sort")
+				if seen, _ := supervised("env | LC_ALL=C sort"); own.ReplaceAllString(seen, "") != own.ReplaceAllString(plain, "") || strings.Contains(seen, "OPTS=") {
+					t.Errorf("the script sees\n%swant\n%s", seen, plain)
+				}
+			})
 		}
 	}
 }
