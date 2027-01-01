@@ -298,6 +298,8 @@ func FuzzParse(f *testing.F) {
 	f.Add(uint8(12), v.encode("GetOrgProxyAuthDefaultResponse", node{"enabled": true}))
 	f.Add(uint8(12), unhex(f, "08010800")) // on, and then off
 	f.Add(uint8(12), unhex(f, "08011001")) // and a field that nobody knows
+	f.Add(uint8(12), unhex(f, "088100"))   // on, in more bytes than it needs
+	f.Add(uint8(12), unhex(f, "880001"))   // the same for the number of the field
 	all := decoders()
 	f.Fuzz(func(t *testing.T, which uint8, b []byte) {
 		message := names[int(which)%len(names)]
@@ -350,8 +352,9 @@ func FuzzParse(f *testing.F) {
 				t.Fatalf("%x: %+v is not %+v", b, got, n)
 			}
 		case bool:
-			if on, _ := n["enabled"].(bool); on != got || got && len(b) != 2 {
-				t.Fatalf("%x: %v is not %+v", b, got, n)
+			_, unknown := v.decode(message, b, true)
+			if on, _ := n["enabled"].(bool); on != got || unknown != nil {
+				t.Fatalf("%x: %v is not %+v %v", b, got, n, unknown)
 			}
 		case struct{}:
 			if len(b) != 0 {
