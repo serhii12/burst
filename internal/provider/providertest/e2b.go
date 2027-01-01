@@ -2,6 +2,7 @@ package providertest
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -50,7 +51,7 @@ type e2bCreate struct {
 func NewE2B(t testing.TB) *E2B {
 	c := &E2B{
 		Cloud: newCloud(t, "e2b", "", true), EnvdVersion: "0.12.0", PageSize: 2, files: LoadSpec(t, "e2b-envd"), sent: map[string]*e2bCreate{},
-		DefaultBuild: node{"buildID": ProjectID, "status": "ready", "cpuCount": 2, "maxCpuCount": 8, "memoryMB": 4096, "maxMemoryMB": 16384, "envdVersion": "0.12.0"},
+		DefaultBuild: node{"buildID": ProjectID, "status": "ready", "cpuCount": 2, "memoryMB": 4096, "envdVersion": "0.12.0"},
 	}
 	ctl := http.NewServeMux()
 	ctl.HandleFunc("GET /v2/templates/{id}", c.template)
@@ -129,7 +130,7 @@ func (c *E2B) run(w http.ResponseWriter, r *http.Request, vm *simVM) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(body[5:]))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&q); err != nil || q.Process.Cmd != "/bin/sh" || len(q.Process.Args) != 2 || q.Process.Args[0] != "-c" || q.Stdin == nil || *q.Stdin {
+	if err := dec.Decode(&q); err != nil || q.Process.Cmd != "bash" || len(q.Process.Args) != 8 || !slices.Equal(q.Process.Args[:4], []string{"--noprofile", "--norc", "-p", "-c"}) || q.Process.Args[5] != "burst" || q.Stdin == nil || *q.Stdin {
 		c.T.Errorf("e2b: the command is %.200s (%v)", body[5:], err)
 		return
 	}
@@ -137,7 +138,11 @@ func (c *E2B) run(w http.ResponseWriter, r *http.Request, vm *simVM) {
 	event := func(kind string, fields node) { w.Write(E2BFrame(0, node{"event": node{kind: fields}})) }
 	event("start", node{"pid": 4242})
 	event("keepalive", node{})
-	res, err := vm.guest.Exec(r.Context(), provider.Command{Script: q.Process.Args[1], Timeout: time.Duration(limit) * time.Millisecond})
+	argv := []string{q.Process.Cmd}
+	for _, arg := range q.Process.Args {
+		argv = append(argv, vm.guest.in(arg))
+	}
+	res, err := vm.guest.spawn(context.WithoutCancel(r.Context()), argv, time.Duration(limit)*time.Millisecond)
 	if overCap(err) {
 		res.Stdout = bytes.Repeat([]byte("x"), provider.MaxExecOutput+1)
 	} else if err != nil {
@@ -149,7 +154,7 @@ func (c *E2B) run(w http.ResponseWriter, r *http.Request, vm *simVM) {
 			event("data", node{name: base64.StdEncoding.EncodeToString(piece)})
 		}
 	}
-	end := node{"exited": true, "status": fmt.Sprintf("exit status %d", res.Exit)}
+	end := node{"exited": res.Exit >= 0, "status": fmt.Sprintf("exit status %d", res.Exit)}
 	if res.Exit != 0 { // the protocol leaves a zero out, and names the rest as an error
 		end["exitCode"], end["error"] = res.Exit, end["status"]
 	}
@@ -236,6 +241,14 @@ func (c *E2B) start(w http.ResponseWriter, r *http.Request) {
 	if key == "" {
 		c.T.Error("e2b: a create without an idempotency key")
 	}
+	var asked map[string]json.RawMessage
+	json.Unmarshal(body, &asked)
+	for _, size := range [][2]string{{"cpuCount", "sandbox_cpu_count_disabled"}, {"memoryMB", "sandbox_memory_disabled"}} {
+		if _, ok := asked[size[0]]; ok {
+			c.refuse(w, r, 400, size[1])
+			return
+		}
+	}
 	c.mu.Lock()
 	if c.IgnoreIdempotency {
 		key = fmt.Sprintf("%s/%d", key, len(c.sent))
@@ -260,8 +273,10 @@ func (c *E2B) start(w http.ResponseWriter, r *http.Request) {
 		c.reply(w, r, 201, kept)
 		return
 	}
-	vm := c.create(key, func(n int) string { return fmt.Sprintf("isim%016d", n) }, "metadata", e2bWork, body, nil)
-	vm.guest.Shell = []string{"/bin/sh", "-c"}
+	vm := c.create(key, func(n int) string { return fmt.Sprintf("isim%016d", n) }, "metadata", e2bWork, body, func(vm *simVM) {
+		vm.body["cpuCount"], vm.body["memoryMB"] = c.DefaultBuild["cpuCount"], c.DefaultBuild["memoryMB"]
+		vm.guest.killPIDOnly = true
+	})
 	out := node{"templateID": "tpl0001", "sandboxID": vm.id, "clientID": "c", "envdVersion": c.EnvdVersion, "envdAccessToken": e2bToken(vm.id),
 		"trafficAccessToken": "traffic_" + vm.id, "cpuCount": vm.body["cpuCount"], "memoryMB": vm.body["memoryMB"]}
 	c.mu.Lock()
@@ -359,6 +374,6 @@ func (c *E2B) Sandbox(id string, o provider.Owner, state string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	guest := NewShellGuest(c.T)
-	guest.Alias = e2bWork
+	guest.Alias, guest.killPIDOnly = e2bWork, true
 	c.vms[id] = &simVM{id: id, labels: labels, body: node{"timeout": 3900.0, "cpuCount": 2, "memoryMB": 4096}, guest: guest, state: state, born: time.Now().UTC().Truncate(time.Second)}
 }

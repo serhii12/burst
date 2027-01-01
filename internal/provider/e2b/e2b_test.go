@@ -10,10 +10,16 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -33,7 +39,7 @@ func adapter(t *testing.T, c *providertest.E2B, change func(*Config)) *Adapter {
 	t.Helper()
 	cfg := Config{
 		Account: account(), Key: func() string { return providertest.Key }, UserAgent: "burst/test",
-		ControlURL: c.URL, SandboxURL: c.URL2, Transport: c.Transport, Template: providertest.E2BTemplate,
+		ControlURL: c.URL, SandboxURL: c.URL2, Transport: c.Transport, Template: providertest.E2BTemplate, Size: provider.SizeSmall,
 	}
 	if change != nil {
 		change(&cfg)
@@ -299,7 +305,7 @@ func TestCreateBody(t *testing.T) {
 			ref, s := started(t, a)
 			r := c.Requests("POST", "/v2/sandboxes")[0]
 			b := r.JSON()
-			for k, v := range map[string]any{"templateID": "burst-base", "timeout": 3900.0, "cpuCount": 2.0, "memoryMB": 4096.0, "autoPause": false, "pausedRetentionSeconds": 3600.0, "allow_internet_access": tt.access} {
+			for k, v := range map[string]any{"templateID": "burst-base", "timeout": 3900.0, "autoPause": false, "pausedRetentionSeconds": 3600.0, "allow_internet_access": tt.access} {
 				if b[k] != v {
 					t.Errorf("%s = %v, want %v", k, b[k], v)
 				}
@@ -312,7 +318,7 @@ func TestCreateBody(t *testing.T) {
 					t.Errorf("%s = %s, want %s", k, raw, v)
 				}
 			}
-			for _, bad := range []string{"mcp", "iam", "volumeMounts", "autoPauseMemory"} {
+			for _, bad := range []string{"cpuCount", "memoryMB", "mcp", "iam", "volumeMounts", "autoPauseMemory"} {
 				if _, ok := b[bad]; ok {
 					t.Errorf("sends %s", bad)
 				}
@@ -337,6 +343,8 @@ func TestCreateRefusesBadSpecs(t *testing.T) {
 		kind   provider.FaultKind
 	}{
 		"reaper":         {func(c *Config) { c.ReaperOnly = true }, func(*provider.Spec) {}, provider.FaultConfig},
+		"another size":   {nil, func(s *provider.Spec) { s.Size = provider.SizeLarge }, provider.FaultConfig},
+		"size unchecked": {func(c *Config) { c.Size = provider.SizeUnset }, func(s *provider.Spec) { s.Size = provider.SizeLarge }, provider.FaultConfig},
 		"no owner":       {nil, func(s *provider.Spec) { s.Owner = provider.Owner{} }, provider.FaultTerminal},
 		"other account":  {nil, func(s *provider.Spec) { s.Owner.AccountID = "x" }, provider.FaultTerminal},
 		"other cloud":    {nil, func(s *provider.Spec) { s.Owner.Provider = "boat" }, provider.FaultTerminal},
@@ -715,7 +723,7 @@ func TestReadyNeedsProof(t *testing.T) {
 	ends := func(d time.Duration) func(map[string]any) {
 		return set("endAt", time.Now().Add(d).UTC().Format(time.RFC3339))
 	}
-	size := func(c *Config) { c.Size = provider.SizeSmall }
+	sizeless := func(c *Config) { c.Size = provider.SizeUnset }
 	deny := func(c *Config) { c.DenyEgress = true }
 	some := func(c *Config) { c.Egress, c.DNS = []string{"a.com", "1.2.3.4"}, []string{"9.9.9.9", "1.1.1.1"} }
 	reap := func(c *Config) { c.ReaperOnly = true }
@@ -727,7 +735,6 @@ func TestReadyNeedsProof(t *testing.T) {
 		code   string // "" for a sandbox that is ready
 	}{
 		"untouched":               {nil, func(map[string]any) {}, 0, ""},
-		"right size":              {size, func(map[string]any) {}, 0, ""},
 		"no lifecycle":            {nil, drop("lifecycle"), config, "no_hard_delete"},
 		"pauses at the end":       {nil, set("lifecycle", map[string]any{"autoResume": false, "onTimeout": "pause"}), config, "no_hard_delete"},
 		"wakes up by itself":      {nil, set("lifecycle", map[string]any{"autoResume": true, "onTimeout": "kill"}), config, "no_hard_delete"},
@@ -748,9 +755,9 @@ func TestReadyNeedsProof(t *testing.T) {
 		"no envd":                 {nil, drop("envdVersion"), config, "old_envd"},
 		"no template":             {nil, drop("templateID"), config, "size_mismatch"},
 		"no size":                 {nil, set("cpuCount", 0), config, "size_mismatch"},
-		"another CPU count":       {size, set("cpuCount", 4), config, "size_mismatch"},
-		"other memory":            {size, set("memoryMB", 8192), config, "size_mismatch"},
-		"any size without a wish": {nil, func(d map[string]any) { d["cpuCount"], d["memoryMB"] = 7, 512 }, 0, ""},
+		"another CPU count":       {nil, set("cpuCount", 4), config, "size_mismatch"},
+		"other memory":            {nil, set("memoryMB", 8192), config, "size_mismatch"},
+		"any size without a wish": {sizeless, func(d map[string]any) { d["cpuCount"], d["memoryMB"] = 7, 512 }, 0, ""},
 		"no network":              {nil, drop("network"), isolation, "inbound_open"},
 		"public ports":            {nil, network(set("allowPublicTraffic", true)), isolation, "inbound_open"},
 		"perhaps public ports":    {nil, network(drop("allowPublicTraffic")), isolation, "inbound_open"},
@@ -794,19 +801,14 @@ func TestReadyNeedsProof(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := providertest.NewE2B(t)
-			if tt.config != nil {
-				reaper := Config{}
-				if tt.config(&reaper); reaper.ReaperOnly {
-					ref, s := started(t, adapter(t, c, nil))
-					c.Detail = tt.change
-					judge(t, adapter(t, c, tt.config), ref, s, tt.kind, tt.code)
-					return
+			ref, s := started(t, adapter(t, c, func(c *Config) {
+				if tt.config != nil {
+					tt.config(c)
 				}
-			}
-			a := adapter(t, c, tt.config)
-			ref, s := started(t, a)
+				c.ReaperOnly, c.Size = false, provider.SizeSmall
+			}))
 			c.Detail = tt.change
-			judge(t, a, ref, s, tt.kind, tt.code)
+			judge(t, adapter(t, c, tt.config), ref, s, tt.kind, tt.code)
 		})
 	}
 }
@@ -936,31 +938,30 @@ func TestEnvdVersions(t *testing.T) {
 
 func TestPreflight(t *testing.T) {
 	build := func(change map[string]any) map[string]any {
-		out := map[string]any{"cpuCount": 2, "maxCpuCount": 8, "memoryMB": 4096, "maxMemoryMB": 16384, "envdVersion": "0.12.0"}
+		out := map[string]any{"cpuCount": 2, "memoryMB": 4096, "envdVersion": "0.12.0"}
 		for k, v := range change {
-			if out[k] = v; v == nil {
-				delete(out, k)
-			}
+			out[k] = v
 		}
 		return out
 	}
-	fixed := map[string]any{"maxCpuCount": nil, "maxMemoryMB": nil}
+	resizable := map[string]any{"maxCpuCount": 8, "maxMemoryMB": 16384}
 	for name, tt := range map[string]struct {
 		build map[string]any
 		size  provider.Size
 		want  string // part of the error, "" for none
 	}{
-		"small":             {build(nil), provider.SizeSmall, ""},
-		"large":             {build(nil), provider.SizeLarge, ""},
-		"no size":           {build(fixed), provider.SizeUnset, ""},
-		"fixed small":       {build(fixed), provider.SizeSmall, ""},
-		"fixed medium":      {build(fixed), provider.SizeMedium, "docs/providers.md"},
-		"fixed memory":      {build(map[string]any{"maxMemoryMB": nil}), provider.SizeMedium, "4096 to 4096 MiB"},
-		"few CPUs":          {build(map[string]any{"maxCpuCount": 4}), provider.SizeLarge, "2 to 4 vCPUs"},
-		"starts too large":  {build(map[string]any{"cpuCount": 4}), provider.SizeSmall, "4 to 8 vCPUs"},
-		"between two steps": {build(map[string]any{"memoryMB": 4000}), provider.SizeSmall, "MiB"},
-		"old":               {build(map[string]any{"envdVersion": "0.11.0"}), provider.SizeSmall, `envd "0.11.0"`},
-		"never built":       {nil, provider.SizeSmall, "no build that is ready"},
+		"small":                {build(nil), provider.SizeSmall, ""},
+		"medium":               {build(map[string]any{"cpuCount": 4, "memoryMB": 8192}), provider.SizeMedium, ""},
+		"large":                {build(map[string]any{"cpuCount": 8, "memoryMB": 16384}), provider.SizeLarge, ""},
+		"resizable small":      {build(resizable), provider.SizeSmall, ""},
+		"no size":              {build(nil), provider.SizeUnset, ""},
+		"another size":         {build(nil), provider.SizeMedium, "docs/providers.md"},
+		"within its maxima":    {build(resizable), provider.SizeLarge, "2 vCPUs and 4096 MiB, so size large (8 vCPUs, 16384 MiB)"},
+		"only the CPUs fit":    {build(map[string]any{"cpuCount": 4, "maxMemoryMB": 8192}), provider.SizeMedium, "4 vCPUs and 4096 MiB"},
+		"only the memory fits": {build(map[string]any{"memoryMB": 8192, "maxCpuCount": 4}), provider.SizeMedium, "2 vCPUs and 8192 MiB"},
+		"too large":            {build(map[string]any{"cpuCount": 4}), provider.SizeSmall, "4 vCPUs and 4096 MiB"},
+		"old":                  {build(map[string]any{"envdVersion": "0.11.0"}), provider.SizeSmall, `envd "0.11.0"`},
+		"never built":          {nil, provider.SizeSmall, "no build that is ready"},
 	} {
 		c := providertest.NewE2B(t)
 		c.DefaultBuild = tt.build
@@ -1440,7 +1441,7 @@ func TestSecretsStayPut(t *testing.T) {
 // offline is an Adapter on a cloud without a socket.
 func offline(t *testing.T, w wire) *Adapter {
 	t.Helper()
-	a, err := New(Config{Account: account(), Key: func() string { return "k" }, Template: "burst-base", Transport: w})
+	a, err := New(Config{Account: account(), Key: func() string { return "k" }, Template: "burst-base", Transport: w, Size: provider.SizeSmall})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1537,6 +1538,209 @@ func TestNoRequestCanBeRewound(t *testing.T) {
 	}
 }
 
+// TestExecEndsTheWholeCommand: envd kills one PID at its deadline, so the command has to end
+// its children by itself before that.
+func TestExecEndsTheWholeCommand(t *testing.T) {
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	ref, _ := started(t, a)
+	for _, tt := range []struct {
+		about, script  string
+		timeout        time.Duration
+		seconds, limit string
+		exit           int
+		stdout, stderr string
+	}{
+		{"overdue", `trap "" TERM; (trap "" TERM; sleep 3; echo late > "$HOME/late") & echo begun; wait`, time.Second, "1", "6000", 124, "begun\n", ""},
+		{"overdue in a crowd", `i=0; while [ $i -lt 60 ]; do sleep 30 & i=$((i+1)); done; sleep 30; echo late > "$HOME/late"`, time.Second, "1", "6000", 124, "", ""},
+		{"no late marker", `sleep 3; ls "$HOME"`, 5 * time.Second, "5", "10000", 0, "", ""},
+		{"done after its shell", `(sleep 0.3; echo done) & exit 7`, 5 * time.Second, "5", "10000", 7, "done\n", ""},
+		{"its own 124", "exit 124", time.Second, "1", "6000", 124, "", ""},
+		{"a signal", "kill -9 $$", time.Second, "1", "6000", 137, "", ""},
+		{"text", "printf '%s\\n' \"it's \\$1\" '$(x) \\'\necho \"two  words\" >&2\nexit 7", 1100 * time.Millisecond, "2", "7000", 7, "it's $1\n$(x) \\\n", "two  words\n"},
+	} {
+		res, err := a.Exec(t.Context(), ref, provider.Command{CallID: "l-1", Script: tt.script, Timeout: tt.timeout})
+		if err != nil || !res.Completed || res.Exit != tt.exit || string(res.Stdout) != tt.stdout || string(res.Stderr) != tt.stderr {
+			t.Errorf("%s: completed=%v, exit %d, stdout %q, stderr %q, %v", tt.about, res.Completed, res.Exit, res.Stdout, res.Stderr, err)
+		}
+		calls := c.Requests("POST", "/process.Process/Start")
+		call := calls[len(calls)-1]
+		var sent struct {
+			Process struct {
+				Cmd  string
+				Args []string
+			}
+		}
+		if err := json.Unmarshal(call.Body[headSize:], &sent); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"--noprofile", "--norc", "-p", "-c", execSupervisor, "burst", tt.script, tt.seconds}; sent.Process.Cmd != "bash" || !slices.Equal(sent.Process.Args, want) {
+			t.Errorf("%s: sends %q %q", tt.about, sent.Process.Cmd, sent.Process.Args)
+		}
+		if got := call.Header.Get("Connect-Timeout-Ms"); got != tt.limit {
+			t.Errorf("%s: envd gets %s ms, want %s", tt.about, got, tt.limit)
+		}
+	}
+}
+
+// TestAShellCanLeaveSomethingBehind: the deadline is for a command whose shell still runs. What the
+// shell leaves behind belongs to the sandbox, and only envd's own limit cuts off its output.
+func TestAShellCanLeaveSomethingBehind(t *testing.T) {
+	exec := func(t *testing.T, script string) (*Adapter, provider.Ref, provider.ExecResult, error) {
+		a := adapter(t, providertest.NewE2B(t), nil)
+		ref, _ := started(t, a)
+		res, err := a.Exec(t.Context(), ref, provider.Command{CallID: "l-1", Script: script, Timeout: time.Second})
+		return a, ref, res, err
+	}
+	t.Run("quiet", func(t *testing.T) {
+		t.Parallel()
+		life := providertest.NewLifeline(t)
+		a, ref, res, err := exec(t, "sh -c '"+providertest.HoldLifeline+"' x '"+life.Path+"' >/dev/null 2>&1 & exit 7")
+		if err != nil || !res.Completed || res.Exit != 7 {
+			t.Errorf("%+v %v", res, err)
+		}
+		pid := life.PID()
+		if _, err := a.Delete(t.Context(), ref, "k"); err != nil || syscall.Kill(pid, 0) == nil {
+			t.Errorf("it outlives the sandbox: %v", err)
+		}
+	})
+	t.Run("holds the output for a while", func(t *testing.T) {
+		t.Parallel()
+		if _, _, res, err := exec(t, "(sleep 2.5; echo late) & exit 7"); err != nil || !res.Completed || res.Exit != 7 || string(res.Stdout) != "late\n" {
+			t.Errorf("%+v %v", res, err)
+		}
+	})
+	t.Run("holds the output for too long", func(t *testing.T) {
+		t.Parallel()
+		_, _, _, err := exec(t, "(sleep 9; echo late) & exit 7")
+		want(t, "fault", err, provider.FaultRetryable, provider.EffectUncertain, "timed_out")
+	})
+}
+
+// TestSupervisorIgnoresTheTemplate: a template can set what each Bash reads at its start. That is
+// for the script, and must not reach the supervisor.
+func TestSupervisorIgnoresTheTemplate(t *testing.T) {
+	startup := t.TempDir() + "/startup"
+	if err := os.WriteFile(startup, []byte("set -e\nwait() { exit 77; }\ntrap 'exit 78' EXIT\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, bash := range []string{"bash", "/bin/bash"} {
+		version, err := exec.Command(bash, "--noprofile", "--norc", "-c", `printf %s "$BASH_VERSION"`).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, hostile := range []string{"BASH_ENV=" + startup, "SHELLOPTS=errexit", "BASHOPTS=extdebug", "POSIXLY_CORRECT=1", "BASH_FUNC_wait%%=() { exit 77; }", "wait=() { exit 77; }"} {
+			t.Run(fmt.Sprintf("%s %s, ", filepath.Base(bash), version)+strings.SplitN(hostile, "=", 2)[0], func(t *testing.T) {
+				t.Parallel()
+				env := []string{"PATH=/usr/bin:/bin", "HOME=/nowhere", hostile}
+				run := func(name string, args ...string) (string, int) {
+					t.Helper()
+					held, hold, err := os.Pipe()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer held.Close()
+					cmd := exec.CommandContext(t.Context(), name, args...)
+					cmd.Env, cmd.ExtraFiles = env, []*os.File{hold, hold} // the supervisor takes fd 3, so fd 4 shows who is left
+					out, err := cmd.CombinedOutput()
+					if _, failed := errors.AsType[*exec.ExitError](err); err != nil && !failed {
+						t.Fatal(err)
+					}
+					hold.Close()
+					held.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+					if _, err := held.Read(make([]byte, 1)); err != io.EOF {
+						t.Errorf("%q: a process is left: %v", args[len(args)-2:], err)
+					}
+					return string(out), cmd.ProcessState.ExitCode()
+				}
+				supervised := func(script string) (string, int) {
+					frame, err := startFrame(script, 1)
+					var sent struct{ Process struct{ Args []string } }
+					if err = errors.Join(err, json.Unmarshal(frame[headSize:], &sent)); err != nil {
+						t.Fatal(err)
+					}
+					return run(bash, sent.Process.Args...)
+				}
+				for script, want := range map[string]int{"true": 0, "exit 3": 3, "sleep 2": 124} {
+					if out, exit := supervised(script); exit != want || out != "" {
+						t.Errorf("%q: exit %d, %q", script, exit, out)
+					}
+				}
+				own := regexp.MustCompile(`(?m)^(_|SHLVL|SHELLOPTS|BASHOPTS)=.*\n`)
+				plain, _ := run("/bin/sh", "-c", "env | LC_ALL=C sort")
+				if seen, _ := supervised("env | LC_ALL=C sort"); own.ReplaceAllString(seen, "") != own.ReplaceAllString(plain, "") || strings.Contains(seen, "OPTS=") {
+					t.Errorf("the script sees\n%swant\n%s", seen, plain)
+				}
+			})
+		}
+	}
+}
+
+func TestDeleteEndsTheCommand(t *testing.T) {
+	c := providertest.NewE2B(t)
+	a := adapter(t, c, nil)
+	ref, _ := started(t, a)
+	life := providertest.NewLifeline(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		_, err := a.Exec(ctx, ref, provider.Command{CallID: "l-1", Script: "set -- '" + life.Path + "'; " + providertest.HoldLifeline, Timeout: 20 * time.Second})
+		ended <- err
+	}()
+	pid := life.PID()
+	cancel()
+	want(t, "canceled", <-ended, provider.FaultCanceled, provider.EffectUncertain, "")
+	if syscall.Kill(pid, 0) != nil {
+		t.Fatalf("process %d ended with the client", pid)
+	}
+	if _, err := a.Delete(t.Context(), ref, "k"); err != nil {
+		t.Fatal(err)
+	}
+	if syscall.Kill(pid, 0) == nil {
+		syscall.Kill(pid, syscall.SIGKILL)
+		t.Error("the command goes on without its sandbox")
+	}
+}
+
+// TestACanceledWatchdogKillsNothing: a group gets its signal one process after the other, so the
+// watchdog could see its sleep die first and take that for the deadline. A crowd makes that likely.
+func TestACanceledWatchdogKillsNothing(t *testing.T) {
+	dir := t.TempDir()
+	if err := errors.Join(syscall.Mkfifo(dir+"/ready", 0o600), os.WriteFile(dir+"/sleep", []byte(`#!/bin/sh
+i=0; while [ $i -lt 200 ]; do /bin/sleep 20 & i=$((i+1)); done
+echo > "${0%/*}/ready"
+wait $!
+`), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	for _, bash := range slices.Repeat([]string{"bash", "/bin/bash"}, 3) {
+		life := providertest.NewLifeline(t)
+		cmd := exec.CommandContext(t.Context(), bash, "--noprofile", "--norc", "-p", "-c", execSupervisor, "burst", "sh -c '"+providertest.HoldLifeline+"' x '"+life.Path+"' >/dev/null 2>&1 & read -r _ < '"+dir+"/ready'; exit 7", "20")
+		cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin"}
+		cmd.Run()
+		if left := syscall.Kill(life.PID(), syscall.SIGKILL); left != nil || cmd.ProcessState.ExitCode() != 7 {
+			t.Errorf("%s: %v, and the process that the command left behind: %v", bash, cmd.ProcessState, left)
+		}
+	}
+}
+
+func TestAScriptIsNoOption(t *testing.T) {
+	for name, sh := range map[string]string{"Bash in its POSIX mode": "/bin/bash --posix", "dash": "/bin/dash"} {
+		t.Run(name, func(t *testing.T) {
+			if file, _, _ := strings.Cut(sh, " "); exec.Command(file, "-c", "true").Run() != nil {
+				t.Skipf("no %s here", file)
+			}
+			for _, script := range []string{"-e 2>/dev/null\necho hi", "+x 2>/dev/null\necho hi", "-- 2>/dev/null\necho hi", "echo hi"} {
+				out, err := exec.CommandContext(t.Context(), "bash", "-p", "-c", strings.ReplaceAll(execSupervisor, "/bin/sh", sh), "burst", script, "5").CombinedOutput()
+				if err != nil || string(out) != "hi\n" {
+					t.Errorf("%q: %q, %v", script, out, err)
+				}
+			}
+		})
+	}
+}
+
 // waiting is a reply that has begun and never ends by itself.
 type waiting struct {
 	ctx  func() <-chan struct{}
@@ -1566,6 +1770,9 @@ func TestASilentCommandEnds(t *testing.T) {
 				a := offline(t, func(r *http.Request) (*http.Response, error) {
 					if r.URL.Host == "api.e2b.app" {
 						return ready(), nil
+					}
+					if got := r.Header.Get("Connect-Timeout-Ms"); got != "15000" {
+						t.Errorf("envd gets %s ms", got)
 					}
 					return good(200, streamType, waiting{r.Context().Done, bytes.NewReader(message(begin))}, -1), nil
 				})

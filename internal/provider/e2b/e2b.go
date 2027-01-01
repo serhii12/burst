@@ -86,7 +86,7 @@ func New(c Config) (*Adapter, error) {
 	case !origin(c.ControlURL) || !origin(c.SandboxURL):
 		return nil, errors.New("e2b: a base URL must be plain https")
 	case c.Template == "" && !c.ReaperOnly:
-		return nil, errors.New("e2b: template is missing, set the ID or the alias of a resizable template")
+		return nil, errors.New("e2b: template is missing, set the ID or the alias of a template")
 	case c.Template != "" && !validTemplate(c.Template):
 		return nil, errors.New("e2b: template must be one ID or alias of letters, digits, dots, - and _")
 	case c.DenyEgress && len(c.Egress) > 0:
@@ -324,14 +324,8 @@ func unexpected(op string, status int) *provider.Fault {
 
 type templateBuild struct {
 	CPU         int    `json:"cpuCount"`
-	MaxCPU      int    `json:"maxCpuCount"`
 	Memory      int    `json:"memoryMB"`
-	MaxMemory   int    `json:"maxMemoryMB"`
 	EnvdVersion string `json:"envdVersion"`
-}
-
-func (b templateBuild) takes(cpu, mem int) bool {
-	return (cpu == b.CPU || cpu > b.CPU && cpu <= b.MaxCPU) && (mem == b.Memory || mem > b.Memory && mem <= b.MaxMemory && (mem-b.Memory)%128 == 0)
 }
 
 func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
@@ -364,9 +358,9 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 		return info, refuse("template %q has no build that is ready", a.c.Template)
 	case !envdAtLeast(t.Build.EnvdVersion, minEnvdMaj, minEnvdMin, minEnvdPat):
 		return info, refuse("template %q has envd %q, build it again to get %d.%d.%d or newer", a.c.Template, provider.SafeCode(t.Build.EnvdVersion), minEnvdMaj, minEnvdMin, minEnvdPat)
-	case sized && !t.Build.takes(cpu, mem):
-		return info, refuse("template %q has %d to %d vCPUs and %d to %d MiB, so size %s (%d vCPUs, %d MiB) doesn't fit. Choose another --size or make the template resizable, see docs/providers.md",
-			a.c.Template, t.Build.CPU, max(t.Build.CPU, t.Build.MaxCPU), t.Build.Memory, max(t.Build.Memory, t.Build.MaxMemory), a.c.Size, cpu, mem)
+	case sized && (cpu != t.Build.CPU || mem != t.Build.Memory):
+		return info, refuse("template %q has %d vCPUs and %d MiB, so size %s (%d vCPUs, %d MiB) doesn't fit. Choose another --size or build a template of that size, see docs/providers.md",
+			a.c.Template, t.Build.CPU, t.Build.Memory, a.c.Size, cpu, mem)
 	}
 	return info, nil
 }
@@ -376,8 +370,6 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 type createRequest struct {
 	TemplateID string            `json:"templateID"`
 	Timeout    int64             `json:"timeout"`
-	CPU        int               `json:"cpuCount"`
-	Memory     int               `json:"memoryMB"`
 	AutoPause  bool              `json:"autoPause"`
 	AutoResume autoResume        `json:"autoResume"`
 	PausedKeep int64             `json:"pausedRetentionSeconds"`
@@ -399,9 +391,9 @@ type networkRequest struct {
 	DNS            []string `json:"dnsServers,omitzero"` // an empty list means none, a missing one a public resolver
 }
 
-func (a *Adapter) createRequest(s provider.Spec, cpu, mem int) createRequest {
+func (a *Adapter) createRequest(s provider.Spec) createRequest {
 	req := createRequest{
-		TemplateID: a.c.Template, Timeout: provider.CeilSeconds(s.TTL+5*time.Minute, 60, 86400), CPU: cpu, Memory: mem,
+		TemplateID: a.c.Template, Timeout: provider.CeilSeconds(s.TTL+5*time.Minute, 60, 86400),
 		PausedKeep: pausedKeep, Metadata: s.Owner.Labels(), EnvVars: map[string]string{},
 	}
 	if len(a.c.Egress) > 0 {
@@ -419,7 +411,7 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	refuse := func(kind provider.FaultKind, format string, args ...any) (provider.Observation, error) {
 		return provider.Observation{}, provider.Reject(kind, name, "create", format, args...)
 	}
-	cpu, mem, sized := machineSpec(s.Size)
+	_, _, sized := machineSpec(s.Size)
 	switch {
 	case a.c.ReaperOnly:
 		return refuse(provider.FaultConfig, "this account is only for cleanup")
@@ -429,6 +421,8 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 		return refuse(provider.FaultTerminal, "attempt %d", s.Attempt)
 	case !sized:
 		return refuse(provider.FaultConfig, "size is not set")
+	case s.Size != a.c.Size:
+		return refuse(provider.FaultConfig, "size %s, but this profile is set up for size %s", s.Size, a.c.Size)
 	case s.TTL <= 0 || s.TTL > maxTTL:
 		return refuse(provider.FaultConfig, "ttl %s: want up to %s", s.TTL, maxTTL)
 	}
@@ -437,7 +431,7 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 		Domain *string `json:"domain"`
 	}
 	meta, err := a.ctl.JSON(ctx, httpx.Req{
-		Method: "POST", Path: "/v2/sandboxes", JSON: a.createRequest(s, cpu, mem), Strict: true,
+		Method: "POST", Path: "/v2/sandboxes", JSON: a.createRequest(s), Strict: true,
 		Header: http.Header{"Idempotency-Key": {fmt.Sprintf("%s-%d", s.Owner.Lease, s.Attempt)}},
 	}, &out, replyMax)
 	switch {

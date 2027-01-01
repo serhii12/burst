@@ -6,12 +6,13 @@ Release `v0.2.0` is live on [GitHub Releases](https://github.com/serhii12/burst/
 
 ## Verified live on real clouds
 
-Each provider below passed its contract test, a complete job run, and a timed session run (`burst up`, `burst ls`, `burst down`) with its stock image.
+Each provider below passed its contract test, a complete job run, and a timed session run (`burst up`, `burst ls`, `burst down`). E2B ran with a custom template, and the others with their stock image.
 
 | Provider | Verified | Contract test | Complete job and session |
 |---|---|---|---|
 | [Boat](providers/boat.md) | 2027-01-01 | `TestLiveConformance/boat` | `burst run`, `burst apply`, `burst up`, `burst down`, then `burst reap` |
 | [boxd](providers/boxd.md), built with `-tags experimental_adapters` | 2027-01-01 | `TestLiveConformance/boxd` | `burst run`, `burst apply`, `burst up`, `burst down`, then `burst reap` |
+| [E2B](providers/e2b.md), built with `-tags experimental_adapters` | 2027-01-01 | `TestLiveConformance` with the network open, with `deny_egress`, and with `egress` and `dns` | `burst run`, `burst apply`, `burst up`, `burst down`, `burst wave`, `burst collect`, then `burst reap`. `burst reap --stateless` deleted an expired session from a host with an empty state directory |
 | [Heaven](providers/heaven.md) | 2027-01-01 | `TestLiveConformance/heaven` | `burst run`, `burst apply`, `burst up`, `burst down`, then `burst reap` |
 
 The contract test is in [internal/app/live_test.go](../internal/app/live_test.go). To run it on your account, see [Live checks](../README.md#live-checks-make-live).
@@ -24,14 +25,13 @@ No row in this table proves that a real account works.
 |---|---|
 | Create, run, copy files, list and delete on [InstaBox](providers/instabox.md) | [instabox_test.go](../internal/provider/instabox/instabox_test.go) |
 | The same on [Agent37](providers/agent37.md) | [agent37_test.go](../internal/provider/agent37/agent37_test.go) |
-| The same on [E2B](providers/e2b.md), built with `-tags experimental_adapters` | [e2b_test.go](../internal/provider/e2b/e2b_test.go), [experimental_on_test.go](../internal/app/experimental_on_test.go) |
 | The same on [Daytona v2](providers/daytona.md), built with `-tags experimental_adapters`. The guide lists what is [unproven](providers/daytona.md#what-is-unproven) | [toolbox_test.go](../internal/provider/daytona/toolbox_test.go), [sandbox_test.go](../internal/provider/daytona/sandbox_test.go), [experimental_on_test.go](../internal/app/experimental_on_test.go) |
 | Stop a run before the upload when the source contains a secret | [source_test.go](../internal/source/source_test.go) |
 | Check each returned patch in a temporary Git index, and refuse a hostile one | [patch_test.go](../internal/patch/patch_test.go) |
 | Fork a golden template on [Boat](providers/boat.md#fork-a-golden-template) with `fork_of`, and never delete the template | [fork_test.go](../internal/provider/boat/fork_test.go), [app_test.go](../internal/app/app_test.go) |
 | Delete expired sandboxes, and leave a sandbox without a valid signature alone | [reap_test.go](../internal/engine/reap_test.go) |
 | Follow a wave with `burst watch` or `burst ui`, and change nothing. No test used a real browser | [view_test.go](../internal/app/view_test.go), [serve_test.go](../internal/view/serve_test.go) |
-| Open a session with `burst up`, keep it through each sweep, and delete it with `burst down` or at its expiry. Boat, `boxd` and Heaven also passed live session runs; the other providers used simulators | [session_test.go](../internal/app/session_test.go), [session_test.go](../internal/engine/session_test.go) |
+| Open a session with `burst up`, keep it through each sweep, and delete it with `burst down` or at its expiry. Boat, `boxd`, E2B and Heaven also passed live session runs; the other providers used simulators | [session_test.go](../internal/app/session_test.go), [session_test.go](../internal/engine/session_test.go) |
 | Run a hook once as a user without root, hide its output, and keep the processes that it starts | [hook_test.go](../internal/guest/hook_test.go) |
 | Keep a session when an older `burst` shares the state directory | [session_test.go](../internal/lease/session_test.go) |
 | Finish and delete every sandbox of a wave while nobody reads the output | [wire_test.go](../internal/app/wire_test.go) |

@@ -82,6 +82,7 @@ func e2bHost(t *testing.T) (*host, *providertest.E2B) {
 	h.clouds["e2b"] = sim.Cloud
 	h.edit(func(c map[string]any) {
 		object(t, c, "profiles", "e2b")["options"] = map[string]any{"template": providertest.E2BTemplate}
+		c["defaults"] = map[string]any{"size": "small"}
 	})
 	return h, sim
 }
@@ -123,6 +124,10 @@ func TestE2BDoctor(t *testing.T) {
 	code, out, _ := h.run("doctor")
 	if code != 0 || !strings.Contains(out, "ok    profile e2b") || !strings.Contains(out, "the cloud deletes the sandbox by itself") {
 		t.Errorf("%d\n%s", code, out)
+	}
+	maps.Copy(sim.DefaultBuild, map[string]any{"cpuCount": 1, "maxCpuCount": 8, "memoryMB": 2048, "maxMemoryMB": 16384})
+	if code, out, _ = h.run("doctor"); code != 1 || !strings.Contains(out, "has 1 vCPUs and 2048 MiB, so size small (2 vCPUs, 4096 MiB) doesn't fit") {
+		t.Errorf("a template of another size: %d\n%s", code, out)
 	}
 	sim.DefaultBuild["envdVersion"] = "0.5.0"
 	if code, out, _ = h.run("doctor"); code != 1 || !strings.Contains(out, "build it again") {
@@ -310,7 +315,7 @@ func (c *smallE2B) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (c *smallE2B) adapter() provider.Provider {
-	a, err := e2b.New(e2b.Config{Account: provider.AccountKey{Provider: "e2b", AccountID: "a"}, Key: func() string { return "k" }, Transport: c, Template: "t"})
+	a, err := e2b.New(e2b.Config{Account: provider.AccountKey{Provider: "e2b", AccountID: "a"}, Key: func() string { return "k" }, Transport: c, Template: "t", Size: provider.SizeSmall})
 	if err != nil {
 		c.t.Fatal(err)
 	}

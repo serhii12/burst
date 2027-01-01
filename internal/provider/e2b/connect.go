@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -361,15 +362,28 @@ func (m *execMachine) refused(f *provider.Fault) {
 	}
 }
 
-func startFrame(script string) ([]byte, error) {
+// At a deadline envd kills one PID and leaves its children, so this kills the process group first. It
+// stops the group before, or a shell could see its child die and go on. Bash writes job notes to fd 2.
+const execSupervisor = `exec 3>&2 2>/dev/null
+export -n SHELLOPTS BASHOPTS
+set -m || exit 125
+/bin/sh -c -- "$1" </dev/null 2>&3 3>&- & p=$!
+exec 3>&-
+( set +m; sleep "$2"; t=$?; trap '' TERM; kill -STOP -- "-$p"; kill -KILL -- "-$p" || exit 0; [ "$t" -eq 0 ] || exit 125; exit 124 ) </dev/null >/dev/null 2>&1 & w=$!
+set +m
+wait "$p"; r=$?; kill -TERM "$w"; wait "$w"; s=$?; kill -TERM -- "-$w"; case $s in 124) r=124 ;; 125) r=125 ;; esac; exit "$r"`
+
+func startFrame(script string, seconds int64) ([]byte, error) {
 	type process struct {
 		Cmd  string   `json:"cmd"`
 		Args []string `json:"args"`
 	}
+	// With -p Bash takes no startup file, option or function from the template. Its own options are no
+	// business of the script, so the supervisor doesn't hand them on.
 	payload, err := json.Marshal(struct {
 		Process process `json:"process"`
 		Stdin   bool    `json:"stdin"`
-	}{process{"/bin/sh", []string{"-c", script}}, false})
+	}{process{"bash", []string{"--noprofile", "--norc", "-p", "-c", execSupervisor, "burst", script, strconv.FormatInt(seconds, 10)}}, false})
 	if err != nil {
 		return nil, err
 	}
