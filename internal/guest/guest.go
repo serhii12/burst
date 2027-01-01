@@ -93,6 +93,23 @@ func (g *Guest) Probe(ctx context.Context, o ProbeOptions) (ProbeResult, error) 
 	return r, nil
 }
 
+// AgentScan looks for logins that no posture allows. With the proxy posture a real model key counts too,
+// because only a placeholder may be there.
+func (g *Guest) AgentScan(ctx context.Context, p provider.Posture) error {
+	out, err := g.run(ctx, "agent-scan", 30*time.Second, vars{"U": g.user, "MODE": p.String()}, agentScript)
+	if err != nil {
+		return err
+	}
+	line := firstLine(out)
+	if code, ok := strings.CutPrefix(line, "TAINT "); ok {
+		return fault(provider.FaultIsolation, "agent_scan", "credentials in the sandbox: %s", provider.SafeCode(strings.ReplaceAll(code, "/", "_")))
+	}
+	if line != "A1 ok" {
+		return badReply("agent_scan")
+	}
+	return nil
+}
+
 func (g *Guest) Unpack(ctx context.Context, sha256, baseTree, objectFormat string) error {
 	if !hexID(sha256, 64) || !hexID(baseTree, 40) && !hexID(baseTree, 64) || objectFormat != "sha1" && objectFormat != "sha256" {
 		return provider.Reject(provider.FaultTerminal, "", "exec", "unpack: manifest is not valid")
@@ -131,6 +148,7 @@ type PollResult struct {
 	Done    bool
 	Exit    int
 	Lost    bool
+	Absent  bool
 	Output  []byte
 }
 
@@ -158,6 +176,8 @@ func (g *Guest) Poll(ctx context.Context, offset int64) (PollResult, error) {
 	case "-":
 	case "lost":
 		r.Lost = true
+	case "none":
+		r.Absent = true
 	default:
 		code, err := strconv.Atoi(f[2])
 		if err != nil || code < 0 || code > 255 {
@@ -265,7 +285,7 @@ type vars map[string]string
 func prelude(step string, v vars) string {
 	var b strings.Builder
 	b.WriteString("# burst:" + step + "\nLC_ALL=C; export LC_ALL\n")
-	for _, k := range []string{"W", "U", "GU", "NEED", "DOCKER", "MINFREE", "SHA", "BASE", "FMT", "O", "MAX", "PATCH", "BIN", "MAXP", "MAXR", "BODY", "LAUNCH", "ACK"} {
+	for _, k := range []string{"W", "U", "GU", "NEED", "DOCKER", "MINFREE", "SHA", "BASE", "FMT", "O", "MAX", "PATCH", "BIN", "MAXP", "MAXR", "BODY", "LAUNCH", "ACK", "MODE"} {
 		if val, ok := v[k]; ok {
 			b.WriteString(k + "=" + quote(val) + "\n")
 		}

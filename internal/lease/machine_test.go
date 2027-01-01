@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/serhii12/burst/internal/provider"
 )
@@ -47,6 +48,7 @@ func TestEachEventKnowsItsPhases(t *testing.T) {
 		"create runs":            {RemoteNamed{ID: "vm", CreateOp: "op"}, stay(Creating)},
 		"boot ends":              {BootEnds{WorkDir: "/w"}, map[Phase]Phase{Creating: Ready}},
 		"job begins":             {JobBegins{MaxLog: 1}, map[Phase]Phase{Ready: Running}},
+		"start confirmed":        {StartConfirmed{}, stay(Running)},
 		"job ends":               {JobEnds{Work: bad}, map[Phase]Phase{Running: Collecting}},
 		"job ends, nobody knows": {JobEnds{}, nil},
 		"patch received":         {PatchReceived{SHA256: "s"}, stay(Collecting)},
@@ -152,6 +154,11 @@ func TestNoLeaseIsInAnImpossibleState(t *testing.T) {
 		"a deleted one that never was":      {Deleted, func(l *Lease) { l.Evidence = EvidenceNeverExists }},
 		"an abandoned one with a sandbox":   {Abandoned, func(l *Lease) { l.RemoteID = "vm" }},
 		"an abandoned one that was deleted": {Abandoned, func(l *Lease) { l.Evidence = EvidenceProvider }},
+		"a ready one with a start":          {Ready, func(l *Lease) { l.StartAck = true }},
+		"a creating one with a deadline":    {Creating, func(l *Lease) { l.RunUntil = time.Now() }},
+		"a time limit below zero":           {Running, func(l *Lease) { l.TimeoutNS = -1 }},
+		"a posture that nobody knows":       {Running, func(l *Lease) { l.Posture = 9 }},
+		"a size that nobody knows":          {Running, func(l *Lease) { l.Size = 9 }},
 		"a deleting one of nobody":          {Deleting, func(l *Lease) { l.RemoteID = "" }},
 		"a deleted one of nobody":           {Deleted, func(l *Lease) { l.RemoteID = "" }},
 		"a deleted one without a proof":     {Deleted, func(l *Lease) { l.Evidence = "" }},
@@ -328,6 +335,8 @@ func TestLeasesOfAnOlderVersion(t *testing.T) {
 		gap     bool // it loads, but no event may leave such a state behind
 	}{
 		"a running job":                          {`"phase":"running","cleanup":"pending","remote_id":"vm","outcome":""`, Running, CleanupPending, OutcomeNone, false},
+		"a job of an agent":                      {`"phase":"running","cleanup":"pending","remote_id":"vm","outcome":"","posture":"agent_proxy","size":2,"timeout_ns":60000000000,"run_until":"2026-01-02T03:34:05Z","start_ack":true`, Running, CleanupPending, OutcomeNone, false},
+		"a posture of the future":                {`"phase":"running","cleanup":"pending","remote_id":"vm","outcome":"","posture":"agent_root"`, "", "", "", false},
 		"the end":                                {`"phase":"deleted","cleanup":"confirmed","evidence":"op_completed","remote_id":"vm","delete_op":"op","outcome":"ok"`, Deleted, CleanupConfirmed, OutcomeOK, false},
 		"the end, without a word why":            {`"phase":"deleted","cleanup":"confirmed","outcome":"ok"`, Deleted, CleanupConfirmed, OutcomeOK, true},
 		"the disk refused the begin of a delete": {`"phase":"running","cleanup":"removing","remote_id":"vm","delete_op":"op","outcome":""`, Deleting, CleanupRemoving, OutcomeNone, false},
@@ -355,6 +364,9 @@ func TestLeasesOfAnOlderVersion(t *testing.T) {
 				t.Errorf("%s: %+v %v", name, l, err)
 			}
 			continue
+		}
+		if agent := name == "a job of an agent"; agent != (l.Posture == provider.PostureAgentProxy) || agent != l.StartAck || agent == l.RunUntil.IsZero() || agent != (l.Size == provider.SizeMedium) {
+			t.Errorf("%s: %+v", name, l)
 		}
 		if err != nil || l.Phase != tt.phase || l.Cleanup != tt.cleanup || l.Outcome != tt.outcome || (l.Validate() != nil) != tt.gap {
 			t.Errorf("%s: %+v %v", name, l, err)

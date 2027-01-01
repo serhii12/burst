@@ -253,6 +253,19 @@ func (s *scanner) result() error {
 	return &SecretError{Findings: s.found}
 }
 
+func FileHoldsToken(ctx context.Context, name string) (string, bool, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return "", false, err
+	}
+	defer f.Close()
+	s := newScanner(nil, nil)
+	if _, err := s.scan(name, fsx.Stoppable(ctx, f)); err != nil || len(s.found) == 0 {
+		return "", false, err
+	}
+	return s.found[0].Rule, true, nil
+}
+
 func HoldsToken(text string, own []fsx.Secret) (string, bool) {
 	s := newScanner(own, nil)
 	s.window([]byte(text), len(text), '\n', true)

@@ -26,6 +26,7 @@ type ScriptedGuest struct {
 	Patch    []byte
 	Skipped  string
 	Taint    string
+	Login    string
 	Steps    func(step string) error
 
 	mu      sync.Mutex
@@ -66,6 +67,11 @@ func (g *ScriptedGuest) Exec(ctx context.Context, c provider.Command) (provider.
 			return reply("TAINT %s\n", g.Taint)
 		}
 		return reply("P1 %s - x86_64 9999999 1 1\n", scriptedWork)
+	case "agent-scan":
+		if g.Login != "" {
+			return reply("TAINT %s\n", g.Login)
+		}
+		return reply("A1 ok\n")
 	case "unpack":
 		m := regexp.MustCompile(`BASE='\\''([0-9a-f]+)`).FindStringSubmatch(c.Script)
 		return reply("U1 %s\n", m[1])
@@ -79,7 +85,9 @@ func (g *ScriptedGuest) Exec(ctx context.Context, c provider.Command) (provider.
 	case "poll":
 		off, _ := strconv.Atoi(regexp.MustCompile(`(?m)^O='(\d+)'$`).FindStringSubmatch(c.Script)[1])
 		ex := "-"
-		if g.stopped {
+		if g.started.IsZero() {
+			ex = "none"
+		} else if g.stopped {
 			ex = "143"
 		} else if time.Since(g.started) >= g.Duration {
 			ex = strconv.Itoa(g.Exit)

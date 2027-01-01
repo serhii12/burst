@@ -79,6 +79,38 @@ to=0; ! timeout -k 1 5 true >/dev/null 2>&1 || to=1
 printf 'P1 %s %s %s %s %s %s\n' "$W" "$U" "$(uname -m)" "$free" "$ss" "$to"
 `
 
+const agentScript = `set -u
+taint() { printf 'TAINT %s\n' "$1"; exit 0; }
+holds() { # a file that is there and can't be read counts as a hit
+  [ -e "$1" ] || return 1
+  [ -f "$1" ] && [ -r "$1" ] || return 0
+  tr -d ' \t\r' < "$1" | grep -Eq "$2"
+}
+cloud='(gh[opusr]|npm|boat|bxdm?|dtn|fm2)_[A-Za-z0-9]{16}|github_pat_|glpat-|xox[a-z]-|A[KS]IA[A-Z0-9]{12}|tskey-'
+model='sk-ant-(oat|ort|api|sid)|sk-proj-'
+h2=
+[ -z "$U" ] || eval "h2=~$U"
+for h in "${HOME:-/nonexistent}" "$h2"; do
+  [ -n "$h" ] || continue
+  for f in .config/gh/hosts.yml .pypirc .cargo/credentials .cargo/credentials.toml .terraform.d/credentials.tfrc.json \
+    .config/gcloud/credentials.db .config/gcloud/access_tokens.db .config/gcloud/application_default_credentials.json \
+    .azure/msal_token_cache.json .azure/accessTokens.json .local/share/tailscale/tailscaled.state; do
+    [ ! -s "$h/$f" ] || taint "$f"
+  done
+  ! holds "$h/.npmrc" '_auth|_password' || taint .npmrc
+  ! holds "$h/.docker/config.json" '"auth":"[^"]|"identitytoken":"[^"]|"credsStore":"[^"]' || taint .docker/config.json
+  ! holds "$h/.kube/config" '^(-)?(token|password|client-key|client-key-data|exec|auth-provider):' || taint .kube/config
+  [ "$MODE" = agent_proxy ] || continue
+  for f in .claude/.credentials.json .codex/auth.json; do
+    ! holds "$h/$f" "$model|\"refresh_?[Tt]oken\":\"[^\"]" || taint raw_agent_secret
+  done
+done
+[ ! -s /var/lib/tailscale/tailscaled.state ] || taint tailscaled.state
+! env | grep -Eq "(^|[^A-Za-z0-9])($cloud)" || taint cloud_token_in_env
+[ "$MODE" != agent_proxy ] || ! env | grep -Eq "(^|[^A-Za-z0-9])($model)" || taint raw_agent_secret
+printf 'A1 ok\n'
+`
+
 const asUser = `if [ -z "$U" ]; then sh -c "$BODY"
 elif command -v runuser >/dev/null 2>&1; then runuser -u "$U" -- sh -c "$BODY"
 else su -s /bin/sh "$U" -c "$BODY"; fi
@@ -174,7 +206,8 @@ alive() {
 }
 ex=-
 if [ -f exit ]; then ex=$(cat exit)
-elif [ -s pid ] && ! alive "$(cat pid)"; then
+elif [ ! -s pid ]; then ex=none
+elif ! alive "$(cat pid)"; then
   # The wrapper is gone. Look again, because it may just have finished.
   if [ -f exit ]; then ex=$(cat exit); else ex=lost; fi
 fi
