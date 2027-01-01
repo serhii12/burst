@@ -77,7 +77,7 @@ func TestTheFateOfASession(t *testing.T) {
 // TestAnOpenSessionLivesUntilItsExpiry: cron sweeps every minute, and no process holds the session.
 func TestAnOpenSessionLivesUntilItsExpiry(t *testing.T) {
 	const ttl = 12 * time.Hour
-	for name, tt := range map[string]struct{ hidden, held bool }{"listed": {}, "listed, with a live holder": {held: true}, "off the list": {hidden: true}} {
+	for name, tt := range map[string]struct{ hidden, held bool }{"listed": {}, "listed, with a live holder": {held: true}, "off the list": {hidden: true}, "off the list, with a live holder": {hidden: true, held: true}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -112,8 +112,111 @@ func TestAnOpenSessionLivesUntilItsExpiry(t *testing.T) {
 				if err != nil || !slices.Equal(reasons(rep), []string{"delete:expired"}) || len(f.IDs()) != 0 {
 					t.Errorf("after the expiry: %v %+v, left %v", err, rep.Accounts, f.IDs())
 				}
+				if open, err := l.store.Receipts(); len(open) != 0 || err != nil {
+					t.Errorf("open receipts %v %v", open, err)
+				}
 				if got := l.only(); !tt.held && (got.Phase != lease.Deleted || got.Outcome != lease.OutcomeExpired) {
 					t.Errorf("%+v", got)
+				}
+			})
+		})
+	}
+}
+
+func TestOnlyTheExpiryBeatsALiveHolder(t *testing.T) {
+	for _, tt := range []struct {
+		facts localFacts
+		want  localVerdict
+	}{
+		{localFacts{phase: lease.Ready, named: true, busy: true}, localSkip},
+		{localFacts{phase: lease.Ready, named: true, busy: true, expired: true}, localQueue},
+		{localFacts{phase: lease.Creating, busy: true, expired: true}, localSkip},
+		{localFacts{phase: lease.Reserved, busy: true, expired: true}, localSkip},
+		{localFacts{phase: lease.Deleted, named: true, busy: true, expired: true}, localSkip},
+		{localFacts{phase: lease.Ready, named: true, busy: true, expired: true, dry: true}, localSkip},
+		{localFacts{phase: lease.Ready, named: true, busy: true, expired: true, elsewhere: true}, localAstray},
+		{localFacts{phase: lease.Ready, named: true, busy: true, elsewhere: true}, localSkip},
+	} {
+		if got := tt.facts.verdict(); got != tt.want {
+			t.Errorf("%+v: %d, want %d", tt.facts, got, tt.want)
+		}
+	}
+}
+
+// TestALiveHolderOffTheList: its expiry is over, but only the labels of its own sandbox allow a deletion, and
+// that is on the disk before the cloud hears of it.
+func TestALiveHolderOffTheList(t *testing.T) {
+	refuse := func(op string) func(*lab, *providertest.Fake, lease.Lease) {
+		return func(_ *lab, f *providertest.Fake, _ lease.Lease) {
+			f.Fail = func(got string, _ int) error {
+				if got == op {
+					return fault(provider.FaultTerminal, provider.EffectRejected)
+				}
+				return nil
+			}
+		}
+	}
+	for name, tt := range map[string]struct {
+		job      bool
+		setup    func(l *lab, f *providertest.Fake, ls lease.Lease)
+		want     []string
+		deletes  int
+		receipts int
+	}{
+		"ours":                        {false, nil, []string{"delete:expired"}, 1, 0},
+		"a job":                       {true, nil, []string{"delete:expired"}, 1, 0},
+		"the labels of another lease": {false, func(l *lab, f *providertest.Fake, ls lease.Lease) { relabel(f, ls.RemoteID, l.stranger(l.pool)) }, []string{"alert:other_lease"}, 0, 0},
+		"the labels of another pool": {false, func(l *lab, f *providertest.Fake, ls lease.Lease) {
+			relabel(f, ls.RemoteID, l.stranger("pfedcba9876543210"))
+		}, []string{"alert:unverified"}, 0, 0},
+		"another expiry": {false, func(l *lab, f *providertest.Fake, ls lease.Lease) {
+			o, _ := providertest.TestKeyring(l.t).Sign(provider.Owner{Provider: "fake", AccountID: "a", Pool: l.pool, Lease: ls.ID, Expires: ls.Expires.Add(time.Hour)})
+			relabel(f, ls.RemoteID, o)
+		}, []string{"alert:unverified"}, 0, 0},
+		"gone already":      {false, func(_ *lab, f *providertest.Fake, ls lease.Lease) { f.Delete(context.Background(), ls.Ref(), "x") }, nil, 1, 0},
+		"no answer":         {false, refuse("inspect"), []string{"failed:expired"}, 0, 0},
+		"the cloud refuses": {false, refuse("delete"), []string{"failed:expired"}, 3, 1},
+		"a slow deletion":   {false, func(_ *lab, f *providertest.Fake, _ lease.Lease) { f.DeletePolls = 1 << 20 }, []string{"pending:expired"}, 1, 1},
+		"a full disk": {false, func(l *lab, _ *providertest.Fake, _ lease.Lease) {
+			l.store.Disk().Spoil("/state/deletions", errors.New("disk full"))
+		}, []string{"failed:expired"}, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := providertest.NewFake("a")
+				cloud := &unlisted{f}
+				l := newLab(t, profile("one", cloud))
+				var ls lease.Lease
+				if tt.job {
+					ls = l.halt(lease.Running)
+				} else {
+					ls = l.session(profile("one", cloud), 4*time.Hour, true)
+				}
+				if _, ok, err := l.store.TryAcquire(ls.ID); !ok || err != nil {
+					t.Fatal(ok, err)
+				}
+				if tt.setup != nil {
+					tt.setup(l, f, ls)
+				}
+				written := false
+				f.OnCall = func(op string, ref provider.Ref) {
+					if open, _ := l.store.Receipts(); op == "delete" {
+						written = len(open) == 1 && open[0].RemoteID == ref.ID && open[0].Lease == ls.ID
+					}
+				}
+				time.Sleep(time.Until(ls.Expires.Add(reapOptions().Skew + time.Second)))
+				rep := l.sweep(cloud, false)
+				open, _ := l.store.Receipts()
+				if !slices.Equal(reasons(rep), tt.want) || f.Calls("delete") != tt.deletes || len(open) != tt.receipts || tt.want != nil && tt.deletes > 0 && !written {
+					t.Errorf("%+v, %d deletes, receipts %v, written first: %v", rep.Accounts, f.Calls("delete"), open, written)
+				}
+				if name == "a slow deletion" {
+					if again := l.sweep(cloud, false); !slices.Equal(reasons(again), []string{"pending:finish_delete"}) || f.Calls("delete") != 1 {
+						t.Errorf("the next sweep: %+v, %d deletes", again.Accounts, f.Calls("delete"))
+					}
+				}
+				if clean := tt.want == nil || tt.want[0] == "delete:expired"; clean != (rep.ExitCode() == ExitOK) {
+					t.Errorf("exit %d", rep.ExitCode())
 				}
 			})
 		})
@@ -259,6 +362,68 @@ func TestOpenSessionsAreNoReasonToReap(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestACooldownOpensNoSlotOfASession: the cloud refuses as well and names a time, but no wait ends a session.
+func TestACooldownOpensNoSlotOfASession(t *testing.T) {
+	for name, tt := range map[string]struct {
+		debt bool
+		want int
+	}{"only sessions": {false, ExitInfra}, "a session and a debt": {true, ExitDebt}} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := providertest.NewFake("a")
+				p := profile("one", f)
+				p.Account.MaxLive = 1
+				if tt.debt {
+					p.Account.MaxLive = 2
+				}
+				l := newLab(t, p)
+				l.session(p, 4*time.Hour, true)
+				if tt.debt {
+					l.session(p, 4*time.Hour, false)
+				}
+				f.Fail = func(op string, _ int) error {
+					if op == "preflight" {
+						return &provider.Fault{Kind: provider.FaultCapacity, Effect: provider.EffectRejected, Op: op, RetryAfter: time.Minute}
+					}
+					return nil
+				}
+				l.restart(p)
+				asked, creates, start := f.Calls("preflight"), f.Calls("create"), time.Now()
+				res := l.wave(t.Context(), 3, nil)
+				if n := f.Calls("preflight") - asked; ExitCode(res, false) != tt.want || n != 1 || time.Since(start) > time.Second || f.Calls("create") != creates {
+					t.Errorf("exit %d after %s and %d preflights: %v", ExitCode(res, false), time.Since(start), n, res[0].Err)
+				}
+				for _, r := range res {
+					if r.Occupied() == tt.debt || errors.Is(r.Err, errStuck) != tt.debt {
+						t.Errorf("%v", r.Err)
+					}
+				}
+				if up := l.engine.Up(t.Context(), spec(nil)); up.Occupied() == tt.debt || up.ExitCode(false) != tt.want {
+					t.Errorf("up: %+v", up)
+				}
+			})
+		})
+	}
+}
+
+// TestAFullWindowOpensNoSlotOfASession: the lane waits for the next start of this hour, and meanwhile a session
+// takes the last slot.
+func TestAFullWindowOpensNoSlotOfASession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := providertest.NewFake("a")
+		p := profile("one", f)
+		p.Account.MaxLive = 1
+		l := newLab(t, p)
+		l.engine.Preflight(t.Context(), nil)
+		l.session(p, 4*time.Hour, true)
+		l.engine.gate.apply(p, gateEvent{kind: windowFilled, again: time.Now().Add(time.Hour)})
+		start := time.Now()
+		if _, _, err := l.engine.gate.place(t.Context(), l.engine.profiles, lease.Lease{Pool: l.pool}, time.Hour); !errors.Is(err, errOccupied) || errors.Is(err, errStuck) || time.Since(start) > time.Second {
+			t.Errorf("%v after %s", err, time.Since(start))
+		}
+	})
 }
 
 func TestAWorkerNextToASessionIsWorthTheWait(t *testing.T) {
@@ -684,6 +849,38 @@ func TestCloseTouchesNothingInDoubt(t *testing.T) {
 				}
 				if strings.HasPrefix(name, "the config guards") && f.Calls("inspect")+f.Calls("list") != calls {
 					t.Error("the cloud was asked about a protected sandbox")
+				}
+			})
+		})
+	}
+}
+
+// TestCloseLooksAgainUnderTheLock: between the first look and the lock another process may have written the lease.
+func TestCloseLooksAgainUnderTheLock(t *testing.T) {
+	for name, tt := range map[string]struct {
+		change func(*lease.Lease)
+		name   string
+		want   error
+	}{
+		"a job":        {func(ls *lease.Lease) { ls.Version, ls.Kind, ls.OpenedAt = 1, lease.KindJob, time.Time{} }, "", ErrNoSession},
+		"another pool": {func(ls *lease.Lease) { ls.Pool = "pfedcba9876543210" }, "", lease.ErrNotFound},
+		"another name": {func(ls *lease.Lease) { ls.Name = "other" }, "dev", lease.ErrNotFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := providertest.NewFake("a")
+				p := profile("one", f)
+				l := newLab(t, p)
+				ls := l.session(p, 4*time.Hour, true)
+				l.rewrite(ls.ID, tt.change)
+				held, ok, err := l.store.TryAcquire(ls.ID)
+				if !ok || err != nil {
+					t.Fatal(ok, err)
+				}
+				calls := f.Calls("inspect") + f.Calls("list")
+				got, err := l.engine.closeHeld(t.Context(), nil, held, tt.name)
+				if !errors.Is(err, tt.want) || got.Phase != lease.Ready || l.only().Phase != lease.Ready || f.Calls("delete") != 0 || f.Calls("inspect")+f.Calls("list") != calls {
+					t.Errorf("%v, %d deletes, %+v", err, f.Calls("delete"), l.only())
 				}
 			})
 		})

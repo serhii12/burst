@@ -487,7 +487,7 @@ func (s *sweep) settles(ctx context.Context, l lease.Lease) bool {
 		s.error(err)
 		return false
 	case !ok:
-		return false
+		return s.overtake(l)
 	case s.close(ctx, held):
 		return true
 	}
@@ -510,22 +510,45 @@ func (s *sweep) mention(l lease.Lease) {
 	}
 }
 
+func (s *sweep) facts(l lease.Lease, busy bool) localFacts {
+	_, elsewhere := s.seen.owner[l.RemoteID]
+	f := localFacts{phase: l.Phase, named: l.RemoteID != "", elsewhere: elsewhere, dry: s.o.DryRun, damaged: s.damaged, busy: busy}
+	f.expired = time.Now().After(l.Expires.Add(s.o.Skew))
+	if f.young = !f.expired; l.Phase == lease.Reserved {
+		f.young = time.Since(l.Updated) < s.o.CreateGrace
+	} else if l.Phase == lease.Creating {
+		f.young = !time.Now().After(l.Expires.Add(s.o.Skew + s.o.CreateGrace))
+	}
+	return f
+}
+
+// overtake writes nothing into the lease, because its holder lives. Only a receipt tells of the deletion.
+func (s *sweep) overtake(l lease.Lease) bool {
+	switch s.facts(l, true).verdict() {
+	case localAstray:
+		s.receipt(l.RemoteID, l.ID)
+		s.astray(l.ID, l.RemoteID, s.seen.owner[l.RemoteID])
+	case localQueue:
+		if slices.ContainsFunc(s.open, func(r lease.Receipt) bool { return r.RemoteID == l.RemoteID && (r.Lease == l.ID || r.Lease == "") }) {
+			return false // follow goes on with it
+		}
+		r := &removal{ref: provider.Ref{ID: l.RemoteID}, lease: l.ID, reason: "expired", done: actDelete, unlisted: true, busy: l, last: l.Expires}
+		r.enter(delHidden)
+		s.queue = append(s.queue, r)
+		return true
+	}
+	return false
+}
+
 func (s *sweep) close(ctx context.Context, held *lease.Held) bool {
 	if l := held.Lease(); l.RemoteID == "" && s.owes(l.ID) && !s.adopt(held) {
 		return false
 	}
 	l := held.Lease()
-	owner, elsewhere := s.seen.owner[l.RemoteID]
-	f := localFacts{phase: l.Phase, named: l.RemoteID != "", elsewhere: elsewhere, dry: s.o.DryRun, damaged: s.damaged}
-	if f.young = !time.Now().After(l.Expires.Add(s.o.Skew)); l.Phase == lease.Reserved {
-		f.young = time.Since(l.Updated) < s.o.CreateGrace
-	} else if l.Phase == lease.Creating {
-		f.young = !time.Now().After(l.Expires.Add(s.o.Skew + s.o.CreateGrace))
-	}
-	switch f.verdict() {
+	switch s.facts(l, false).verdict() {
 	case localAstray:
 		s.receipt(l.RemoteID, l.ID)
-		s.astray(l.ID, l.RemoteID, owner)
+		s.astray(l.ID, l.RemoteID, s.seen.owner[l.RemoteID])
 	case localAbandon:
 		if open, err := s.e.store.Owes(l.ID); open || err != nil {
 			return false // the disk has the last word: a receipt means that it had a sandbox

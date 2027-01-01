@@ -159,6 +159,8 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 			case l.hopeless(b):
 				o.stuck++
 				g.apply(p, gateEvent{kind: debtStays})
+			case b.Occupied:
+				o.taken++
 			default:
 				soon(l.again, l.state == laneReask)
 			}

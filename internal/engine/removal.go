@@ -26,6 +26,7 @@ type removal struct {
 	reason string
 	done   reapAction
 	held   *lease.Held
+	busy   lease.Lease // instead of held, when its holder lives on after the expiry
 	slip   bool
 
 	state    deletionState
@@ -157,6 +158,9 @@ func (s *sweep) tried(r *removal) {
 		_ = r.held.Looked(time.Now())
 		return
 	}
+	if !r.slip {
+		return // a receipt would allow a deletion before the labels do
+	}
 	_ = s.e.store.KeepReceipt(lease.Receipt{Account: s.key, RemoteID: r.ref.ID, DeleteOp: r.ref.DeleteOp, Lease: r.lease, Asked: r.asked, Looked: time.Now().UTC().Round(0)})
 }
 
@@ -170,6 +174,8 @@ func (s *sweep) vet(ctx context.Context, r *removal, limit time.Duration) bool {
 	s.learn(r.ref.ID, obs)
 	ev := lookEvent(obs, err, short.Err() != nil)
 	switch {
+	case ev == evLookGone && r.busy.ID != "":
+		return true // its holder will find out
 	case ev == evLookGone:
 		if r.held != nil {
 			r.done, r.reason = actClose, "gone"
@@ -203,8 +209,12 @@ func (s *sweep) vet(ctx context.Context, r *removal, limit time.Duration) bool {
 }
 
 func (s *sweep) foreign(r *removal, o provider.Owner) bool {
+	l := r.busy
+	if r.held != nil {
+		l = r.held.Lease()
+	}
 	switch {
-	case s.e.prove(s.key, o) != nil || r.held != nil && o.Lease == r.lease && s.e.owns(r.held.Lease(), o) != nil:
+	case s.e.prove(s.key, o) != nil || l.ID != "" && o.Lease == r.lease && s.e.owns(l, o) != nil:
 		s.note(actAlert, "unverified", r.ref.ID, r.lease)
 	case s.twin(o.Lease, r.ref.ID):
 		s.distrust(r.ref.ID, o.Lease, "duplicate_lease", copyKnown)

@@ -258,11 +258,15 @@ type localFacts struct {
 	dry       bool
 	damaged   bool // some receipt can't be read, and it may be the one of this lease
 	young     bool
+	expired   bool
+	busy      bool
 }
 
 func (f localFacts) verdict() localVerdict {
 	switch {
 	case f.phase.Terminal():
+		return localSkip
+	case f.busy && !(f.named && f.expired): // only the expiry beats a live holder
 		return localSkip
 	case f.named && f.elsewhere:
 		return localAstray

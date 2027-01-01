@@ -206,8 +206,15 @@ func (e *Engine) Close(ctx context.Context, abort <-chan struct{}, id, name stri
 		return l, err
 	}
 	defer e.letGo(ctx, held)
-	switch {
-	case name != "" && l.Name != name:
+	return e.closeHeld(ctx, abort, held, name)
+}
+
+func (e *Engine) closeHeld(ctx context.Context, abort <-chan struct{}, held *lease.Held, name string) (lease.Lease, error) {
+	l, err := held.Lease(), error(nil)
+	switch { // what take has seen was not under the lock
+	case l.Kind != lease.KindSession:
+		return l, ErrNoSession
+	case l.Pool != e.pool || name != "" && l.Name != name:
 		return l, lease.ErrNotFound
 	case l.Phase.Terminal():
 		return l, nil
