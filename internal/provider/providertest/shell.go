@@ -251,9 +251,8 @@ func (g *ShellGuest) spawn(ctx context.Context, argv []string, limit time.Durati
 	cmd.WaitDelay = 2 * time.Second
 	if g.killPIDOnly { // the script makes process groups of its own, and only the session still holds them all
 		cmd.SysProcAttr, cmd.Cancel = &syscall.SysProcAttr{Setsid: true}, func() error { return cmd.Process.Kill() }
-		cmd.WaitDelay = limit
 	}
-	err := g.run(cmd)
+	err := g.run(ctx, cmd)
 	if ctx.Err() != nil {
 		return provider.ExecResult{}, provider.AsFault(ctx.Err())
 	}
@@ -269,9 +268,22 @@ func (g *ShellGuest) spawn(ctx context.Context, argv []string, limit time.Durati
 	return provider.ExecResult{Completed: true, Exit: cmd.ProcessState.ExitCode(), Stdout: g.out(stdout.Bytes()), Stderr: provider.Tail(stderr.Bytes())}, nil
 }
 
-func (g *ShellGuest) run(cmd *exec.Cmd) error {
+func (g *ShellGuest) run(ctx context.Context, cmd *exec.Cmd) error {
 	if !g.killPIDOnly {
 		return cmd.Run()
+	}
+	var copies sync.WaitGroup
+	var given []*os.File
+	for _, out := range []*io.Writer{&cmd.Stdout, &cmd.Stderr} { // the delay of exec.Cmd would count from the end of the command
+		r, w, err := os.Pipe()
+		if err != nil {
+			return err
+		}
+		defer w.Close()
+		context.AfterFunc(ctx, func() { r.Close() })
+		to := *out
+		copies.Go(func() { io.Copy(to, r) })
+		*out, given = w, append(given, w)
 	}
 	g.mu.Lock()
 	if g.gone {
@@ -286,12 +298,16 @@ func (g *ShellGuest) run(cmd *exec.Cmd) error {
 	g.commands.Add(1)
 	g.mu.Unlock()
 	defer g.commands.Done()
+	for _, w := range given {
+		w.Close()
+	}
 	err := cmd.Wait()
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if !g.gone {
 		g.running[cmd.Process.Pid] = false
 	}
+	g.mu.Unlock()
+	copies.Wait()
 	return err
 }
 

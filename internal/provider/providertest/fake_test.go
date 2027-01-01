@@ -1042,6 +1042,23 @@ func TestDestroySaysThatItIsBlind(t *testing.T) {
 	}
 }
 
+// TestTheLimitCountsFromTheStart: envd cuts the stream at its own limit, also when the command has
+// ended long before and only a child holds the output.
+func TestTheLimitCountsFromTheStart(t *testing.T) {
+	for name, script := range map[string]string{"stdout": "sleep 2.5; sleep 9 2>/dev/null & exit 7", "stderr": "sleep 2.5; sleep 9 >/dev/null & exit 7"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := NewShellGuest(t)
+			g.killPIDOnly = true
+			begun := time.Now()
+			res, err := g.spawn(t.Context(), []string{"bash", "-c", script}, 3*time.Second)
+			if took := time.Since(begun); took < 3*time.Second || took > 4500*time.Millisecond || res.Completed || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("after %s: %+v %v", took, res, err)
+			}
+		})
+	}
+}
+
 // TestDestroySparesStrangers: the PID of a command that has ended can go to anybody.
 func TestDestroySparesStrangers(t *testing.T) {
 	stranger := exec.Command("sleep", "20")
