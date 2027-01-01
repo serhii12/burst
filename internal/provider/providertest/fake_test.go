@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -913,7 +914,6 @@ func TestDaytonaIsOneProjectForAll(t *testing.T) {
 			func() { send("GET", "/sandboxes/"+id, "", Key) },
 			func() { send("GET", search, "", Key) },
 			func() { send("DELETE", "/sandboxes/"+id, "", Key) },
-			func() { c.Relabel(id, o.Labels()) },
 		} {
 			wg.Go(func() {
 				for range 6 {
@@ -921,6 +921,29 @@ func TestDaytonaIsOneProjectForAll(t *testing.T) {
 				}
 			})
 		}
+		over, relabeled := make(chan struct{}), make(chan int)
+		go func() { // as long as the others, so that it also meets a sandbox that is gone
+			for n := 1; ; n++ {
+				c.Relabel(id, o.Labels())
+				select {
+				case <-over:
+					relabeled <- n
+					return
+				default:
+					runtime.Gosched()
+				}
+			}
+		}()
 		wg.Wait()
+		close(over)
+		if n := <-relabeled; n < 2 {
+			t.Errorf("%d new labels, they overlap with nothing", n)
+		}
+		for range c.DeletePolls + 1 {
+			send("GET", "/sandboxes/"+id, "", Key)
+		}
+		if c.Relabel(id, o.Labels()); slices.Contains(c.Alive(), id) {
+			t.Errorf("%s is still there", id)
+		}
 	}
 }

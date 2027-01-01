@@ -126,9 +126,13 @@ func (c *Cloud) SetState(id, state string) {
 func (c *Cloud) Relabel(id string, labels map[string]string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.vms[id].labels = node{}
+	vm := c.vms[id]
+	if vm == nil {
+		return
+	}
+	vm.labels = node{}
 	for k, v := range labels {
-		c.vms[id].labels[k] = v
+		vm.labels[k] = v
 	}
 }
 
