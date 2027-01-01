@@ -25,7 +25,8 @@ type Redactor struct {
 	state   redactState
 	quote   byte
 	escaped bool
-	named   int // how much of the name the value ends with
+	ansi    uint8 // 1 after ESC, 2 inside CSI parameters (so ';' stays inside the sequence)
+	named   int   // how much of the name the value ends with
 	seen    bool
 	held    []byte // a tail that may be the start of the name
 }
@@ -48,7 +49,7 @@ func (r *Redactor) Push(b []byte) []byte {
 		}
 		at += len(portToken)
 		out, in = append(out, in[:at]...), in[at:]
-		r.state, r.quote, r.escaped, r.named, r.seen = beforeValue, 0, false, 0, true
+		r.state, r.quote, r.escaped, r.ansi, r.named, r.seen = beforeValue, 0, false, 0, 0, true
 	}
 	return out
 }
@@ -65,6 +66,20 @@ func (r *Redactor) Untouched() bool { return !r.seen && len(r.held) == 0 }
 
 // step returns what to write for c, and 0 if c belongs to the next state.
 func (r *Redactor) step(c byte) (said string, used int) {
+	if r.state == inValue && r.quote == 0 && r.ansi != 0 {
+		switch {
+		case r.ansi == 1 && c == '[':
+			r.ansi, r.named = 2, 0
+			return "", 1
+		case r.ansi == 2 && c >= 0x30 && c <= 0x3f:
+			return "", 1
+		case r.ansi == 2 && c >= 0x40 && c <= 0x7e:
+			r.ansi = 0
+			return "", 1
+		default:
+			r.ansi = 0
+		}
+	}
 	end := c == '\n' || c == '\r' || c == 0
 	opens := r.state == beforeValue && r.quote == 0 && (c == '$' || c == '\\' || c == '(' || c == '<')
 	if r.quote == 0 && !r.escaped && !opens {
@@ -86,8 +101,11 @@ func (r *Redactor) step(c byte) (said string, used int) {
 		r.escaped = false
 	case c == '\\':
 		r.escaped = true
+	case r.quote == 0 && c == 0x1b:
+		r.ansi, r.named = 1, 0
+		return "", 1
 	case r.quote == 0 && quoteByte(c) && r.named == len(portToken):
-		r.quote = c // a=1,b="2" is one word, and this quote opens a value
+		r.quote = c // a=1:b="2" is one word, and this quote opens a value
 	case c == r.quote || r.quote == 0 && quoteByte(c):
 		r.state = inText
 		return "", 0
@@ -118,7 +136,7 @@ func begun(text []byte) int {
 	return 0
 }
 
-func separator(c byte) bool { return strings.IndexByte(" \t\v\f;&|<>()", c) >= 0 }
+func separator(c byte) bool { return strings.IndexByte(" \t\v\f,;&|<>()", c) >= 0 }
 
 func quoteByte(c byte) bool { return c == '"' || c == '\'' || c == '`' }
 

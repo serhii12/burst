@@ -501,7 +501,8 @@ func TestNoFormOfThePortTokenGetsOut(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "boat")
 	code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "bash", "-c", `T=ASCII_TOKEN; v=synthetic_value
-printf '%s\n' "$T=old;$T=\"$v\"" "$T=old&&$T='$v'" "$T=old|$T=$v" "$T=\"old\";$T=$v" "$T=old && $T=\"$v\" | $T=$v"
+printf '%s\n' "$T=old;$T=\"$v\"" "$T=old&&$T='$v'" "$T=old|$T=$v" "$T=\"old\";$T=$v" "$T=old && $T=\"$v\" | $T=$v" "$T=old,$T=\"$v\""
+printf '%s\033[1;32m%s\033[0m\n' "$T=" "$v"
 echo "export $T=\"/abC123synthetic+xy=\"" >> a.txt`)
 	if len(h.leases()) != 1 {
 		t.Fatalf("exit %d\n%s%s", code, out, errs)
@@ -511,6 +512,8 @@ echo "export $T=\"/abC123synthetic+xy=\"" >> a.txt`)
 @[redacted]|@[redacted]
 @"[redacted]";@[redacted]
 @[redacted] && @"[redacted]" | @[redacted]
+@[redacted],@"[redacted]"
+@[redacted]
 `, "@", "ASCII_TOKEN=")
 	log, err := os.ReadFile(h.store().Path(h.leases()[0].ID, "out.log"))
 	if err != nil || string(log) != want {
