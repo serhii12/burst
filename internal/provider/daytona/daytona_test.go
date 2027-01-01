@@ -620,7 +620,7 @@ func TestATornBudgetIsNoWarning(t *testing.T) {
 	for about, tt := range map[string]struct {
 		replies []int // the last one comes again and again, and each 200 is torn
 		warns   bool
-	}{"torn": {[]int{200}, false}, "torn, then away": {[]int{200, 503}, false}, "away, then torn": {[]int{503, 200}, false}, "away": {[]int{503}, true}, "not for this key": {[]int{403}, true}, "no such route": {[]int{404}, true}} {
+	}{"torn": {[]int{200}, false}, "torn, then away": {[]int{200, 503}, false}, "torn, then 403": {[]int{200, 403}, false}, "torn, then 404": {[]int{200, 404}, false}, "away, then torn": {[]int{503, 200}, false}, "away": {[]int{503}, true}, "not for this key": {[]int{403}, true}, "no such route": {[]int{404}, true}} {
 		t.Run(about, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				asked := 0

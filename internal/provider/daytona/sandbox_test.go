@@ -554,6 +554,28 @@ func TestAQueuedCreateHasADeadline(t *testing.T) {
 	if obs, err := a.Inspect(t.Context(), ref); err != nil || obs.Owner != s.Owner {
 		t.Errorf("a flaw keeps a deletion from ending: %+v %v", obs, err)
 	}
+	// A malformed deadline on the second read of a bracketed Inspect must not vanish behind changed_while_read.
+	c2 := providertest.NewDaytona(t, false)
+	a2 := adapter(t, c2, nil)
+	ref2, s2 := started(t, a2)
+	for _, status := range []string{"queued", "pending", "assigned", "booting"} {
+		for _, ver := range []int{0, 5} {
+			gets := 0
+			c2.Detail = func(m map[string]any) {
+				if gets++; gets == 1 {
+					return
+				}
+				m["status"] = status
+				m["version"] = ver
+				m["create_timeout_at"] = "soon"
+			}
+			obs, err := a2.Inspect(t.Context(), ref2)
+			same(t, fmt.Sprintf("second read %s v%d", status, ver), provider.AsFault(err), provider.FaultConfig, provider.EffectAccepted, "bad_create_deadline")
+			if obs.Owner != s2.Owner || obs.Phase != provider.PhasePending {
+				t.Errorf("second read %s v%d: %+v", status, ver, obs)
+			}
+		}
+	}
 }
 
 func TestReadyNeedsBracketedAppliedPolicy(t *testing.T) {

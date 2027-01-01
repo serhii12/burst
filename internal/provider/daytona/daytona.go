@@ -437,15 +437,32 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	return info, err
 }
 
+type watch2xx struct {
+	wire   http.RoundTripper
+	status *atomic.Int32
+}
+
+func (w watch2xx) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := w.wire.RoundTrip(r)
+	if err == nil && resp.StatusCode/100 == 2 {
+		w.status.CompareAndSwap(0, int32(resp.StatusCode))
+	}
+	return resp, err
+}
+
 // A budget is checked late and has a grace period, so it is a hint and no cap.
 func (a *Adapter) budget(ctx context.Context, b *control, info *provider.AccountInfo) error {
 	if b.may("preflight", "read:spending") != nil {
 		return nil
 	}
-	r, err := a.ask(ctx, b, "preflight", httpx.Req{Method: "GET", Path: "/usage/budget", Replay: true}, http.StatusOK, replyMax)
+	var seen atomic.Int32
+	r, err := a.askOver(ctx, b, b.over(watch2xx{wire: a.c.Transport, status: &seen}), "preflight", httpx.Req{Method: "GET", Path: "/usage/budget", Replay: true}, http.StatusOK, replyMax)
 	if err != nil {
 		if ctx.Err() != nil || garbled(provider.AsFault(err)) {
 			return err
+		}
+		if s := int(seen.Load()); s != 0 {
+			return incomplete("preflight", s, errFields)
 		}
 		info.Warnings = append(info.Warnings, "the budget of the project can't be read")
 		return nil

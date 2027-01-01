@@ -285,8 +285,10 @@ func (a *Adapter) exposed(m machine) verdict {
 	switch {
 	case m.origin != "":
 		return unsafe(m.origin)
-	case m.ports != 0:
+	case m.ports != 0 || m.oddPorts:
 		return unsafe("ports_exposed")
+	case m.queued() && !m.bounded():
+		return misbuilt("bad_create_deadline")
 	case m.toolbox != "" && m.toolbox != a.c.ToolboxURL:
 		return unsafe("bad_toolbox_url")
 	}
