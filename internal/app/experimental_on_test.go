@@ -3,6 +3,9 @@
 package app
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/serhii12/burst/internal/engine"
 	"github.com/serhii12/burst/internal/lease"
+	"github.com/serhii12/burst/internal/patch"
 	"github.com/serhii12/burst/internal/provider"
 	"github.com/serhii12/burst/internal/provider/e2b"
 	"github.com/serhii12/burst/internal/provider/providertest"
@@ -376,5 +380,234 @@ func TestE2BCreateWithoutAnAnswer(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type protoPart struct {
+	text   string
+	number uint64
+}
+
+// protoParts reads a message that has no fixed numbers in it, by the numbers of its fields.
+func protoParts(t *testing.T, s string) map[uint64][]protoPart {
+	t.Helper()
+	out, b := map[uint64][]protoPart{}, []byte(s)
+	next := func() uint64 {
+		v, n := binary.Uvarint(b)
+		if n <= 0 {
+			t.Fatalf("a broken message: %x", s)
+		}
+		b = b[n:]
+		return v
+	}
+	for len(b) > 0 {
+		tag, p := next(), protoPart{}
+		if p.number = next(); tag&7 == 2 {
+			if p.number > uint64(len(b)) {
+				t.Fatalf("a broken message: %x", s)
+			}
+			p.text, b = string(b[:p.number]), b[p.number:]
+		}
+		out[tag>>3] = append(out[tag>>3], p)
+	}
+	return out
+}
+
+const proxyKey = "bxds_aB3xaB3xaB3xaB3xaB3xaB3x"
+
+// agentBoxd adds machines with a real shell to smallBoxd. Each of them gets key as its login.
+type agentBoxd struct {
+	*smallBoxd
+	places []string // that the secret is replaced in
+	key    string
+	guests map[string]*providertest.ShellGuest
+	wrote  int
+}
+
+func secretRow(name string, places ...string) string {
+	row := protoText(1, name) + protoText(2, "secret") + protoText(3, "unattached") + protoText(6, "api.anthropic.com")
+	for _, p := range places {
+		row += protoText(8, p)
+	}
+	return protoText(1, row)
+}
+
+func (b *agentBoxd) RoundTrip(r *http.Request) (*http.Response, error) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	r = r.Clone(r.Context())
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	resp, call := (*http.Response)(nil), strings.TrimPrefix(r.URL.Path, "/boxd.api.v1.BoxdApi/")
+	if !slices.Contains([]string{"ListOrgs", "ListVars", "CreateVm", "Exec", "FsRead", "FsWrite"}, call) {
+		if resp, err = b.smallBoxd.RoundTrip(r); err != nil || call != "DestroyVm" {
+			return resp, err
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if call == "DestroyVm" {
+		for id, g := range b.guests {
+			if b.rows[id] == "" {
+				g.Destroy()
+			}
+		}
+		return resp, nil
+	}
+	b.calls = append(b.calls, call)
+	var frames []map[uint64][]protoPart
+	for len(raw) > 0 {
+		size := 5 + int(binary.BigEndian.Uint32(raw[1:5]))
+		frames = append(frames, protoParts(b.t, string(raw[5:size])))
+		raw = raw[size:]
+	}
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/grpc-web+proto"}}, Body: io.NopCloser(strings.NewReader(b.say(r.Context(), call, frames) + protoFrame(0x80, "grpc-status:0\r\n")))}, nil
+}
+
+func (b *agentBoxd) say(ctx context.Context, call string, frames []map[uint64][]protoPart) string {
+	in := frames[0]
+	text := func(field uint64) string {
+		if len(in[field]) != 1 {
+			b.t.Errorf("%s has field %d %d times", call, field, len(in[field]))
+			return ""
+		}
+		return in[field][0].text
+	}
+	switch call {
+	case "ListOrgs":
+		return protoFrame(0, protoText(1, protoText(1, providertest.ProjectID)+protoNumber(3, 1)+protoText(4, "agents")))
+	case "ListVars":
+		if text(2) == "secret" {
+			return protoFrame(0, secretRow("ANTHROPIC_API_KEY", b.places...))
+		}
+		return protoFrame(0, "")
+	case "CreateVm":
+		id, spec := fmt.Sprintf("vm_%d", len(b.guests)+1), protoParts(b.t, text(15))
+		if len(spec[12]) != 1 || spec[12][0].text != "ANTHROPIC_API_KEY" || len(spec[8]) != 0 {
+			b.t.Errorf("the spec has the secrets %+v and the variables %+v", spec[12], spec[8])
+		}
+		row := protoText(1, id) + protoText(2, text(1)) + protoText(5, "running") + protoNumber(15, 2) + protoNumber(16, 8<<30) + protoNumber(17, uint64(time.Now().Unix())) +
+			protoText(22, providertest.ProjectID) + protoText(23, providertest.ProjectID) + protoNumber(26, 1)
+		for _, e := range spec[7] {
+			row += protoText(28, e.text)
+		}
+		row += protoNumber(30, uint64(time.Now().Add(time.Duration(in[16][0].number)*time.Second).UnixMilli()))
+		for _, l := range spec[4] {
+			row += protoText(34, l.text)
+		}
+		b.rows[id] = row + protoText(35, text(15)) + protoText(36, text(15)) + protoNumber(41, 1)
+		g := providertest.NewShellGuest(b.t)
+		g.Alias, g.Shell, g.Env = "/home/boxd/burst", []string{"/bin/sh", "-c"}, []string{"ANTHROPIC_API_KEY=" + b.key}
+		b.guests[id] = g
+		return protoFrame(0, protoText(1, id)+protoText(2, text(1)))
+	case "Exec":
+		res, err := b.guests[text(5)].Exec(ctx, provider.Command{Script: text(4), Timeout: time.Minute})
+		if err != nil {
+			b.t.Error(err)
+		}
+		return protoFrame(0, protoText(1, string(res.Stdout))) + protoFrame(0, protoText(1, string(res.Stderr))+protoNumber(10, 1)) + protoFrame(0, protoNumber(6, uint64(res.Exit)))
+	case "FsWrite":
+		data := ""
+		for _, f := range frames[1:] {
+			data += f[5][0].text
+		}
+		b.wrote++
+		if err := b.guests[text(1)].Put(text(2), strings.NewReader(data), int64(len(data))); err != nil {
+			b.t.Error(err)
+		}
+		return protoFrame(0, protoNumber(1, uint64(len(data)))+protoText(2, protoText(2, text(2))+protoNumber(3, 1)+protoNumber(5, uint64(len(data)))))
+	}
+	var data bytes.Buffer
+	if _, err := b.guests[text(1)].Get(text(2), &data, 1<<30); err != nil {
+		b.t.Error(err)
+	}
+	return protoFrame(0, protoText(1, protoText(2, text(2))+protoNumber(3, 1)+protoNumber(5, uint64(data.Len())))) + protoFrame(0, protoText(2, data.String())+protoNumber(3, 1)+protoNumber(4, uint64(data.Len())))
+}
+
+// agentHost has one boxd profile with the options, next to a cloud that gives key to each machine.
+func agentHost(t *testing.T, key, options string) (*agentBoxd, *host, func(args ...string) (int, string)) {
+	t.Helper()
+	h := newHost(t, "boxd")
+	if err := os.WriteFile(h.path("secrets", "boxd.key"), []byte(boxdKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.edit(func(c map[string]any) { object(t, c, "profiles", "boxd")["options"] = json.RawMessage(options) })
+	cloud := &agentBoxd{smallBoxd: &smallBoxd{t: t, host: "boxd.sh:9443", rows: map[string]string{}}, places: []string{"headers"}, key: key, guests: map[string]*providertest.ShellGuest{}}
+	return cloud, h, func(args ...string) (int, string) {
+		var out, errs output
+		env := h.env(args, &out, &errs)
+		env.build = func(p part) (provider.Provider, guestOptions, error) { p.transport = cloud; return buildProvider(p) }
+		env.date = func(context.Context, string, string) (time.Time, error) { return time.Now(), nil }
+		return Main(t.Context(), env), out.String() + errs.String()
+	}
+}
+
+const agentOptions = `{"egress":["api.anthropic.com"],"allow_host_bound_secrets":["ANTHROPIC_API_KEY"]}`
+
+func TestBoxdAgentEndToEnd(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		key, job string
+		places   []string
+		code     int
+		creates  int
+		uploads  bool
+		verdict  string
+		says     string
+	}{
+		"a job with the placeholder":       {key: proxyKey, job: `case $ANTHROPIC_API_KEY in bxds_*) echo two >> a.txt ;; esac`, creates: 1, uploads: true, verdict: patch.Clean},
+		"a job that writes it down":        {key: proxyKey, job: `echo "$ANTHROPIC_API_KEY" >> a.txt`, code: engine.ExitJobFailed, creates: 1, uploads: true, verdict: patch.Reject},
+		"a raw key in the sandbox":         {key: "sk-ant-" + "api03-aB3xaB3xaB3x", job: "true", code: engine.ExitInfra, creates: 1, says: "raw_agent_secret"},
+		"no placeholder in the sandbox":    {key: "", job: "true", code: engine.ExitInfra, creates: 1, says: "agent_auth_missing"},
+		"a secret that is replaced in all": {key: proxyKey, job: "true", places: []string{"headers", "body"}, code: engine.ExitInfra, says: "secret_replace_in"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cloud, h, run := agentHost(t, tt.key, agentOptions)
+			if tt.places != nil {
+				cloud.places = tt.places
+			}
+			code, text := run("run", "--repo", h.repo, "--profile", "boxd", "--size", "s", "--", "sh", "-c", tt.job)
+			if code != tt.code || cloud.count("CreateVm") != tt.creates || len(cloud.rows) != 0 || (cloud.wrote > 0) != tt.uploads || !strings.Contains(text, tt.says) || strings.Contains(text, "sk-ant-api03") {
+				t.Fatalf("exit %d, %d creates, %d uploads, %d machines left\n%s", code, cloud.count("CreateVm"), cloud.wrote, len(cloud.rows), text)
+			}
+			if !tt.uploads {
+				return
+			}
+			l := h.leases()[0]
+			if l.Posture != provider.PostureAgentProxy || l.Verdict != tt.verdict || l.Cleanup != lease.CleanupConfirmed {
+				t.Errorf("%+v", l)
+			}
+			verdict, err := os.ReadFile(h.store().Path(l.ID, "verdict.json"))
+			if err != nil || strings.Contains(string(verdict), "proxy_placeholder") != (tt.verdict == patch.Reject) || strings.Contains(string(verdict), proxyKey) {
+				t.Errorf("%s %v", verdict, err)
+			}
+		})
+	}
+}
+
+func TestBoxdAgentConfig(t *testing.T) {
+	t.Parallel()
+	cloud, h, run := agentHost(t, proxyKey, agentOptions)
+	if code, text := run("doctor"); code != 0 || !strings.Contains(text, "only the secrets of this profile") || cloud.count("ListVars") != 4 {
+		t.Errorf("doctor: exit %d\n%s", code, text)
+	}
+	cloud.calls = nil
+	if code, text := run("run", "--repo", h.repo, "--", "true"); code != 4 || !strings.Contains(text, "agent_proxy") || len(cloud.calls) != 0 {
+		t.Errorf("without the name of the profile: exit %d, sent %v\n%s", code, cloud.calls, text)
+	}
+	for options, why := range map[string]string{
+		`{"deny_egress":true,"allow_host_bound_secrets":["ANTHROPIC_API_KEY"]}`:                                 "deny_egress",
+		`{"allow_host_bound_secrets":["ANTHROPIC_API_KEY"]}`:                                                    "needs egress",
+		`{"egress":[],"allow_host_bound_secrets":["ANTHROPIC_API_KEY"]}`:                                        "needs egress",
+		`{"egress":["api.anthropic.com"],"allow_host_bound_secrets":["ANTHROPIC_API_KEY","ANTHROPIC_API_KEY"]}`: "twice",
+		`{"egress":["api.anthropic.com"],"allow_host_bound_secrets":["LD_PRELOAD"]}`:                            "entry 1 is no name",
+		`{"egress":["api.anthropic.com"],"allow_host_bound_secrets":[""]}`:                                      "entry 1 is no name",
+	} {
+		h.edit(func(c map[string]any) { object(t, c, "profiles", "boxd")["options"] = json.RawMessage(options) })
+		if code, text := run("run", "--repo", h.repo, "--profile", "boxd", "--", "true"); code != 4 || !strings.Contains(text, why) || len(cloud.calls) != 0 {
+			t.Errorf("%s: exit %d, sent %v\n%s", options, code, cloud.calls, text)
+		}
 	}
 }

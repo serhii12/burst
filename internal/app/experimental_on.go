@@ -18,9 +18,10 @@ const experimentalBuilt = true
 
 type boxdOptions struct {
 	guestOptions
-	Region     string   `json:"region"`
-	Egress     []string `json:"egress"`
-	DenyEgress bool     `json:"deny_egress"`
+	Region                string   `json:"region"`
+	Egress                []string `json:"egress"`
+	DenyEgress            bool     `json:"deny_egress"`
+	AllowHostBoundSecrets []string `json:"allow_host_bound_secrets"`
 }
 
 type e2bOptions struct {
@@ -43,7 +44,7 @@ func experimental(p part, raw json.RawMessage) (provider.Provider, guestOptions,
 			return nil, o.guestOptions, err
 		}
 		a, err := boxd.New(boxd.Config{BaseURL: cmp.Or(p.endpoint, p.baseURL), Transport: p.transport, Account: p.account, Key: p.key.Reveal, Pacer: p.pacer, UserAgent: p.agent, MaxSourceBytes: p.maxSource, Size: p.size,
-			Region: o.Region, Egress: o.Egress, DenyEgress: o.DenyEgress})
+			Region: o.Region, Egress: o.Egress, DenyEgress: o.DenyEgress, AllowHostBoundSecrets: o.AllowHostBoundSecrets})
 		if err != nil {
 			return nil, o.guestOptions, err
 		}
