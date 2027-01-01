@@ -51,6 +51,7 @@ type app struct {
 
 	mu       sync.Mutex
 	writeErr error
+	gap      bool // the last log line found no room
 	closed   bool // the last record is out, so an error record would contradict it
 }
 
@@ -107,10 +108,10 @@ func Main(ctx context.Context, env Env) int {
 	if env.exe == nil {
 		env.exe = os.Executable
 	}
-	a := &app{Env: env, stdout: newOutlet(env.Stdout, ctx.Done()), stderr: newOutlet(env.Stderr, ctx.Done())}
+	a := &app{Env: env, stdout: newOutlet(env.Stdout, ctx.Done(), env.Abort), stderr: newOutlet(env.Stderr, ctx.Done(), env.Abort)}
 	a.Stdout, a.Stderr = a.stdout, a.stderr
-	defer a.stderr.flush(a.Abort)
-	defer a.stdout.flush(a.Abort)
+	defer a.stderr.flush()
+	defer a.stdout.flush()
 	if len(env.Args) == 0 || env.Args[0] == "help" || env.Args[0] == "-h" || env.Args[0] == "--help" {
 		fmt.Fprint(a.Stdout, usage)
 		if len(env.Args) == 0 {
@@ -138,7 +139,7 @@ func Main(ctx context.Context, env Env) int {
 func (a *app) errorf(format string, args ...any) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	fmt.Fprintf(a.Stderr, "burst: %s\n", a.hide(engine.Printable(fmt.Sprintf(format, args...))))
+	_ = post(a.Stderr, []byte("burst: "+a.hide(engine.Printable(fmt.Sprintf(format, args...)))+"\n"))
 }
 
 func (a *app) printf(format string, args ...any) {
@@ -312,17 +313,15 @@ func (a *app) event(e engine.Event) {
 	if e.Kind != "log" { // the output of a job stays as it is, no key was ever in its sandbox
 		e.Text = a.hide(e.Text)
 	}
-	if e.Kind == "log" && a.stdout.stalled() {
-		a.drop()
-		return
-	}
 	if a.json {
+		if raw, err := encode(e); err == nil && e.Kind == "log" {
+			a.live(e, raw)
+			return
+		}
 		line(a, e)
 		return
 	}
 	e.Task, e.Text = strings.ReplaceAll(engine.Printable(e.Task), "\n", " "), engine.Printable(e.Text)
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	var text strings.Builder // one write for each event, so that no part of it can get lost alone
 	if e.Kind == "log" {
 		for line := range strings.Lines(e.Text) {
@@ -331,7 +330,7 @@ func (a *app) event(e engine.Event) {
 			}
 			text.WriteString(strings.TrimSuffix(line, "\n") + "\n")
 		}
-		io.WriteString(a.Stdout, text.String())
+		a.live(e, []byte(text.String()))
 		return
 	}
 	if e.Kind == "finished" {
@@ -343,14 +342,21 @@ func (a *app) event(e engine.Event) {
 			fmt.Fprintf(&text, " %s", s)
 		}
 	}
-	fmt.Fprintln(a.Stderr, text.String())
-}
-
-func (a *app) drop() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.json && a.writeErr == nil {
-		a.writeErr = errStalled
+	_ = post(a.Stderr, []byte(text.String()+"\n"))
+}
+
+// live prints job output without a wait, because its worker holds a sandbox that costs money. When the
+// queue is full, the output is left out here, and out.log still has it.
+func (a *app) live(e engine.Event, raw []byte) {
+	a.mu.Lock()
+	taken := offer(a.Stdout, raw)
+	first := !taken && !a.gap
+	a.gap = !taken
+	a.mu.Unlock()
+	if first {
+		a.event(engine.Event{Time: time.Now().UTC(), Kind: "warning", Lease: e.Lease, Task: e.Task, Profile: e.Profile, Text: "nobody reads the output fast enough, so live log lines are left out from here on. out.log has all of them"})
 	}
 }
 

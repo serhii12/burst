@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	// Together all writes wait this long for a stalled reader once the command is stopping.
+	// Once the command is stopping, a reader that takes nothing for this long is given up.
 	outputPatience = time.Second
 	outputPiece    = 32 << 10
+	outputRoom     = 32 << 20
 
 	errStalled = outputError("nobody reads the output")
 )
@@ -20,19 +21,20 @@ type outputError string
 
 func (e outputError) Error() string { return string(e) }
 
-// A write to a stalled pipe or terminal never returns, so it runs in a goroutine of its own. A
-// caller waits for it as for any write until leaving is closed. The cleanup must go on after that.
+// A write to a stalled pipe or terminal never returns, so it runs in a goroutine of its own. A worker
+// only queues its output with post and offer, because a slow reader must not keep a sandbox alive.
 type outlet struct {
 	to      io.Writer
 	leaving <-chan struct{}
+	abort   <-chan struct{}
 	moved   chan struct{}
 
-	mu       sync.Mutex
-	waiting  []*parcel
-	idle     chan struct{} // nil while nothing is being written, else closed at the end of that
-	patience time.Duration
-	lost     error
-	gaveUp   bool
+	mu      sync.Mutex
+	waiting []*parcel
+	size    int           // of what waits, with the parcel that is being written
+	idle    chan struct{} // nil while nothing is being written, else closed at the end of that
+	lost    error
+	gaveUp  bool
 }
 
 type parcel struct {
@@ -42,47 +44,58 @@ type parcel struct {
 	err  error
 }
 
-func newOutlet(to io.Writer, leaving <-chan struct{}) *outlet {
-	return &outlet{to: to, leaving: leaving, moved: make(chan struct{}, 1), patience: outputPatience}
+func newOutlet(to io.Writer, leaving, abort <-chan struct{}) *outlet {
+	return &outlet{to: to, leaving: leaving, abort: abort, moved: make(chan struct{}, 1)}
 }
 
-func (o *outlet) Write(raw []byte) (int, error) {
-	p := &parcel{raw: bytes.Clone(raw), done: make(chan struct{})}
-	o.mu.Lock()
-	if o.gaveUp {
-		o.mu.Unlock()
-		return 0, errStalled
+func post(w io.Writer, raw []byte) error {
+	o, ok := w.(*outlet)
+	if !ok {
+		_, err := w.Write(raw)
+		return err
 	}
+	_, err := o.queue(raw, false)
+	return err
+}
+
+func offer(w io.Writer, raw []byte) bool {
+	o, ok := w.(*outlet)
+	if !ok {
+		_, _ = w.Write(raw)
+		return true
+	}
+	p, _ := o.queue(raw, true)
+	return p != nil
+}
+
+func (o *outlet) queue(raw []byte, bounded bool) (*parcel, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.gaveUp {
+		return nil, errStalled
+	}
+	if bounded && o.size+len(raw) > outputRoom {
+		return nil, o.lost
+	}
+	p := &parcel{raw: bytes.Clone(raw), done: make(chan struct{})}
 	o.waiting = append(o.waiting, p)
+	o.size += len(raw)
 	if o.idle == nil {
 		o.idle = make(chan struct{})
 		go o.drain()
 	}
-	o.mu.Unlock()
-	select {
-	case <-p.done:
-		return p.n, p.err
-	case <-o.leaving:
-	}
-	o.mu.Lock()
-	patience := o.patience
-	o.mu.Unlock()
-	began, timer := time.Now(), time.NewTimer(patience)
-	defer timer.Stop()
-	select {
-	case <-p.done:
-		o.spend(time.Since(began))
-		return p.n, p.err
-	case <-timer.C:
-	}
-	o.spend(patience)
-	return len(raw), nil // it stays in the queue, and flush tells whether it got out
+	return p, o.lost
 }
 
-func (o *outlet) spend(d time.Duration) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.patience = max(o.patience-d, 0)
+func (o *outlet) Write(raw []byte) (int, error) {
+	p, err := o.queue(raw, false)
+	if p == nil {
+		return 0, err
+	}
+	if !o.await(p.done) {
+		return 0, errStalled
+	}
+	return p.n, p.err
 }
 
 func (o *outlet) drain() {
@@ -110,6 +123,9 @@ func (o *outlet) drain() {
 				break
 			}
 		}
+		o.mu.Lock()
+		o.size -= len(p.raw)
+		o.mu.Unlock()
 		close(p.done)
 	}
 }
@@ -122,19 +138,9 @@ func (o *outlet) lose(err error) {
 	}
 }
 
-// stalled reports whether live log lines should be dropped. out.log has all of them. Records and
-// messages still wait in the queue, so what gets out is whole and in order.
-func (o *outlet) stalled() bool {
-	if o == nil {
-		return false
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.patience == 0 && o.idle != nil
-}
-
-// flush waits for the queue as long as the reader takes something now and then.
-func (o *outlet) flush(abort <-chan struct{}) error {
+// flush returns the first write that failed. By then no worker is left, so it may wait for the reader as
+// long as any other program does.
+func (o *outlet) flush() error {
 	if o == nil {
 		return nil
 	}
@@ -142,30 +148,38 @@ func (o *outlet) flush(abort <-chan struct{}) error {
 	idle, gaveUp := o.idle, o.gaveUp
 	o.mu.Unlock()
 	if idle != nil && !gaveUp {
-		o.await(idle, abort)
+		o.await(idle)
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.lost
 }
 
-func (o *outlet) await(idle, abort <-chan struct{}) {
-	timer := time.NewTimer(outputPatience)
-	defer timer.Stop()
+func (o *outlet) await(goal <-chan struct{}) bool {
+	leaving, hurry := o.leaving, false
+	patience := time.NewTimer(outputPatience)
+	defer patience.Stop()
+	patience.Stop()
 	for {
 		select {
-		case <-idle:
-			return
-		case <-o.moved:
-			timer.Reset(outputPatience)
+		case <-goal:
+			return true
+		case <-leaving:
+			leaving, hurry = nil, true
+			patience.Reset(outputPatience)
 			continue
-		case <-timer.C:
-		case <-abort:
+		case <-o.moved:
+			if hurry {
+				patience.Reset(outputPatience)
+			}
+			continue
+		case <-patience.C:
+		case <-o.abort:
 		}
 		o.lose(errStalled)
 		o.mu.Lock()
-		o.waiting, o.gaveUp = nil, true
+		o.waiting, o.size, o.gaveUp = nil, 0, true
 		o.mu.Unlock()
-		return
+		return false
 	}
 }

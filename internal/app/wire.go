@@ -53,7 +53,7 @@ func encode[T record](v T) ([]byte, error) {
 
 // put needs the lock.
 func (a *app) put(raw []byte, err error) {
-	if _, lost := a.Stdout.Write(raw); err == nil {
+	if lost := post(a.Stdout, raw); err == nil {
 		err = lost
 	}
 	if a.writeErr == nil {
@@ -473,7 +473,7 @@ func (a *app) conclude(ctx context.Context, name string, code int, err error) in
 // settle keeps a command from passing for a success when a record got lost. It never
 // touches another code, above all not the one for a sandbox that may still exist.
 func (a *app) settle(ctx context.Context, code int) int {
-	lost := a.stdout.flush(a.Abort)
+	lost := a.stdout.flush()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.json && a.writeErr == nil {

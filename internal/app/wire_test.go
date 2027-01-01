@@ -1413,3 +1413,95 @@ func python(d *schema) string {
 	fmt.Fprintf(&b, "\n# %s\nFORMS: Final[dict[str, object]] = {\n%s}\n", aboutForms, forms(d, "    "))
 	return b.String()
 }
+
+// TestAReaderThatStallsHoldsNoSandbox runs a wave into a real pipe that nobody reads, with no Ctrl-C.
+// The jobs must end and their sandboxes must go. When the reader comes back, every record is there.
+func TestAReaderThatStallsHoldsNoSandbox(t *testing.T) {
+	for _, format := range []string{"json", "text"} {
+		t.Run(format, func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, "fake")
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			args := []string{"wave", "--repo", h.repo, "--shards", "3", "--no-patch"}
+			if format == "json" {
+				args = append(args, "--json")
+			}
+			args = append(args, "--", "bash", "-c", "head -c 400000 /dev/zero | tr '\\0' 'x' | fold -w 100; sleep 1; echo; echo end {i}")
+			code, ended := 0, make(chan struct{})
+			go func() {
+				defer close(ended)
+				code = Main(t.Context(), h.env(args, w, io.Discard))
+				w.Close()
+			}()
+			for start := time.Now(); h.fake.Calls("delete") < 3 || len(h.fake.IDs()) > 0; time.Sleep(20 * time.Millisecond) {
+				if time.Since(start) > 30*time.Second {
+					t.Fatalf("nobody reads, and %v still cost money", h.fake.IDs())
+				}
+			}
+			select {
+			case <-ended:
+				t.Error("the pipe took everything, so this test proves nothing")
+			case <-time.After(1500 * time.Millisecond): // longer than the patience with a reader after a Ctrl-C
+			}
+			out, err := io.ReadAll(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-ended
+			for i := range 3 {
+				if !strings.Contains(string(out), fmt.Sprintf("end %d", i+1)) {
+					t.Errorf("the end of job %d is missing", i+1)
+				}
+			}
+			if code != engine.ExitOK {
+				t.Errorf("exit %d", code)
+			}
+			if format == "json" {
+				h.checkWire(args, code, string(out))
+				if n := strings.Count(string(out), `{"event":"result"`); n != 3 || !strings.HasSuffix(string(out), "\"exit\":0}\n") {
+					t.Errorf("%d results", n)
+				}
+			}
+			for _, l := range h.leases() {
+				if log, err := os.ReadFile(h.store().Path(l.ID, "out.log")); err != nil || len(log) < 400000 || l.Phase != lease.Deleted {
+					t.Errorf("%s: %d bytes %v", l.Phase, len(log), err)
+				}
+			}
+		})
+	}
+}
+
+// gated is a reader that takes nothing until it is opened.
+type gated struct {
+	output
+	open chan struct{}
+}
+
+func (g *gated) Write(p []byte) (int, error) { <-g.open; return g.output.Write(p) }
+
+// TestAStoppedCommandGivesAStalledReaderUp: after a Ctrl-C burst must end, also when nobody reads.
+func TestAStoppedCommandGivesAStalledReaderUp(t *testing.T) {
+	for name, stop := range map[string]func(leaving, abort chan struct{}){
+		"a stop":   func(leaving, _ chan struct{}) { close(leaving) },
+		"an abort": func(_, abort chan struct{}) { close(abort) },
+	} {
+		leaving, abort, out := make(chan struct{}), make(chan struct{}), &gated{open: make(chan struct{})}
+		o := newOutlet(out, leaving, abort)
+		if err := post(o, []byte("a")); err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(100*time.Millisecond, func() { stop(leaving, abort) })
+		start := time.Now()
+		if err := o.flush(); !errors.Is(err, errStalled) || time.Since(start) > 5*time.Second {
+			t.Errorf("%s: %v after %s", name, err, time.Since(start))
+		}
+		if post(o, []byte("b")) == nil || offer(o, []byte("c")) {
+			t.Errorf("%s: a reader that was given up gets more", name)
+		}
+		close(out.open)
+	}
+}
