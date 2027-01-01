@@ -55,7 +55,11 @@ An agent such as Claude Code needs a model key. boxd can keep the key and give t
 
 1. Make a second boxd org for agents. A profile without secrets refuses to run in an org that has one.
 
-2. Create a key for that org as an owner or admin. No other key can list an `unattached` secret.
+2. Create a key for that org as an owner or admin. No other key can list an `unattached` secret. Replace `YOUR_AGENT_ORG` with the org name.
+
+   ```bash
+   (umask 077; boxd auth keys create burst-agents --org YOUR_AGENT_ORG > ~/.config/burst/secrets/boxd-agents.key)
+   ```
 
 3. Make the secret in the console at <https://app.boxd.sh>. `boxd` 0.3.14 can't set the scope `unattached`.
 
@@ -72,16 +76,24 @@ An agent such as Claude Code needs a model key. boxd can keep the key and give t
 
    Use a model key with a low spending limit. Use a GitHub token for one repo.
 
-4. Add a profile. `egress` must name every domain of every secret.
+4. Replace the `accounts`, `profiles` and `order` keys again. The second account is the agent org. `egress` must name every domain of every secret.
 
    ```json
-   "boxd-claude": {
-     "account": "boxd-agents",
-     "options": {
-       "egress": ["api.anthropic.com", "registry.npmjs.org"],
-       "allow_host_bound_secrets": ["ANTHROPIC_API_KEY"]
+   "accounts": {
+     "boxd-main": { "provider": "boxd", "account_id": "YOUR_ORG_ID", "key_file": "secrets/boxd.key", "max_live": 4 },
+     "boxd-agents": { "provider": "boxd", "account_id": "YOUR_AGENT_ORG_ID", "key_file": "secrets/boxd-agents.key", "max_live": 4 }
+   },
+   "profiles": {
+     "boxd": { "account": "boxd-main", "options": {} },
+     "boxd-claude": {
+       "account": "boxd-agents",
+       "options": {
+         "egress": ["api.anthropic.com", "registry.npmjs.org"],
+         "allow_host_bound_secrets": ["ANTHROPIC_API_KEY"]
+       }
      }
-   }
+   },
+   "order": ["boxd", "boxd-claude"]
    ```
 
 5. Name the profile in each run. `burst` never picks it by itself.
@@ -114,7 +126,7 @@ This machine must trust the certificate of the cluster. `burst` sends the key on
 ## Limits
 
 - boxd puts every variable of the org and of the member into each sandbox. `burst` refuses to run when it finds one. Only the secrets in `allow_host_bound_secrets` are allowed.
-- `allow_host_bound_secrets` takes up to 8 names that end in `_KEY`, `_TOKEN` or `_SECRET`. It needs `egress` and does not work with `deny_egress`.
+- `allow_host_bound_secrets` takes up to 8 names that end in `_KEY`, `_TOKEN` or `_SECRET`. A name has up to 64 characters: capital letters, digits and underscores. It needs `egress` and does not work with `deny_egress`.
 - The network is open by default. Set `egress` to a list of allowed hosts, or set `"deny_egress": true`.
 - `region` is optional, such as `"fra"`. The default is the home region of the org.
 - Sizes are 2 vCPU with 8 GiB, 4 with 16, and 8 with 32.

@@ -53,6 +53,12 @@ func ValidPool(s string) bool { return validID(s, 'p', 16) }
 
 func ValidLease(s string) bool { return validID(s, 'l', 20) }
 
+func ValidSecret(name string) bool {
+	return name != "" && len(name) <= 64 && (name[0] < '0' || name[0] > '9') && !strings.ContainsFunc(name, func(c rune) bool {
+		return c != '_' && (c < '0' || c > '9') && (c < 'A' || c > 'Z')
+	})
+}
+
 func validID(s string, prefix byte, digits int) bool {
 	if len(s) != digits+1 || s[0] != prefix {
 		return false

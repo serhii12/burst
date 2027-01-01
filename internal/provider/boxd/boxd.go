@@ -100,7 +100,7 @@ func (a *Adapter) Traits() provider.Traits {
 		Backstop: provider.BackstopHardDelete, MaxSourceBytes: a.c.MaxSourceBytes, AwakeMiB: 0,
 	}
 	if a.agent() {
-		t.Posture = provider.PostureAgentProxy
+		t.Posture, t.Secrets = provider.PostureAgentProxy, slices.Clone(a.c.AllowHostBoundSecrets)
 	}
 	return t
 }
@@ -123,8 +123,7 @@ func boxSize(s provider.Size) (string, machineSize, bool) {
 
 func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	info, e, id := provider.AccountInfo{Account: a.c.Account}, errand{op: "preflight"}, a.c.Account.AccountID
-	a.revoke() // an old answer must not outlive a check that fails
-	if err := a.member(ctx, e); err != nil {
+	if _, err := a.member(ctx, e); err != nil {
 		return info, err
 	}
 	info.VerifiedID = id
@@ -166,24 +165,26 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	return info, nil
 }
 
-func (a *Adapter) member(ctx context.Context, e errand) error {
+func (a *Adapter) member(ctx context.Context, e errand) (*orgRow, error) {
 	id := a.c.Account.AccountID
 	r, err := unary(ctx, a, call{errand: e, method: listOrgs, lane: a.base, replay: true}, decodeOrgs)
 	if err != nil {
-		return err
+		a.revoke() // an old answer must not outlive a check that fails
+		return nil, err
 	}
 	if i := slices.IndexFunc(r.orgs, func(o orgRow) bool { return o.id == id }); i >= 0 {
 		o := r.orgs[i]
 		o.slug = cmp.Or(o.slug, id)
 		a.org.Store(&o)
-		return nil
+		return &o, nil
 	}
+	a.revoke()
 	f := provider.Reject(provider.FaultConfig, name, e.op, "the key can't see org %q, compare account_id with the IDs of your orgs", id)
 	if slices.ContainsFunc(r.orgs, func(o orgRow) bool { return o.slug == id || o.name == id }) {
 		f.Err = fmt.Errorf("account_id %q is the name of an org, but burst needs its ID", id)
 	}
 	f.Status = http.StatusOK
-	return f
+	return nil, f
 }
 
 // Only the name of the machine keeps two creates of one lease apart, so a name that is taken is

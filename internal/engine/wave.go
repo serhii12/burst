@@ -191,7 +191,7 @@ func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, 
 func (r *run) resume(ctx context.Context, l lease.Lease) {
 	r.guest = guest.New(r.exec, l.WorkDir, l.GuestUser)
 	if l.Posture != provider.PostureStrict {
-		if err := r.guest.AgentScan(ctx, l.Posture); err != nil {
+		if err := r.guest.AgentScan(ctx, l.Posture, r.p.Provider.Traits().Secrets); err != nil {
 			r.fail(ctx, err)
 			r.state = r.state.barren()
 			return

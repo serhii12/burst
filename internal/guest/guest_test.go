@@ -594,7 +594,7 @@ func TestAgentScan(t *testing.T) {
 						os.MkdirAll(filepath.Dir(file), 0o700)
 						os.WriteFile(file, []byte(tt.text), 0o600)
 					}
-					err := New(exec, vm.WorkDir(), "").AgentScan(t.Context(), posture)
+					err := New(exec, vm.WorkDir(), "").AgentScan(t.Context(), posture, nil)
 					if (err != nil) != taint || taint && provider.AsFault(err).Kind != provider.FaultIsolation || taint && strings.Contains(err.Error(), long) {
 						t.Errorf("%v", err)
 					}
@@ -608,23 +608,37 @@ func TestAgentScan(t *testing.T) {
 // agent has no login, and what only resembles one is no proof.
 func TestAnAgentNeedsAProvenLogin(t *testing.T) {
 	long := strings.Repeat("a1", 12)
+	model, both := []string{"ANTHROPIC_API_KEY"}, []string{"ANTHROPIC_API_KEY", "GH_TOKEN"}
 	for name, tt := range map[string]struct {
-		env  []string
-		want string
+		env     []string
+		want    string
+		secrets []string
 	}{
-		"nothing":                      {nil, "agent_auth_missing"},
-		"an empty key":                 {[]string{"ANTHROPIC_API_KEY="}, "agent_auth_missing"},
-		"only the prefix":              {[]string{"ANTHROPIC_API_KEY=bxds_"}, "agent_auth_missing"},
-		"a placeholder inside a value": {[]string{"NOTE=see bxds_" + long}, "agent_auth_missing"},
-		"a placeholder in a note":      {[]string{"NOTE=bxds_" + long}, "agent_auth_missing"},
-		"a name that only ends in key": {[]string{"MONKEY=bxds_" + long}, "agent_auth_missing"},
-		"a short placeholder":          {[]string{"ANTHROPIC_API_KEY=bxds_abc"}, "agent_auth_missing"},
-		"one character too few":        {[]string{"ANTHROPIC_API_KEY=bxds_1234567"}, "agent_auth_missing"},
-		"the shortest placeholder":     {[]string{"ANTHROPIC_API_KEY=bxds_12345678"}, ""},
-		"a token":                      {[]string{"ANTHROPIC_AUTH_TOKEN=bxds_" + long}, ""},
-		"a secret":                     {[]string{"PROXY_SECRET=bxds_" + long}, ""},
-		"a placeholder":                {[]string{"ANTHROPIC_API_KEY=bxds_" + long}, ""},
-		"a placeholder and a raw key":  {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "OTHER=sk-ant-" + "api03-x"}, "raw_agent_secret"},
+		"nothing":                      {nil, "agent_auth_missing", nil},
+		"an empty key":                 {[]string{"ANTHROPIC_API_KEY="}, "agent_auth_missing", nil},
+		"only the prefix":              {[]string{"ANTHROPIC_API_KEY=bxds_"}, "agent_auth_missing", nil},
+		"a placeholder inside a value": {[]string{"NOTE=see bxds_" + long}, "agent_auth_missing", nil},
+		"a placeholder in a note":      {[]string{"NOTE=bxds_" + long}, "agent_auth_missing", nil},
+		"a name that only ends in key": {[]string{"MONKEY=bxds_" + long}, "agent_auth_missing", nil},
+		"a short placeholder":          {[]string{"ANTHROPIC_API_KEY=bxds_abc"}, "agent_auth_missing", nil},
+		"one character too few":        {[]string{"ANTHROPIC_API_KEY=bxds_1234567"}, "agent_auth_missing", nil},
+		"the shortest placeholder":     {[]string{"ANTHROPIC_API_KEY=bxds_12345678"}, "", nil},
+		"a token":                      {[]string{"ANTHROPIC_AUTH_TOKEN=bxds_" + long}, "", nil},
+		"a secret":                     {[]string{"PROXY_SECRET=bxds_" + long}, "", nil},
+		"a placeholder":                {[]string{"ANTHROPIC_API_KEY=bxds_" + long}, "", nil},
+		"a placeholder and a raw key":  {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "OTHER=sk-ant-" + "api03-x"}, "raw_agent_secret", nil},
+		"another name than declared":   {[]string{"OTHER_KEY=bxds_" + long}, "agent_auth_missing", model},
+		"one of two":                   {[]string{"ANTHROPIC_API_KEY=bxds_" + long}, "agent_auth_missing", both},
+		"the other of two":             {[]string{"GH_TOKEN=bxds_" + long}, "agent_auth_missing", both},
+		"both":                         {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "GH_TOKEN=bxds_--__5678"}, "", both},
+		"both, one of them empty":      {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "GH_TOKEN="}, "agent_auth_missing", both},
+		"both, one of them too short":  {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "GH_TOKEN=bxds_1234567"}, "agent_auth_missing", both},
+		"both, one goes on":            {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "GH_TOKEN=bxds_12345678.x"}, "agent_auth_missing", both},
+		"both, one has a second line":  {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "GH_TOKEN=bxds_12345678\nx"}, "agent_auth_missing", both},
+		"both, one of them unknown":    {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "GH_TOKEN=" + long}, "agent_auth_missing", both},
+		"both, one of them raw":        {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "GH_TOKEN=ghp_" + long}, "cloud_token_in_env", both},
+		"both and a raw key":           {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "GH_TOKEN=bxds_" + long, "OTHER=sk-ant-" + "api03-x"}, "raw_agent_secret", both},
+		"the name in another value":    {[]string{"NOTE=x\nANTHROPIC_API_KEY=bxds_" + long}, "agent_auth_missing", model},
 	} {
 		for shell, argv := range shells() {
 			t.Run(name+"/"+shell, func(t *testing.T) {
@@ -632,18 +646,38 @@ func TestAnAgentNeedsAProvenLogin(t *testing.T) {
 				vm := providertest.NewShellGuest(t)
 				vm.Shell, vm.Env = argv, tt.env
 				g := New(execOn(vm), vm.WorkDir(), "")
-				err := g.AgentScan(t.Context(), provider.PostureAgentProxy)
+				err := g.AgentScan(t.Context(), provider.PostureAgentProxy, tt.secrets)
 				if (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
 					t.Errorf("%v, want %q", err, tt.want)
 				}
 				if missing := tt.want == "agent_auth_missing"; missing && err != nil && provider.AsFault(err).Kind != provider.FaultConfig {
 					t.Errorf("%+v", err)
 				}
-				if err := g.AgentScan(t.Context(), provider.PostureAgentLogin); err != nil {
+				if tt.want == "cloud_token_in_env" {
+					return // that one is for no posture
+				}
+				if err := g.AgentScan(t.Context(), provider.PostureAgentLogin, tt.secrets); err != nil {
 					t.Errorf("a login of its own needs no placeholder: %v", err)
 				}
 			})
 		}
+	}
+}
+
+func TestAgentScanTakesOnlyNames(t *testing.T) {
+	sent := 0
+	g := New(func(context.Context, string, time.Duration) (provider.ExecResult, error) {
+		sent++
+		return provider.ExecResult{Completed: true, Stdout: []byte("A1 ok\n")}, nil
+	}, "/work/burst", "")
+	for _, bad := range []string{"", "a_KEY", "1_KEY", "A-KEY", "A KEY", "A_KEY\n", "X}$(id)", "X;id", "É_KEY", strings.Repeat("A", 65)} {
+		err := g.AgentScan(t.Context(), provider.PostureAgentProxy, []string{"A_KEY", bad})
+		if f := provider.AsFault(err); f == nil || f.Kind != provider.FaultConfig || !strings.HasSuffix(f.Error(), "secret 2 has no valid name") || sent != 0 {
+			t.Errorf("%q: %v after %d commands", bad, err, sent)
+		}
+	}
+	if err := g.AgentScan(t.Context(), provider.PostureAgentProxy, []string{"_", strings.Repeat("A", 64)}); err != nil || sent != 1 {
+		t.Errorf("%v after %d commands", err, sent)
 	}
 }
 

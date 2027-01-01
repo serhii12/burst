@@ -31,7 +31,7 @@ func checkSecrets(c Config) error {
 	}
 	for i, s := range names {
 		if !secretName(s) { // never quoted, because it may be the secret itself
-			return fmt.Errorf("boxd: allow_host_bound_secrets: entry %d is no name such as ANTHROPIC_API_KEY, which ends in _KEY, _TOKEN or _SECRET", i+1)
+			return fmt.Errorf("boxd: allow_host_bound_secrets: entry %d is no name such as ANTHROPIC_API_KEY, of up to 64 characters, which ends in _KEY, _TOKEN or _SECRET", i+1)
 		}
 		if slices.Index(names, s) != i {
 			return fmt.Errorf("boxd: allow_host_bound_secrets has %s twice", s)
@@ -43,10 +43,8 @@ func checkSecrets(c Config) error {
 // The scan in the guest takes only such a name for the login of an agent.
 func secretName(s string) bool {
 	for _, end := range []string{"_KEY", "_TOKEN", "_SECRET"} {
-		if head, ok := strings.CutSuffix(s, end); ok {
-			return head != "" && len(s) <= maxID && (head[0] < '0' || head[0] > '9') && !strings.ContainsFunc(head, func(c rune) bool {
-				return c != '_' && (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z')
-			})
+		if strings.HasSuffix(s, end) {
+			return s != end && provider.ValidSecret(s)
 		}
 	}
 	return false
@@ -80,16 +78,19 @@ func (p *approvals) now() int {
 	return p.round
 }
 
-func (p *approvals) add(round int, ref string) {
+func (p *approvals) add(round int, ref string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if round != p.round || ref == "" {
-		return
+	if round != p.round {
+		return false
 	}
 	if p.refs == nil {
 		p.refs = map[string]bool{}
 	}
-	p.refs[ref] = true
+	if ref != "" { // a create has no machine yet
+		p.refs[ref] = true
+	}
+	return true
 }
 
 func (p *approvals) drop(ref string) {
@@ -133,17 +134,21 @@ func (a *Adapter) checkVars(ctx context.Context, e errand, ref string) error {
 		a.revoke()
 		return err
 	}
-	a.checked.add(round, ref)
+	if !a.checked.add(round, ref) {
+		f := provider.Reject(provider.FaultRetryable, name, e.op, "another check of the secrets failed while this one ran")
+		f.Status, f.Code = http.StatusOK, "approval_revoked"
+		return f
+	}
 	return nil
 }
 
 func (a *Adapter) askVars(ctx context.Context, e errand) error {
 	org := a.org.Load()
-	if org == nil {
-		if err := a.member(ctx, e); err != nil {
+	if org == nil || a.agent() { // an admin can lose that role at any time, and then the lists hide secrets
+		var err error
+		if org, err = a.member(ctx, e); err != nil {
 			return err
 		}
-		org = a.org.Load()
 	}
 	if a.agent() && !org.admin {
 		return unsafeVars(e.op, "not_admin", "allow_host_bound_secrets needs the key of an admin of the org, because no other key sees every secret")

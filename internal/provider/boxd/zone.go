@@ -54,7 +54,7 @@ func (a *Adapter) load(ctx context.Context, e errand, member bool) (*directory, 
 		return nil, wrongOrg(e.op)
 	}
 	if r.org == "" && !member {
-		if err := a.member(ctx, e); err != nil {
+		if _, err := a.member(ctx, e); err != nil {
 			return nil, err
 		}
 	}

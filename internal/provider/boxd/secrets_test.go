@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -61,12 +62,13 @@ func TestSecretConfig(t *testing.T) {
 		names, egress []string
 		deny, ok      bool
 	}{
-		"one": {names: []string{"ANTHROPIC_API_KEY"}, egress: hosts, ok: true}, "all kinds": {names: []string{"a_KEY", "_b1_TOKEN", "C_SECRET"}, egress: hosts, ok: true}, "eight": {names: long(8), egress: hosts, ok: true},
+		"one": {names: []string{"ANTHROPIC_API_KEY"}, egress: hosts, ok: true}, "all kinds": {names: []string{"A_KEY", "_B1_TOKEN", "C_SECRET"}, egress: hosts, ok: true}, "eight": {names: long(8), egress: hosts, ok: true},
 		"a pattern for the packages": {names: []string{"A_KEY"}, egress: []string{modelHost, "*.npmjs.org"}, ok: true},
 		"nine":                       {names: long(9), egress: hosts}, "no egress": {names: []string{"A_KEY"}}, "an empty egress": {names: []string{"A_KEY"}, egress: []string{}}, "deny_egress": {names: []string{"A_KEY"}, deny: true},
 		"deny_egress and hosts": {names: []string{"A_KEY"}, egress: hosts, deny: true}, "the word none": {names: []string{"A_KEY"}, egress: []string{"none"}}, "every host": {names: []string{"A_KEY"}, egress: []string{modelHost, "*"}},
 		"every address": {names: []string{"A_KEY"}, egress: []string{modelHost, "0.0.0.0/0"}}, "every address of IPv6": {names: []string{"A_KEY"}, egress: []string{modelHost, "::/0"}},
 		"twice": {names: []string{"A_KEY", "B_KEY", "A_KEY"}, egress: hosts}, "an empty name": {names: []string{""}, egress: hosts}, "a pasted key": {names: []string{"sk-ant-" + "api03-" + hidden}, egress: hosts},
+		"lowercase letters": {names: []string{"model_KEY"}, egress: hosts}, "64 characters": {names: []string{strings.Repeat("A", 60) + "_KEY"}, egress: hosts, ok: true}, "65 characters": {names: []string{strings.Repeat("A", 61) + "_KEY"}, egress: hosts},
 		"no list means strict": {ok: true}, "an empty list does too": {names: []string{}, deny: true, ok: true},
 	} {
 		c := testConfig()
@@ -85,6 +87,15 @@ func TestSecretConfig(t *testing.T) {
 		if got := a.Traits().Posture; got != want {
 			t.Errorf("%s: posture %q", name, got)
 		}
+		names := slices.Sorted(slices.Values(tt.names))
+		if got := a.Traits().Secrets; !slices.Equal(got, names) {
+			t.Errorf("%s: secrets %q", name, got)
+		} else if len(got) > 0 {
+			got[0] = "CHANGED"
+			if !slices.Equal(a.Traits().Secrets, names) {
+				t.Errorf("%s: a caller can change the secrets", name)
+			}
+		}
 	}
 }
 
@@ -100,11 +111,16 @@ func TestASecretNameIsALoginForTheGuest(t *testing.T) {
 	}
 	scan := regexp.MustCompile(m[1] + "$")
 	for s, ok := range map[string]bool{
-		"ANTHROPIC_API_KEY": true, "OPENAI_API_KEY": true, "GH_TOKEN": true, "x_SECRET": true, "_A_KEY": true, "__KEY": true, "A1_KEY": true, "A_KEY_KEY": true,
+		"ANTHROPIC_API_KEY": true, "OPENAI_API_KEY": true, "GH_TOKEN": true, "X_SECRET": true, "_A_KEY": true, "__KEY": true, "A1_KEY": true, "A_KEY_KEY": true,
 		"_KEY": false, "KEY": false, "MONKEY": false, "1A_KEY": false, "A-B_KEY": false, "A B_KEY": false, "A_key": false, "A_KEYS": false, "A_KEY ": false, "A_KEY\n": false, "A_KEY=x": false, "É_KEY": false, "PATH": false, "": false,
 	} {
 		if secretName(s) != ok || scan.MatchString(s) != ok {
 			t.Errorf("%q: the config says %v, the guest %v, want %v", s, secretName(s), scan.MatchString(s), ok)
+		}
+	}
+	for _, s := range []string{"model_KEY", "x_SECRET", "MODEl_KEY", strings.Repeat("A", 61) + "_KEY"} {
+		if secretName(s) {
+			t.Errorf("%q is a name", s)
 		}
 	}
 	for s, ok := range map[string]bool{
@@ -242,6 +258,65 @@ func TestOnlyAnAdminSeesEverySecret(t *testing.T) {
 	}
 }
 
+// TestALostAdminStopsTheNextCheck: without that role the lists of boxd hide secrets, so no answer from
+// before counts.
+func TestALostAdminStopsTheNextCheck(t *testing.T) {
+	for name, fail := range map[string]func(t *testing.T, c *cluster, a *Adapter){
+		"after a failed look at the orgs": func(t *testing.T, c *cluster, a *Adapter) {
+			c.over["ListOrgs"] = func(request) *answer { return c.refuse(7, "", "") }
+			if _, err := a.Preflight(t.Context()); err == nil {
+				t.Error("no answer was good enough")
+			}
+			delete(c.over, "ListOrgs")
+		},
+		"after the org went away": func(t *testing.T, c *cluster, a *Adapter) {
+			c.over["ListOrgs"] = func(request) *answer { return c.good("ListOrgsResponse", node{}) }
+			if _, err := a.Preflight(t.Context()); err == nil {
+				t.Error("no org was good enough")
+			}
+			delete(c.over, "ListOrgs")
+		},
+		"after a failed check of the secrets": func(t *testing.T, c *cluster, a *Adapter) {
+			good := c.vars
+			c.vars = map[string][]node{}
+			if _, err := a.Create(t.Context(), specOf(sign(t, time.Hour))); err == nil {
+				t.Error("no secret was good enough")
+			}
+			c.vars = good
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := agentCluster(t)
+			c.guests = true
+			a := c.adapter(agentConfig)
+			if _, err := a.Preflight(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			_, ref := booted(t, a)
+			a.Inspect(t.Context(), ref)
+			if _, err := a.Exec(t.Context(), ref, command(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			fail(t, c, a)
+			c.member = true
+			c.forget()
+			_, err := a.Exec(t.Context(), ref, command(time.Minute))
+			if f := provider.AsFault(err); f == nil || f.Code != "not_admin" || len(c.calls("ListOrgs")) != 1 || len(c.calls("ListVars", "Exec")) != 0 {
+				t.Errorf("%v after %d looks at the orgs, %d at the variables and %d commands", err, len(c.calls("ListOrgs")), len(c.calls("ListVars")), len(c.calls("Exec")))
+			}
+		})
+	}
+	c := agentCluster(t)
+	a := c.adapter(agentConfig)
+	if _, err := a.Preflight(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c.member = true
+	if _, err := a.Create(t.Context(), specOf(sign(t, time.Hour))); provider.AsFault(err) == nil || provider.AsFault(err).Code != "not_admin" || len(c.calls("CreateVm")) != 0 {
+		t.Errorf("a create after the change: %v", err)
+	}
+}
+
 // TestEachMachineIsCheckedOnce: a check has four requests, so the polls of fifty jobs can't have one
 // each. A new machine still gets its own.
 func TestEachMachineIsCheckedOnce(t *testing.T) {
@@ -305,19 +380,104 @@ func TestEachMachineIsCheckedOnce(t *testing.T) {
 	}
 }
 
-// TestALateApprovalIsNone: a check that began before another one failed saw an older org.
+// TestALateApprovalIsNone: a check that began before another one failed saw an older org. Each late one
+// gets its last good answer only after that failure, next to more checks that fail.
 func TestALateApprovalIsNone(t *testing.T) {
-	var p approvals
-	round := p.now()
-	p.clear()
-	p.add(round, "vm_1")
-	if p.holds("vm_1") {
-		t.Error("the older answer counts")
+	const many = 8
+	c := agentCluster(t)
+	a := c.adapter(agentConfig)
+	if _, err := a.Preflight(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	p.add(p.now(), "vm_1")
-	p.add(p.now(), "")
-	if !p.holds("vm_1") || p.holds("") || p.holds("vm_2") {
-		t.Errorf("%+v", p.refs)
+	var refs [many]provider.Ref
+	for i := range refs {
+		_, refs[i] = booted(t, a)
+	}
+	c.forget()
+	arrived, release := make(chan struct{}), make(chan struct{})
+	last := c.good("VarListReply", node{"vars": c.vars[ofOrg]})
+	c.over["ListVars"] = func(r request) *answer {
+		if r.in["org"] != nil || r.in["kind"] != "secret" {
+			return nil
+		}
+		arrived <- struct{}{}
+		<-release
+		return last
+	}
+	late, failed := make(chan error, 2*many), make(chan error, many)
+	create := func(s provider.Spec, out chan<- error) {
+		_, err := a.Create(t.Context(), s)
+		out <- err
+	}
+	for _, ref := range refs {
+		go create(specOf(sign(t, time.Hour)), late)
+		go func() {
+			_, err := a.Exec(t.Context(), ref, command(time.Minute))
+			late <- err
+		}()
+	}
+	for range 2 * many {
+		<-arrived
+	}
+	good := c.vars
+	c.vars = map[string][]node{ofOrg: {with(modelSecret(), "replace_in", []string{"headers", "body"}), gitSecret()}}
+	refused := func(what string, err error, code string) {
+		t.Helper()
+		if f := provider.AsFault(err); f == nil || f.Code != code || f.Effect != provider.EffectRejected || f.Outage() {
+			t.Errorf("%s: %+v, want %s", what, f, code)
+		}
+	}
+	create(specOf(sign(t, time.Hour)), failed)
+	refused("the check that fails", <-failed, "secret_replace_in")
+	for range many {
+		go create(specOf(sign(t, time.Hour)), failed)
+	}
+	close(release)
+	for range 2 * many {
+		refused("a late one", <-late, "approval_revoked")
+	}
+	for range many {
+		refused("one more that fails", <-failed, "secret_replace_in")
+	}
+	if sent := c.calls("CreateVm", "Exec"); len(sent) != 0 {
+		t.Errorf("sent %d calls", len(sent))
+	}
+	for _, ref := range refs {
+		if a.approved(ref.ID) {
+			t.Errorf("%s is approved", ref.ID)
+		}
+	}
+	c.vars = good
+	delete(c.over, "ListVars")
+	if _, err := a.Create(t.Context(), specOf(sign(t, time.Hour))); err != nil {
+		t.Errorf("after the repair: %v", err)
+	}
+}
+
+// TestAGoodPreflightStopsNoCheck: the gate asks again while jobs run.
+func TestAGoodPreflightStopsNoCheck(t *testing.T) {
+	c := agentCluster(t)
+	a := c.adapter(agentConfig)
+	arrived, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	var asked atomic.Bool
+	c.over["ListVars"] = func(request) *answer {
+		if !asked.Swap(true) {
+			close(arrived)
+			<-release
+		}
+		return nil
+	}
+	go func() {
+		_, err := a.Create(t.Context(), specOf(sign(t, time.Hour)))
+		done <- err
+	}()
+	<-arrived
+	if _, err := a.Preflight(t.Context()); err != nil {
+		t.Error(err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Error(err)
 	}
 }
 

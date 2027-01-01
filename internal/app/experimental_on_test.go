@@ -4,15 +4,18 @@ package app
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -420,6 +423,7 @@ type agentBoxd struct {
 	*smallBoxd
 	places []string // that the secret is replaced in
 	key    string
+	login  string // the variable that has key
 	guests map[string]*providertest.ShellGuest
 	wrote  int
 }
@@ -498,7 +502,7 @@ func (b *agentBoxd) say(ctx context.Context, call string, frames []map[uint64][]
 		}
 		b.rows[id] = row + protoText(35, text(15)) + protoText(36, text(15)) + protoNumber(41, 1)
 		g := providertest.NewShellGuest(b.t)
-		g.Alias, g.Shell, g.Env = "/home/boxd/burst", []string{"/bin/sh", "-c"}, []string{"ANTHROPIC_API_KEY=" + b.key}
+		g.Alias, g.Shell, g.Env = "/home/boxd/burst", []string{"/bin/sh", "-c"}, []string{b.login + "=" + b.key}
 		b.guests[id] = g
 		return protoFrame(0, protoText(1, id)+protoText(2, text(1)))
 	case "Exec":
@@ -533,7 +537,7 @@ func agentHost(t *testing.T, key, options string) (*agentBoxd, *host, func(args 
 		t.Fatal(err)
 	}
 	h.edit(func(c map[string]any) { object(t, c, "profiles", "boxd")["options"] = json.RawMessage(options) })
-	cloud := &agentBoxd{smallBoxd: &smallBoxd{t: t, host: "boxd.sh:9443", rows: map[string]string{}}, places: []string{"headers"}, key: key, guests: map[string]*providertest.ShellGuest{}}
+	cloud := &agentBoxd{smallBoxd: &smallBoxd{t: t, host: "boxd.sh:9443", rows: map[string]string{}}, places: []string{"headers"}, key: key, login: "ANTHROPIC_API_KEY", guests: map[string]*providertest.ShellGuest{}}
 	return cloud, h, func(args ...string) (int, string) {
 		var out, errs output
 		env := h.env(args, &out, &errs)
@@ -549,6 +553,7 @@ func TestBoxdAgentEndToEnd(t *testing.T) {
 	t.Parallel()
 	for name, tt := range map[string]struct {
 		key, job string
+		login    string
 		places   []string
 		code     int
 		creates  int
@@ -560,6 +565,7 @@ func TestBoxdAgentEndToEnd(t *testing.T) {
 		"a job that writes it down":        {key: proxyKey, job: `echo "$ANTHROPIC_API_KEY" >> a.txt`, code: engine.ExitJobFailed, creates: 1, uploads: true, verdict: patch.Reject},
 		"a raw key in the sandbox":         {key: "sk-ant-" + "api03-aB3xaB3xaB3x", job: "true", code: engine.ExitInfra, creates: 1, says: "raw_agent_secret"},
 		"no placeholder in the sandbox":    {key: "", job: "true", code: engine.ExitInfra, creates: 1, says: "agent_auth_missing"},
+		"another secret in the sandbox":    {key: proxyKey, login: "OTHER_KEY", job: "true", code: engine.ExitInfra, creates: 1, says: "agent_auth_missing"},
 		"a secret that is replaced in all": {key: proxyKey, job: "true", places: []string{"headers", "body"}, code: engine.ExitInfra, says: "secret_replace_in"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -568,6 +574,7 @@ func TestBoxdAgentEndToEnd(t *testing.T) {
 			if tt.places != nil {
 				cloud.places = tt.places
 			}
+			cloud.login = cmp.Or(tt.login, cloud.login)
 			code, text := run("run", "--repo", h.repo, "--profile", "boxd", "--size", "s", "--", "sh", "-c", tt.job)
 			if code != tt.code || cloud.count("CreateVm") != tt.creates || len(cloud.rows) != 0 || (cloud.wrote > 0) != tt.uploads || !strings.Contains(text, tt.says) || strings.Contains(text, "sk-ant-api03") {
 				t.Fatalf("exit %d, %d creates, %d uploads, %d machines left\n%s", code, cloud.count("CreateVm"), cloud.wrote, len(cloud.rows), text)
@@ -603,11 +610,54 @@ func TestBoxdAgentConfig(t *testing.T) {
 		`{"egress":[],"allow_host_bound_secrets":["ANTHROPIC_API_KEY"]}`:                                        "needs egress",
 		`{"egress":["api.anthropic.com"],"allow_host_bound_secrets":["ANTHROPIC_API_KEY","ANTHROPIC_API_KEY"]}`: "twice",
 		`{"egress":["api.anthropic.com"],"allow_host_bound_secrets":["LD_PRELOAD"]}`:                            "entry 1 is no name",
+		`{"egress":["api.anthropic.com"],"allow_host_bound_secrets":["model_KEY"]}`:                             "entry 1 is no name",
 		`{"egress":["api.anthropic.com"],"allow_host_bound_secrets":[""]}`:                                      "entry 1 is no name",
 	} {
 		h.edit(func(c map[string]any) { object(t, c, "profiles", "boxd")["options"] = json.RawMessage(options) })
 		if code, text := run("run", "--repo", h.repo, "--profile", "boxd", "--", "true"); code != 4 || !strings.Contains(text, why) || len(cloud.calls) != 0 {
 			t.Errorf("%s: exit %d, sent %v\n%s", options, code, cloud.calls, text)
+		}
+	}
+}
+
+// TestTheBoxdGuideGivesAGoodConfig puts the JSON of the guide into a fresh config, step by step.
+func TestTheBoxdGuideGivesAGoodConfig(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "providers", "boxd.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	guide, _, _ := strings.Cut(string(raw), "\n## Use your own cluster\n")
+	fences := regexp.MustCompile("(?s)```json\n(.*?)```").FindAllStringSubmatch(guide, -1)
+	if len(fences) != 2 {
+		t.Fatalf("%d configs in the guide", len(fences))
+	}
+	h := newHost(t)
+	for i, want := range [][]string{{"boxd"}, {"boxd", "boxd-claude"}} {
+		part := map[string]any{}
+		if err := json.Unmarshal([]byte("{"+fences[i][1]+"}"), &part); err != nil {
+			t.Fatal(err)
+		}
+		h.edit(func(c map[string]any) { maps.Copy(c, part) })
+		c, err := loadConfig(h.path("config.json"), runsJobs)
+		if err != nil {
+			t.Fatalf("step %d: %v", i+1, err)
+		}
+		for _, a := range c.Accounts {
+			os.WriteFile(h.path(filepath.FromSlash(a.KeyFile)), []byte(boxdKey+"\n"), 0o600)
+		}
+		keys, _, _, err := c.loadSecrets()
+		if err != nil {
+			t.Fatalf("step %d: %v", i+1, err)
+		}
+		profiles, err := c.profiles(keys, provider.SizeSmall, "burst/test", buildProvider)
+		if err != nil || !slices.Equal(c.Order, want) || len(profiles) != len(want) {
+			t.Fatalf("step %d: %d profiles, order %v, %v", i+1, len(profiles), c.Order, err)
+		}
+		for j, p := range profiles {
+			if got := p.Provider.Traits().Secrets; (len(got) > 0) != (want[j] == "boxd-claude") {
+				t.Errorf("step %d: %s has the secrets %q", i+1, p.Name, got)
+			}
 		}
 	}
 }

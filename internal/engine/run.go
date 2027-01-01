@@ -466,7 +466,7 @@ func (r *run) prepare(ctx context.Context, t Task) error {
 	minFree := max(r.src.Manifest.Bytes*8, 512<<20) >> 10
 	probe, err := r.guest.Probe(ctx, guest.ProbeOptions{User: r.p.GuestUser, Tools: r.p.Tools, WaitDocker: r.p.WaitDocker, MinFreeKiB: minFree})
 	if posture := r.held.Lease().Posture; err == nil && posture != provider.PostureStrict {
-		err = r.guest.AgentScan(ctx, posture)
+		err = r.guest.AgentScan(ctx, posture, r.p.Provider.Traits().Secrets)
 	}
 	if err != nil {
 		if k := provider.AsFault(err).Kind; k == provider.FaultConfig || k == provider.FaultIsolation {
