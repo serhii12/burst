@@ -42,7 +42,13 @@ type choice struct {
 
 func (c *choice) String() string { return c.id }
 
-func (c *choice) Set(text string) error { *c = choice{text, true}; return nil }
+func (c *choice) Set(text string) error {
+	if c.set {
+		return errors.New("name the wave once")
+	}
+	*c = choice{text, true}
+	return nil
+}
 
 func (a *app) watch(ctx context.Context, args []string) (int, error) {
 	every := span(time.Second)

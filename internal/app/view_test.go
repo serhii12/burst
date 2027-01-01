@@ -244,6 +244,40 @@ func TestAnEmptyWaveIsNotTheNewestOne(t *testing.T) {
 	}
 }
 
+func TestTheWaveIsNamedOnlyOnce(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	id, _, _ := h.liveWave("a")
+	other := "w" + provider.NewLeaseID()[1:]
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	tries := func(want string, args ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if code, out, errs := h.runCtx(ctx, nil, args...); code != 4 || out != "" || !strings.Contains(errs, want) {
+			t.Errorf("%q: %d %s%s", args, code, out, errs)
+		}
+	}
+	all := func() {
+		t.Helper()
+		for _, cmd := range [][]string{{"watch"}, {"ui"}, {"ui", "--addr", taken.Addr().String()}} { // a bind to the taken port ends with 2
+			tries("--wave has a bad value", append(cmd, "--wave", other, "--wave", id)...)
+			tries("--wave has a bad value", append(cmd, "--wave=", "--wave", id)...)
+			tries("--wave has a bad value", append(cmd, "--wave", id, "--wave=")...)
+		}
+		tries("a flag is wrong", "watch", "--wave", id, "x", "--wave", id)
+		tries("argument 3 is no flag", "watch", "--wave", id, "--nope")
+		tries("--interval has a bad value", "watch", "--wave", id, "--interval", "x")
+	}
+	all()
+	os.WriteFile(h.path("config.json"), []byte("{"), 0o600)
+	all()
+}
+
 func TestWatchReadsALargeWaveBeforeItJudges(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")

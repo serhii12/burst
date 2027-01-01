@@ -184,15 +184,28 @@ func TestTheNewestWaveIsTheOnePublishedLast(t *testing.T) {
 	if got := order(); !slices.Equal(got[:3], append(twins, first)) {
 		t.Errorf("%v, want %v and then %s", got, twins, first)
 	}
+	touched := now.Add(2 * time.Hour)
+	if err := os.Chtimes(filepath.Join(s.WaveDir(twins[1]), "lock"), touched, touched); err != nil {
+		t.Fatal(err)
+	}
+	if got := order(); !slices.Equal(got[:3], append(twins, first)) {
+		t.Errorf("after a touch of the lock of %s: %v, want %v and then %s", twins[1], got, twins, first)
+	}
 }
 
 func TestTheOrderOfWavesIsStrict(t *testing.T) {
 	now := time.Now()
 	waves := []Wave{{ID: "a"}, {ID: "b"}, {ID: "b", Born: now}, {ID: "a", Created: now}, {ID: "a", Published: true}, {ID: "b", Published: true, Created: now}}
+	waves = append(waves, Wave{ID: "c", Published: true, Created: now, Born: now}, Wave{ID: "d", Published: true, Created: now, Born: now.Add(-time.Hour)})
 	for i, a := range waves {
 		for j, b := range waves {
 			if c := newestFirst(a, b); (c == 0) != (i == j) || c != -newestFirst(b, a) {
 				t.Errorf("%+v and %+v gave %d", a, b, c)
+			}
+			for _, c := range waves {
+				if newestFirst(a, b) < 0 && newestFirst(b, c) < 0 && newestFirst(a, c) >= 0 {
+					t.Errorf("%+v, %+v and %+v have no order", a, b, c)
+				}
 			}
 		}
 	}

@@ -215,7 +215,11 @@ func newestFirst(a, b Wave) int {
 		}
 		return 1
 	}
-	return cmp.Or(b.Created.Compare(a.Created), b.Born.Compare(a.Born), strings.Compare(a.ID, b.ID))
+	born := 0
+	if !a.Published {
+		born = b.Born.Compare(a.Born)
+	}
+	return cmp.Or(b.Created.Compare(a.Created), born, strings.Compare(a.ID, b.ID))
 }
 
 // OpenLog opens only a plain private file. A link or a pipe in its place could show another file or

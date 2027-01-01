@@ -186,6 +186,11 @@ func parse(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 // The text never quotes what was typed, because that can be a secret. It tells only the place.
 func refusal(f *flag.FlagSet, args []string, from int) error {
 	what := "a flag is wrong"
+	f.Visit(func(given *flag.Flag) {
+		if wave, ok := given.Value.(*choice); ok {
+			*wave = choice{} // the loop below sets each flag again
+		}
+	})
 	for i := 0; i < len(args); i++ {
 		name, value, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(args[i], "-"), "-"), "=")
 		known := f.Lookup(name)
