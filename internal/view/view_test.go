@@ -572,6 +572,69 @@ func TestAReplacedLogStartsAgain(t *testing.T) {
 	}
 }
 
+// TestOpenSessionsStandNextToTheWave: they are no rows, and each look takes them as they are now.
+func TestOpenSessionsStandNextToTheWave(t *testing.T) {
+	st := newStage(t, "a")
+	session := func(name string, change func(*lease.Lease)) lease.Lease {
+		return st.put(-1, lease.Ready, func(l *lease.Lease) {
+			l.Version, l.Kind, l.Wave, l.Name, l.WorkDir, l.OpenedAt = 2, lease.KindSession, "", name, "/w", l.Created
+			if change != nil {
+				change(l)
+			}
+		})
+	}
+	dev := session("dev", nil)
+	session("new "+hidden, func(l *lease.Lease) { l.OpenedAt, l.Expires = time.Time{}, l.Expires.Add(time.Minute) })
+	session("gone", func(l *lease.Lease) {
+		l.Phase, l.Cleanup, l.Evidence = lease.Deleted, lease.CleanupConfirmed, lease.EvidenceProvider
+	})
+	long := session("long", func(l *lease.Lease) { l.Expires = l.Expires.Add(20 * time.Hour) })
+	past := time.Now().Add(-3 * time.Hour) // it was there before the wave
+	if err := os.Chtimes(st.store.Path(long.ID), past, past); err != nil {
+		t.Fatal(err)
+	}
+	r := NewReader(st.store, scrub)
+	shown := func(at time.Time) string {
+		t.Helper()
+		s := look(t, r, st.wave, at)
+		if s.Total != 1 || s.Pending != 0 || s.Damaged+s.Unreadable != 0 {
+			t.Errorf("a session is in the wave: %+v", s)
+		}
+		var out []string
+		for _, x := range s.Sessions {
+			out = append(out, x.Name+" "+x.State)
+		}
+		return strings.Join(out, ", ")
+	}
+	now := time.Now()
+	if got := shown(now); got != "dev open, [redacted] preparing, long open" {
+		t.Errorf("%s", got)
+	}
+	if got := shown(now.Add(40 * time.Minute)); got != "dev overdue, [redacted] overdue, long open" {
+		t.Errorf("%s", got)
+	}
+	s := look(t, r, st.wave, now)
+	for name, text := range map[string]string{"the table": Table(s, now), "the screen": string(Frame(s, now))} {
+		if !strings.Contains(text, dev.ID) || !strings.Contains(text, "burst down LEASE") || !strings.Contains(text, "20h") {
+			t.Errorf("%s: %q", name, text)
+		}
+	}
+	dev.Phase, dev.Updated = lease.Deleting, dev.Updated.Add(time.Second)
+	st.write(dev)
+	if got := shown(now); !strings.HasPrefix(got, "dev deleting, ") {
+		t.Errorf("%s", got)
+	}
+	if err := os.RemoveAll(st.store.Path(dev.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if got := shown(now); got != "[redacted] preparing, long open" {
+		t.Errorf("%s", got)
+	}
+	if text := Table(Snapshot{}, now); strings.Contains(text, "session") {
+		t.Errorf("without a session: %q", text)
+	}
+}
+
 func BenchmarkSnapshot(b *testing.B) {
 	for _, old := range []int{0, 10_000} {
 		b.Run(fmt.Sprintf("old=%d", old), func(b *testing.B) {

@@ -334,6 +334,15 @@ func null(s string) any {
 
 func stamp(t time.Time) string { return t.Format(time.RFC3339) }
 
+// ends is when a cloud stops a sandbox by itself, or "" if the request didn't ask for that.
+func (vm *simVM) ends(field string) string {
+	secs, _ := vm.body[field].(float64)
+	if secs == 0 {
+		return ""
+	}
+	return stamp(vm.born.Add(time.Duration(secs) * time.Second))
+}
+
 func NewHeaven(t testing.TB) *Cloud {
 	c := newCloud(t, "heaven", "", true)
 	mux := http.NewServeMux()
@@ -355,7 +364,7 @@ func NewHeaven(t testing.TB) *Cloud {
 		if state != "failed" && up {
 			started = stamp(vm.born)
 		}
-		return node{"sandbox": vm.id, "run": "run-" + vm.id, "state": state, "labels": vm.labels, "created_at": stamp(vm.born), "started_at": null(started), "stop_at": nil, "reason": reason, "size": "small", "name": vm.body["name"]}
+		return node{"sandbox": vm.id, "run": "run-" + vm.id, "state": state, "labels": vm.labels, "created_at": stamp(vm.born), "started_at": null(started), "stop_at": null(vm.ends("stop_after_seconds")), "reason": reason, "size": "small", "name": vm.body["name"]}
 	}
 	c.Actions = []string{"create", "idle", "pause", "status", "exec", "result", "files", "delete", "fork"}
 	mux.HandleFunc("GET /v2/project", func(w http.ResponseWriter, r *http.Request) {

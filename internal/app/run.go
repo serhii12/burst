@@ -221,7 +221,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 			return 0, err
 		}
 	}
-	src, unlock, err := a.export(ctx, repo, j, rd)
+	src, unlock, err := a.export(ctx, "w"+provider.NewLeaseID()[1:], repo, j, rd)
 	if err != nil {
 		if ctx.Err() != nil {
 			return engine.ExitInterrupted, err
@@ -248,12 +248,15 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	if err != nil {
 		return 0, refuse(codeConfig, "burst doctor", err)
 	}
-	debt := false
+	debt, occupied := false, false
 	for _, r := range results {
-		debt = debt || r.Debt()
+		debt, occupied = debt || r.Debt(), occupied || r.Occupied()
 		if !a.json {
 			a.tell(r, nil)
 		}
+	}
+	if occupied && !a.json {
+		a.errorf("open sessions use the slots. Look at them with: burst ls")
 	}
 	return a.summary(ctx, src.Wave, debt, engine.ExitCode(results, ctx.Err() != nil), nil), nil
 }
@@ -390,6 +393,15 @@ func checkTask(t engine.Task, ttl time.Duration) error {
 	return nil
 }
 
+func personalLogin(value string) (prefix string) {
+	for _, p := range []string{"sk-ant-oat", "sk-ant-ort", "sk-ant-sid", "gho_", "ghu_", "ghr_", "iboa_", "iba_", "ibssh_", "hcli_"} {
+		if strings.Contains(value, p) {
+			return p
+		}
+	}
+	return ""
+}
+
 // A key made for the job is fine. A provider key of this machine or a personal login token is not.
 func (a *app) envFile(ctx context.Context, name string, keys secrets) ([]guest.EnvVar, error) {
 	if err := a.allowed(ctx, "--env-file", name); err != nil {
@@ -417,10 +429,8 @@ func (a *app) envFile(ctx context.Context, name string, keys secrets) ([]guest.E
 				return nil, fmt.Errorf("%s: %s holds a provider key of this machine", name, v.Key)
 			}
 		}
-		for _, p := range []string{"sk-ant-oat", "sk-ant-ort", "sk-ant-sid", "gho_", "ghu_", "ghr_", "iboa_", "iba_", "ibssh_", "hcli_"} {
-			if strings.Contains(v.Value, p) {
-				return nil, fmt.Errorf("%s: %s looks like a personal login (%s...), make a key for this job", name, v.Key, p)
-			}
+		if p := personalLogin(v.Value); p != "" {
+			return nil, fmt.Errorf("%s: %s looks like a personal login (%s...), make a key for this job", name, v.Key, p)
 		}
 	}
 	return env, nil
@@ -454,8 +464,7 @@ func (a *app) repo(ctx context.Context, dir string) (string, error) {
 	return abs, nil
 }
 
-func (a *app) export(ctx context.Context, repo string, j jobFlags, rd ready) (engine.Source, func(), error) {
-	wave := "w" + provider.NewLeaseID()[1:]
+func (a *app) export(ctx context.Context, wave, repo string, j jobFlags, rd ready) (engine.Source, func(), error) {
 	lock, err := rd.store.NewWave(ctx, wave)
 	if err != nil {
 		return engine.Source{}, nil, err
@@ -509,11 +518,11 @@ func (a *app) summary(ctx context.Context, wave string, debt bool, code int, aft
 
 func describe(l lease.Lease) string {
 	var b strings.Builder
-	name := l.Name
-	if name == "" {
-		name = "job"
+	usual, outcome := "job", string(l.Outcome)
+	if l.Kind == lease.KindSession {
+		usual, outcome = "session", cmp.Or(outcome, phaseOf(l))
 	}
-	fmt.Fprintf(&b, "%s: %s", name, l.Outcome)
+	fmt.Fprintf(&b, "%s: %s", cmp.Or(l.Name, usual), outcome)
 	if l.Exit != nil && *l.Exit != 0 {
 		fmt.Fprintf(&b, " (exit %d)", *l.Exit)
 	}

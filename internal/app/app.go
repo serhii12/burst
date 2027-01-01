@@ -67,6 +67,10 @@ const usage = `burst runs jobs in throwaway cloud sandboxes and always cleans up
   burst cancel  LEASE | --wave ID | --all  stop jobs
   burst collect LEASE [--wait] [--out DIR] finish a job whose process died
   burst apply   LEASE [--check] [--force]  put a reviewed patch into your tree
+  burst up      --profile NAME [--name N] [--ttl 4h] [--upload] [--hook NAME]
+                                           open a sandbox that stays until its ttl
+  burst ls      [--all]                    the open sessions, from this machine only
+  burst down    LEASE | NAME | --all       end a session and delete its sandbox
   burst reap    [--stateless] [--dry-run]  delete what is expired or orphaned
   burst doctor  [--reaper]                 check this machine and every account
   burst init                               make the config and the reap key
@@ -125,7 +129,7 @@ func Main(ctx context.Context, env Env) int {
 	commands := map[string]func(context.Context, []string) (int, error){
 		"run": a.run, "wave": a.wave, "status": a.status, "cancel": a.cancel, "collect": a.collect, "apply": a.apply,
 		"reap": a.reap, "doctor": a.doctor, "init": a.init, "prune": a.prune, "print": a.print, "version": a.version, "upgrade": a.upgrade, "demo": a.demo,
-		"watch": a.watch, "ui": a.ui,
+		"watch": a.watch, "ui": a.ui, "up": a.up, "ls": a.ls, "down": a.down,
 	}
 	cmd, ok := commands[name]
 	if !ok {

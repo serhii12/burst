@@ -349,9 +349,13 @@ func samples(t *testing.T) []sample {
 			resultOf(lease.Lease{Outcome: lease.OutcomeInfraFailed})),
 		sampleOf(t, "DoneRecord", doneLine{Event: "done", Wave: wave, Exit: engine.ExitDebt, Next: "burst reap"}, doneLine{Event: "done", Wave: wave}),
 		sampleOf(t, "StatusRecord",
-			statusLine{Event: "status", Lease: id, Wave: wave, Task: "lint", Pool: "p0123456789abcdef", Account: account, Profile: "fast", Posture: provider.PostureAgentLogin, Phase: lease.Deleting, Attempt: 2, Created: at, Updated: at, Expires: later,
+			statusLine{Event: "status", Lease: id, Wave: wave, Task: "lint", Pool: "p0123456789abcdef", Account: account, Profile: "fast", Kind: lease.KindSession, Posture: provider.PostureAgentLogin, Phase: lease.Deleting, Attempt: 2, Created: at, Updated: at, Expires: later, OpenedAt: at,
 				RemoteID: remote, Repo: "/work/repo", Outcome: lease.OutcomeOK, Exit: &exit, Cleanup: lease.CleanupRemoving, Evidence: lease.EvidenceProvider, Detail: "slow", Patch: sum, PatchBytes: 9007199254740993, Verdict: patch.Clean, Report: "report", Skipped: []string{"big.bin"}, Debt: true},
 			statusOf(lease.Lease{ID: id, Pool: "p0123456789abcdef", Account: account, Profile: "fast", Phase: lease.Reserved, Created: at, Updated: at, Expires: later, Cleanup: lease.CleanupNone})),
+		sampleOf(t, "SessionRecord",
+			sessionLine{Event: "session", Lease: id, Name: "dev", Pool: "p0123456789abcdef", Account: account, Profile: "fast", Posture: provider.PostureAgentLogin, Phase: lease.Ready, Created: at, Updated: at, Expires: later, OpenedAt: at,
+				RemoteID: remote, Cleanup: lease.CleanupPending, Evidence: lease.EvidenceProvider, Managed: true, Debt: true, Next: "burst down " + id},
+			sessionOf(lease.Lease{ID: id, Pool: "p0123456789abcdef", Account: account, Profile: "fast", Phase: lease.Abandoned, Created: at, Updated: at, Expires: later, Cleanup: lease.CleanupConfirmed}, at)),
 		sampleOf(t, "VerdictRecord",
 			patch.Verdict{Version: 1, SHA256: sum, Bytes: 321, PolicyHash: "h1", Level: patch.Reject,
 				Files:    []patch.File{{Path: ".github/workflows/w.yml", Status: "A", Old: "000000", Mode: "100644", Size: 2}},
@@ -497,6 +501,8 @@ func TestSchemaRefuses(t *testing.T) {
 		"below the minimum":        {"ReapReportRecord", `"seen":7`, `"seen":-1`},
 		"null for a list":          {"VerdictRecord", `"findings":[`, `"findings":null,"x":[`},
 		"no time":                  {"EventRecord", `"time":"2026-12-31T`, `"time":"yesterday `},
+		"another kind of lease":    {"StatusRecord", `"kind":"session"`, `"kind":"daemon"`},
+		"a session without an end": {"SessionRecord", `"expires":`, `"expired":`},
 		"the same field twice":     {"DoneRecord", `"exit":3`, `"exit":3,"exit":3`},
 		"a letter after it":        {"DoneRecord", `"next":"burst reap"}`, `"next":"burst reap"}x`},
 		"an object after it":       {"DoneRecord", `"next":"burst reap"}`, `"next":"burst reap"}{}`},
@@ -708,6 +714,9 @@ func (h *host) checkWire(args []string, code int, out string) {
 		if name == "ErrorRecord" {
 			order = order[:len(order)-1] + "X"
 		}
+		if name == "SessionRecord" {
+			order = order[:len(order)-1] + "U"
+		}
 		last.Event, last.Exit = "", nil
 		json.Unmarshal([]byte(text), &last)
 		if name == "ErrorRecord" && (last.Exit == nil || *last.Exit != code) {
@@ -717,6 +726,7 @@ func (h *host) checkWire(args []string, code int, out string) {
 	grammar, known := map[string]string{
 		"run": `^E*R*(X?D|X)$`, "wave": `^[ER]*(X?D|X)$`, "collect": `^E*R*(X?D|X)$`, "status": `^S*X?$`, "apply": `^V?X?$`,
 		"reap": `^P?X?$`, "doctor": `^C*X?$`, "cancel": `^X?$`, "prune": `^X?$`, "init": `^X?$`,
+		"up": `^(U|U?X)$`, "ls": `^U*X?$`, "down": `^U*X?$`,
 		"demo": `^(D{4}|X)$`, "version": `^[VX]$`, "upgrade": `^[VX]$`,
 	}[args[0]]
 	if !known {
@@ -1032,7 +1042,7 @@ func TestJSONRefusals(t *testing.T) {
 	}
 	h.policy = filepath.Join(h.home, "policy.json")
 	os.WriteFile(h.policy, []byte("{"), 0o644)
-	for _, cmd := range []string{"run", "wave", "status", "cancel", "collect", "apply", "reap", "doctor", "init", "prune"} {
+	for _, cmd := range []string{"run", "wave", "status", "cancel", "collect", "apply", "reap", "doctor", "init", "prune", "up", "ls", "down"} {
 		if code, out, _ := h.run(cmd, "--json"); code != 4 || lastError(out).Code != codePolicyDenied {
 			t.Errorf("%s behind a broken policy: %d %s", cmd, code, out)
 		}

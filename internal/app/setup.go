@@ -274,7 +274,7 @@ func (a *app) doctor(ctx context.Context, args []string) (int, error) {
 	}
 	v.clocks(ctx, rd)
 	v.reaper(rd.store, u)
-	v.leases(rd.store)
+	v.leases(ctx, rd.store)
 	if v.bad {
 		return engine.ExitJobFailed, nil
 	}
@@ -413,13 +413,21 @@ func (v *visit) reaper(s *lease.Store, u use) {
 	}
 }
 
-func (v *visit) leases(s *lease.Store) {
+func (v *visit) leases(ctx context.Context, s *lease.Store) {
 	leases, err := s.List()
-	open := 0
+	open, unfinished := 0, 0
 	for _, l := range leases {
 		if l.Debt() && time.Now().After(l.Expires) {
 			open++
+		} else if l.Debt() && l.Kind == lease.KindSession && l.OpenedAt.IsZero() {
+			if h, free, err := s.TryAcquire(l.ID); err == nil && free {
+				unfinished++
+				_ = h.Release(ctx)
+			}
 		}
+	}
+	if unfinished > 0 {
+		v.advise("warn", "sessions", nextReap, "%d never got ready, and their burst up is gone, run: burst reap", unfinished)
 	}
 	if err == nil && open > 0 {
 		v.advise("fail", "leases", nextReap, "%d are past their expiry and not confirmed deleted, run: burst reap", open)

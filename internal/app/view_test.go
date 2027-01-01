@@ -442,8 +442,8 @@ func TestUIShowsNoSecret(t *testing.T) {
 func TestInterruptNotice(t *testing.T) {
 	const deletes = "sandboxes are being deleted"
 	for args, want := range map[string]string{
-		"watch": "the wave goes on", "ui --wave x": "the wave goes on", "status": "stopping", "doctor": "stopping", "print cron": "stopping", "version": "stopping",
-		"": deletes, "run": deletes, "wave --jobs watch": deletes, "collect x": deletes, "reap": deletes, "--json watch": deletes, "frobnicate": deletes,
+		"watch": "the wave goes on", "ui --wave x": "the wave goes on", "status": "stopping", "doctor": "stopping", "print cron": "stopping", "version": "stopping", "ls": "stopping", "ls --all": "stopping",
+		"": deletes, "run": deletes, "wave --jobs watch": deletes, "collect x": deletes, "reap": deletes, "up --profile ls": deletes, "down --all": deletes, "--json watch": deletes, "frobnicate": deletes,
 	} {
 		got := InterruptNotice(strings.Fields(args))
 		if !strings.Contains(got, want) || want != deletes && strings.Contains(got, "sandbox") || !strings.HasPrefix(got, "burst: ") || strings.Count(got, "\n") != 1 || !strings.HasSuffix(got, "\n") {

@@ -2400,7 +2400,7 @@ func binaryGrammar(t *testing.T) cliGrammar {
 	for _, m := range regexp.MustCompile(`(?m)^  burst (\w+)`).FindAllStringSubmatch(help, -1) {
 		g.commands[m[1]] = map[string]bool{}
 	}
-	if len(g.commands) != 16 {
+	if len(g.commands) != 19 {
 		t.Fatalf("%d commands in the help", len(g.commands))
 	}
 	for name, flags := range g.commands {

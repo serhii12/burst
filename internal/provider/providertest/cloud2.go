@@ -51,7 +51,7 @@ func NewBoat(t testing.TB) *Cloud {
 				state = "provisioning"
 			}
 		}
-		out := node{"id": vm.id, "state": state, "labels": vm.labels, "createdAt": stamp(vm.born), "archiveAfter": nil, "holdsCreatorLogins": c.HoldsLogins, "health": "ok", "hydrated": false, "name": vm.body["name"]}
+		out := node{"id": vm.id, "state": state, "labels": vm.labels, "createdAt": stamp(vm.born), "archiveAfter": null(vm.ends("ttlSeconds")), "holdsCreatorLogins": c.HoldsLogins, "health": "ok", "hydrated": false, "name": vm.body["name"]}
 		if state == "degraded" {
 			out["state"], out["health"] = "ready", "degraded"
 		}
@@ -66,8 +66,7 @@ func NewBoat(t testing.TB) *Cloud {
 		out["snapshots"], out["snapshotAvailable"], out["desktopAvailable"] = !off, state == "archived" && !off, false
 		out["wipePendingUntilRestart"] = false
 		if vm.fork {
-			secs, _ := vm.body["ttlSeconds"].(float64)
-			out["archiveAfter"], out["wipePendingUntilRestart"] = stamp(vm.born.Add(time.Duration(secs)*time.Second)), c.wiping(vm, false)
+			out["wipePendingUntilRestart"] = c.wiping(vm, false)
 		}
 		return out
 	}

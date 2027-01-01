@@ -71,7 +71,9 @@ type config struct {
 	Accounts map[string]accountConfig `json:"accounts"`
 	Profiles map[string]profileConfig `json:"profiles"`
 	Order    []string                 `json:"order"`
-	Policy   struct {
+	// Hooks stay raw, so that a mistake in one stops only the burst up that names it, and no reap.
+	Hooks  map[string]json.RawMessage `json:"hooks"`
+	Policy struct {
 		RequireNativeDelete bool `json:"require_native_delete"`
 	} `json:"policy"`
 	Source struct {
@@ -162,13 +164,14 @@ type use uint8
 const (
 	runsJobs use = iota
 	reaperOnly
+	endsSessions // also after their profile has left the config
 )
 
 // The decoder ignores the case of a field and takes the last of two, so a second "Protected_IDs" would
-// open what the first one closes. Only accounts, profiles and reap keys have names of the user.
+// open what the first one closes. Only accounts, profiles, hooks and reap keys have names of the user.
 func unambiguous(raw []byte) error {
 	return httpx.UnambiguousBut(raw, func(path []string) bool {
-		return len(path) == 1 && (path[0] == "accounts" || path[0] == "profiles") || slices.Equal(path, []string{"reap_keys", "files"})
+		return len(path) == 1 && (path[0] == "accounts" || path[0] == "profiles" || path[0] == "hooks") || slices.Equal(path, []string{"reap_keys", "files"})
 	})
 }
 
@@ -196,7 +199,7 @@ func (c config) check(u use) error {
 			errs = append(errs, fmt.Errorf(format, args...))
 		}
 	}
-	want(u == runsJobs || len(c.Accounts) > 0, "accounts: add each cloud account that this host must clean, see: burst print reaper-config")
+	want(u != reaperOnly || len(c.Accounts) > 0, "accounts: add each cloud account that this host must clean, see: burst print reaper-config")
 	want(c.Version == 1, "version must be 1")
 	want(provider.ValidPool(c.Pool), `pool must be "p" and 16 hex digits, run: burst init`)
 	want(c.ReapKeys.Files[c.ReapKeys.Active] != "", "reap_keys.active must name one of reap_keys.files")
@@ -248,7 +251,7 @@ func (c config) check(u use) error {
 			want(id != "" && !strings.ContainsFunc(id, func(r rune) bool { return r <= ' ' || r > '~' }), "account %s: protected_ids: entry %d is no sandbox ID", name, i+1)
 			want(slices.Index(a.ProtectedIDs, id) == i, "account %s: protected_ids has an ID twice", name)
 		}
-		want(used[name] || u == reaperOnly, "account %s has no profile, so nothing would clean it up", name)
+		want(used[name] || u != runsJobs, "account %s has no profile, so nothing would clean it up", name)
 		want(seen[k] == "", "accounts %s and %s are the same cloud account", name, seen[k])
 		seen[k] = name
 	}

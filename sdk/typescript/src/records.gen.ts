@@ -59,12 +59,16 @@ export interface StatusRecord {
   readonly pool: string;
   readonly account: Account;
   readonly profile: string;
+  /** Only a session has it. A job has none. */
+  readonly kind?: "session";
   readonly posture?: Posture;
   readonly phase: Phase;
   readonly attempt: number;
   readonly created: string;
   readonly updated: string;
   readonly expires: string;
+  /** When burst up handed the session to its user. Missing until then. */
+  readonly opened_at?: string;
   /** ID of the sandbox at the cloud. */
   readonly remote_id?: string;
   /** Working tree that the job started from. */
@@ -83,8 +87,37 @@ export interface StatusRecord {
   readonly report?: string;
   /** Paths that are not in the patch. */
   readonly skipped?: readonly string[];
-  /** A sandbox may still exist. */
+  /** A sandbox may still exist that nobody wants any more. An open session is none. */
   readonly debt: boolean;
+}
+
+/** One session, from up, ls and down. */
+export interface SessionRecord {
+  readonly event: "session";
+  readonly lease: string;
+  /** Name that up gave it, for down. */
+  readonly name?: string;
+  readonly pool: string;
+  readonly account: Account;
+  readonly profile: string;
+  readonly posture?: Posture;
+  readonly phase: Phase;
+  readonly created: string;
+  readonly updated: string;
+  /** When the sandbox ends at the latest. */
+  readonly expires: string;
+  /** When burst up handed the session to its user. Missing until then. */
+  readonly opened_at?: string;
+  /** ID of the sandbox at the cloud. */
+  readonly remote_id?: string;
+  readonly cleanup: Cleanup;
+  readonly evidence?: Evidence;
+  /** It is open, and its time isn't over. */
+  readonly managed: boolean;
+  /** A sandbox may still exist that nobody wants any more. */
+  readonly debt: boolean;
+  /** A burst command that ends the session. */
+  readonly next?: string;
 }
 
 /** The review of a patch, from apply. */
@@ -242,10 +275,10 @@ export interface JobInput {
 
 /** Exit code of the burst process. */
 export type ExitCode =
-  | 0 // All good, and every sandbox is gone.
+  | 0 // All good, and every sandbox is gone but the open sessions.
   | 1 // A job failed, or a patch was refused.
   | 2 // The cloud failed. Every sandbox is gone.
-  | 3 // A sandbox may still exist. Run: burst reap
+  | 3 // A sandbox may still exist. Run the command in next, or: burst reap
   | 4 // Bad usage, config or host policy. Nothing was created.
   | 130; // Interrupted. Every sandbox is gone.
 
@@ -288,6 +321,7 @@ export type WireRecord =
   | ResultRecord
   | DoneRecord
   | StatusRecord
+  | SessionRecord
   | VerdictRecord
   | ReapReportRecord
   | CheckRecord
@@ -300,7 +334,8 @@ export const FORMS = {
   "EventRecord": { "time": "string", "event": "EventKind", "lease?": "string", "task?": "string", "profile?": "string", "text?": "string" },
   "ResultRecord": { "event": ["result"], "index?": "count", "lease?": "string", "task?": "string", "profile?": "string", "posture?": "Posture", "outcome": "Outcome", "cleanup": "Cleanup", "exit?": "integer", "verdict?": "VerdictLevel", "patch?": "string", "report?": "string", "skipped?": "string[]", "detail?": "string", "next?": "string" },
   "DoneRecord": { "event": ["done"], "wave": "string", "exit": "ExitCode", "next?": "string" },
-  "StatusRecord": { "event": ["status"], "lease": "string", "wave?": "string", "task?": "string", "pool": "string", "account": "Account", "profile": "string", "posture?": "Posture", "phase": "Phase", "attempt": "count", "created": "string", "updated": "string", "expires": "string", "remote_id?": "string", "repo?": "string", "outcome": "Outcome", "exit?": "integer", "cleanup": "Cleanup", "evidence?": "Evidence", "detail?": "string", "patch?": "string", "patch_bytes?": "count", "verdict?": "VerdictLevel", "report?": "string", "skipped?": "string[]", "debt": "boolean" },
+  "StatusRecord": { "event": ["status"], "lease": "string", "wave?": "string", "task?": "string", "pool": "string", "account": "Account", "profile": "string", "kind?": ["session"], "posture?": "Posture", "phase": "Phase", "attempt": "count", "created": "string", "updated": "string", "expires": "string", "opened_at?": "string", "remote_id?": "string", "repo?": "string", "outcome": "Outcome", "exit?": "integer", "cleanup": "Cleanup", "evidence?": "Evidence", "detail?": "string", "patch?": "string", "patch_bytes?": "count", "verdict?": "VerdictLevel", "report?": "string", "skipped?": "string[]", "debt": "boolean" },
+  "SessionRecord": { "event": ["session"], "lease": "string", "name?": "string", "pool": "string", "account": "Account", "profile": "string", "posture?": "Posture", "phase": "Phase", "created": "string", "updated": "string", "expires": "string", "opened_at?": "string", "remote_id?": "string", "cleanup": "Cleanup", "evidence?": "Evidence", "managed": "boolean", "debt": "boolean", "next?": "string" },
   "VerdictRecord": { "version": "count", "sha256": "string", "bytes": "count", "policy_hash": "string", "files": "VerdictFile[]", "findings": "VerdictFinding[]", "level": "VerdictLevel" },
   "ReapReportRecord": { "time": "string", "busy?": "boolean", "accounts": "ReapAccount[]" },
   "CheckRecord": { "check": "string", "level": "CheckLevel", "detail?": "string", "next?": "string" },

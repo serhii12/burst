@@ -100,6 +100,13 @@ func (a *app) status(ctx context.Context, args []string) (int, error) {
 	return engine.ExitOK, errors.Join(w.Flush(), err)
 }
 
+func jobOnly(l lease.Lease) error {
+	if l.Kind != lease.KindSession {
+		return nil
+	}
+	return refuse(codeUsage, "burst down "+l.ID, fmt.Errorf("lease %s: %w. End it with: burst down %s", l.ID, engine.ErrSession, l.ID))
+}
+
 func (a *app) cancel(ctx context.Context, args []string) (int, error) {
 	f := a.flags("cancel")
 	wave := f.String("wave", "", "every job of this wave")
@@ -137,15 +144,29 @@ func (a *app) cancel(ctx context.Context, args []string) (int, error) {
 		a.errorf("wave %s: cancel requested", w)
 	}
 	for _, l := range leases {
-		if l.Phase.Terminal() {
+		session := l.Kind == lease.KindSession
+		if l.Phase.Terminal() || session && *all {
 			continue
+		}
+		if session && !l.OpenedAt.IsZero() {
+			return 0, jobOnly(l)
 		}
 		if err := s.RequestCancel(l.ID); err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		if h, free, err := s.TryAcquire(l.ID); err == nil && free {
+			now := h.Lease()
 			errs = append(errs, h.Release(ctx))
+			switch {
+			case session && now.Phase.Terminal():
+				continue
+			case session && !now.OpenedAt.IsZero(): // it opened just before the marker
+				return 0, jobOnly(now)
+			case session:
+				a.errorf("%s has no running process. End it with: burst down %s", l.ID, l.ID)
+				continue
+			}
 			a.errorf("%s has no running process. Finish it with: burst collect %s", l.ID, l.ID)
 			continue
 		}
@@ -180,6 +201,9 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	}
 	l, err := find(store, pos[0])
 	if err != nil {
+		return 0, err
+	}
+	if err := jobOnly(l); err != nil {
 		return 0, err
 	}
 	usual, _ := provider.ParseSize(c.Defaults.Size) // an older version didn't write the size down
@@ -280,6 +304,9 @@ func (a *app) apply(ctx context.Context, args []string) (int, error) {
 	}
 	l, err := find(s, pos[0])
 	if err != nil {
+		return 0, err
+	}
+	if err := jobOnly(l); err != nil {
 		return 0, err
 	}
 	if l.PatchSHA == "" {

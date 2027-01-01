@@ -17,6 +17,9 @@
       "$ref": "#/$defs/StatusRecord"
     },
     {
+      "$ref": "#/$defs/SessionRecord"
+    },
+    {
       "$ref": "#/$defs/VerdictRecord"
     },
     {
@@ -189,6 +192,10 @@
         "profile": {
           "type": "string"
         },
+        "kind": {
+          "const": "session",
+          "description": "Only a session has it. A job has none."
+        },
         "posture": {
           "$ref": "#/$defs/Posture"
         },
@@ -210,6 +217,11 @@
         "expires": {
           "type": "string",
           "format": "date-time"
+        },
+        "opened_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When burst up handed the session to its user. Missing until then."
         },
         "remote_id": {
           "type": "string",
@@ -259,7 +271,7 @@
         },
         "debt": {
           "type": "boolean",
-          "description": "A sandbox may still exist."
+          "description": "A sandbox may still exist that nobody wants any more. An open session is none."
         }
       },
       "required": [
@@ -275,6 +287,92 @@
         "expires",
         "outcome",
         "cleanup",
+        "debt"
+      ],
+      "additionalProperties": false
+    },
+    "SessionRecord": {
+      "description": "One session, from up, ls and down.",
+      "type": "object",
+      "properties": {
+        "event": {
+          "const": "session"
+        },
+        "lease": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "description": "Name that up gave it, for down."
+        },
+        "pool": {
+          "type": "string"
+        },
+        "account": {
+          "$ref": "#/$defs/Account"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "posture": {
+          "$ref": "#/$defs/Posture"
+        },
+        "phase": {
+          "$ref": "#/$defs/Phase"
+        },
+        "created": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expires": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When the sandbox ends at the latest."
+        },
+        "opened_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When burst up handed the session to its user. Missing until then."
+        },
+        "remote_id": {
+          "type": "string",
+          "description": "ID of the sandbox at the cloud."
+        },
+        "cleanup": {
+          "$ref": "#/$defs/Cleanup"
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "managed": {
+          "type": "boolean",
+          "description": "It is open, and its time isn't over."
+        },
+        "debt": {
+          "type": "boolean",
+          "description": "A sandbox may still exist that nobody wants any more."
+        },
+        "next": {
+          "type": "string",
+          "description": "A burst command that ends the session."
+        }
+      },
+      "required": [
+        "event",
+        "lease",
+        "pool",
+        "account",
+        "profile",
+        "phase",
+        "created",
+        "updated",
+        "expires",
+        "cleanup",
+        "managed",
         "debt"
       ],
       "additionalProperties": false
@@ -728,7 +826,7 @@
       "oneOf": [
         {
           "const": 0,
-          "description": "All good, and every sandbox is gone."
+          "description": "All good, and every sandbox is gone but the open sessions."
         },
         {
           "const": 1,
@@ -740,7 +838,7 @@
         },
         {
           "const": 3,
-          "description": "A sandbox may still exist. Run: burst reap"
+          "description": "A sandbox may still exist. Run the command in next, or: burst reap"
         },
         {
           "const": 4,

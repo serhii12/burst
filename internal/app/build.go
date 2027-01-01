@@ -255,21 +255,33 @@ func (c config) reapers(s secrets, agent string, build builder) ([]engine.Profil
 	var out []engine.Profile
 	var errs []error
 	for _, name := range slices.Sorted(maps.Keys(c.Accounts)) {
-		key, ok := s.accounts[name]
-		if !ok || covered[name] {
+		if _, ok := s.accounts[name]; !ok || covered[name] {
 			continue
 		}
-		ac := c.Accounts[name]
-		options := map[string]string{"instabox": `{"template_id":"agent-browser"}`, "agent37": `{"type":"vm","region":"us"}`}[ac.Provider]
-		if ac.Provider == "boat" && strings.HasPrefix(ac.AccountID, "team_") {
-			options = fmt.Sprintf(`{"org":%q}`, ac.AccountID)
-		}
-		p, _, err := build(part{account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: ac.pacer(), agent: agent, options: json.RawMessage(options), baseURL: ac.BaseURL, protected: ac.ProtectedIDs, reaperOnly: true})
+		p, err := c.cleaner(s, name, agent, build)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("account %s: %w", name, err))
+			errs = append(errs, err)
 			continue
 		}
-		out = append(out, engine.Profile{Name: "reap-" + name, Provider: provider.Protect(p, ac.ProtectedIDs)})
+		out = append(out, p)
 	}
 	return out, errors.Join(errs...)
+}
+
+// cleaner only lists and deletes, so it needs no profile.
+func (c config) cleaner(s secrets, name, agent string, build builder) (engine.Profile, error) {
+	key, ok := s.accounts[name]
+	if !ok {
+		return engine.Profile{}, fmt.Errorf("account %s: its key can't be read", name)
+	}
+	ac := c.Accounts[name]
+	options := map[string]string{"instabox": `{"template_id":"agent-browser"}`, "agent37": `{"type":"vm","region":"us"}`}[ac.Provider]
+	if ac.Provider == "boat" && strings.HasPrefix(ac.AccountID, "team_") {
+		options = fmt.Sprintf(`{"org":%q}`, ac.AccountID)
+	}
+	p, _, err := build(part{account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: ac.pacer(), agent: agent, options: json.RawMessage(options), baseURL: ac.BaseURL, protected: ac.ProtectedIDs, reaperOnly: true})
+	if err != nil {
+		return engine.Profile{}, fmt.Errorf("account %s: %w", name, err)
+	}
+	return engine.Profile{Name: "reap-" + name, Provider: provider.Protect(p, ac.ProtectedIDs)}, nil
 }

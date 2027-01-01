@@ -9,6 +9,7 @@ import (
 	"hash/maphash"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -35,6 +36,10 @@ const (
 	recheck = 10 * time.Second
 	// oldBy allows for a clock that was set back after the wave began.
 	oldBy = time.Hour
+	// No session lives longer than this, so an older lease isn't worth a read.
+	sessionLife = 25 * time.Hour
+	maxLooks    = 64 // at leases of that time, in one look
+	maxSessions = 50
 )
 
 type State string
@@ -62,6 +67,15 @@ type Snapshot struct {
 	Counts     map[State]int    `json:"counts"`
 	Total      int              `json:"total"`
 	Rows       []Row            `json:"rows"`
+	Sessions   []Session        `json:"sessions"` // of this machine. They belong to no wave
+}
+
+type Session struct {
+	Lease   string    `json:"lease"`
+	Name    string    `json:"name"`
+	Profile string    `json:"profile"`
+	State   string    `json:"state"`
+	Expires time.Time `json:"expires"`
 }
 
 type Row struct {
@@ -117,6 +131,9 @@ type Reader struct {
 	list    rosterCache
 	order   []string           // the leases of the rows, as they were shown last
 	members map[string]*member // nil for a lease of another wave, which never joins this one
+
+	sessions map[string]*member
+	older    []string // leases from before the wave, among which a session may be
 }
 
 type rosterCache struct {
@@ -152,7 +169,7 @@ func NewReader(s *lease.Store, scrub func(string) string) *Reader {
 		}
 		return s.Get(id)
 	}
-	return &Reader{store: s, scrub: scrub, get: get, jobs: s.Jobs, seed: maphash.MakeSeed(), members: map[string]*member{}}
+	return &Reader{store: s, scrub: scrub, get: get, jobs: s.Jobs, seed: maphash.MakeSeed(), members: map[string]*member{}, sessions: map[string]*member{}}
 }
 
 func (r *Reader) Snapshot(ctx context.Context, wave string, now time.Time, shown Window) (Snapshot, error) {
@@ -161,6 +178,8 @@ func (r *Reader) Snapshot(ctx context.Context, wave string, now time.Time, shown
 	if r.wave != wave {
 		r.wave, r.live, r.epoch, r.order, r.list = wave, false, 0, nil, rosterCache{}
 		clear(r.members)
+		clear(r.sessions)
+		r.older = nil
 	}
 	// The lock comes first: once it is free, no lease changes any more without somebody asking.
 	w, err := r.store.Wave(ctx, wave)
@@ -181,6 +200,9 @@ func (r *Reader) Snapshot(ctx context.Context, wave string, now time.Time, shown
 	s := Snapshot{
 		Wave: wave, Born: w.Born, Live: w.Live, Pending: pending, Partial: r.list.roster == nil, Problem: r.list.problem,
 		Profiles: []string{}, Counts: map[State]int{}, Rows: []Row{},
+	}
+	if s.Sessions, err = r.open(ctx, now); err != nil {
+		return Snapshot{}, err
 	}
 	r.fill(&s, r.store.WaveCanceled(wave))
 	r.order = r.order[:0]
@@ -268,6 +290,9 @@ func (r *Reader) refresh(ctx context.Context, w lease.Wave, now time.Time, shown
 		case !known && changed.Before(w.Born.Add(-oldBy)):
 			r.members[id] = nil
 			stays++
+			if now.Sub(changed) < sessionLife {
+				r.older = append(r.older, id)
+			}
 			continue
 		case known && !m.bad && m.l.Phase.Terminal() && changed.Equal(m.changed) && m.read.Sub(changed) > lease.Settled:
 			m.checked, m.epoch = now, r.epoch
@@ -319,6 +344,7 @@ func (r *Reader) read(ctx context.Context, from want, w lease.Wave, now time.Tim
 	}
 	if l.Wave != w.ID {
 		r.members[from.id] = nil
+		r.note(l, from.changed)
 		return nil
 	}
 	next := &member{l: l, changed: from.changed, read: now, tick: r.tick, epoch: r.epoch}
@@ -338,6 +364,54 @@ func (r *Reader) read(ctx context.Context, from want, w lease.Wave, now time.Tim
 	}
 	r.members[from.id] = next
 	return nil
+}
+
+func (r *Reader) note(l lease.Lease, changed time.Time) {
+	if l.Kind == lease.KindSession && !l.Phase.Terminal() {
+		r.sessions[l.ID] = &member{l: l, changed: changed}
+	} else {
+		delete(r.sessions, l.ID)
+	}
+}
+
+// open reads a session again only after a write to it, so an idle one costs one stat.
+func (r *Reader) open(ctx context.Context, now time.Time) ([]Session, error) {
+	looks := min(len(r.older), maxLooks)
+	ids := slices.Concat(r.older[:looks], slices.Collect(maps.Keys(r.sessions)))
+	r.older = r.older[looks:]
+	for _, id := range ids {
+		changed, err := r.store.Changed(ctx, id)
+		if known := r.sessions[id]; err == nil && known != nil && changed.Equal(known.changed) && now.Sub(changed) > lease.Settled {
+			continue
+		}
+		l, err := r.get(ctx, id)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, lease.ErrNotFound) {
+			delete(r.sessions, id)
+		} else if err == nil {
+			r.note(l, changed)
+		}
+	}
+	out := []Session{}
+	for _, m := range r.sessions {
+		out = append(out, Session{Lease: m.l.ID, Name: r.cell(m.l.Name), Profile: r.cell(m.l.Profile), State: sessionState(m.l, now), Expires: m.l.Expires})
+	}
+	slices.SortFunc(out, func(a, b Session) int { return cmp.Or(a.Expires.Compare(b.Expires), strings.Compare(a.Lease, b.Lease)) })
+	return out[:min(len(out), maxSessions)], nil
+}
+
+func sessionState(l lease.Lease, now time.Time) string {
+	switch {
+	case l.Managed(now):
+		return "open"
+	case !now.Before(l.Expires):
+		return "overdue"
+	case l.Phase == lease.Ready:
+		return "preparing"
+	}
+	return string(l.Phase)
 }
 
 // forget needs the sorted IDs of all leases.

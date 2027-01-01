@@ -27,7 +27,7 @@ func InterruptNotice(args []string) string {
 		switch args[0] {
 		case "watch", "ui":
 			return "burst: stopped watching, the wave goes on\n"
-		case "status", "doctor", "print", "version", "help":
+		case "status", "ls", "doctor", "print", "version", "help":
 			return "burst: stopping\n"
 		}
 	}
