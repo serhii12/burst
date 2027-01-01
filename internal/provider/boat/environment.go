@@ -14,7 +14,11 @@ import (
 	"github.com/serhii12/burst/internal/provider"
 )
 
-const agentLogin = "login"
+const (
+	agentLogin = "login"
+	drift      = "environment_drift"
+	driftWhy   = "the sandbox has another environment than the one that burst checked"
+)
 
 func checkAgents(c Config) error {
 	switch c.AllowProviderAgents {
@@ -42,26 +46,73 @@ type environmentPin struct {
 	version int
 }
 
-// approvals never forgets one, because Boat never changes a version of an environment.
+// approvals keeps each good version, because Boat never changes one, and the sandboxes that were seen
+// with it. A check that fails takes all of them back, also one that is still on its way.
 type approvals struct {
-	mu   sync.Mutex
-	pins map[environmentPin]bool
+	mu        sync.Mutex
+	round     int
+	pins      map[environmentPin]bool
+	sandboxes map[string]bool
 }
 
-func (p *approvals) add(pin environmentPin) {
+func (p *approvals) now() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.pins == nil {
-		p.pins = map[environmentPin]bool{}
-	}
-	p.pins[pin] = true
+	return p.round
 }
 
-// A process that made no sandbox, such as a later collect, has approved nothing and knows only the name.
+func (p *approvals) add(round int, pin environmentPin) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if round != p.round {
+		return false
+	}
+	if p.pins == nil {
+		p.pins, p.sandboxes = map[environmentPin]bool{}, map[string]bool{}
+	}
+	p.pins[pin] = true
+	return true
+}
+
 func (p *approvals) fits(pin environmentPin) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.pins) == 0 || p.pins[pin]
+	return p.pins[pin]
+}
+
+func (p *approvals) admit(pin environmentPin, id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pins[pin] {
+		p.sandboxes[id] = true
+	}
+	return p.pins[pin]
+}
+
+func (p *approvals) admitted(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sandboxes[id]
+}
+
+func (p *approvals) drop(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.sandboxes, id)
+}
+
+func (p *approvals) clear() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.round++
+	clear(p.pins)
+	clear(p.sandboxes)
+}
+
+func revoked(op string) error {
+	f := provider.Reject(provider.FaultRetryable, name, op, "another check of the environment failed while this one ran")
+	f.Code = "approval_revoked"
+	return f
 }
 
 func pinOf(id, version json.RawMessage) (environmentPin, bool) {
@@ -77,7 +128,13 @@ func hasNone(raw json.RawMessage) bool {
 }
 
 // The reply can hold secrets of the environment, so no fault quotes anything of it.
-func (a *Adapter) vetEnvironment(ctx context.Context, op string) error {
+func (a *Adapter) vetEnvironment(ctx context.Context, op string) (err error) {
+	round, late := a.approved.now(), false
+	defer func() {
+		if err != nil && !late { // a late check says nothing against a newer one
+			a.approved.clear()
+		}
+	}()
 	q := url.Values{}
 	if a.c.Org != "" {
 		q.Set("org", a.c.Org) // this route ignores the header that names the organization
@@ -134,10 +191,12 @@ func (a *Adapter) vetEnvironment(ctx context.Context, op string) error {
 		return refuse("environment_network", "has network rules, so set rules in the profile or remove them there")
 	}
 	pin, ok := pinOf(env["id"], env["latestVersionNumber"])
-	if !ok {
+	if id, okID := text(env["latestVersionId"]); !ok || !okID || id == "" {
 		return refuse("environment_unproven", "has no version")
 	}
-	a.approved.add(pin)
+	if late = !a.approved.add(round, pin); late {
+		return revoked(op)
+	}
 	return nil
 }
 
@@ -153,14 +212,59 @@ func (a *Adapter) loginWarnings() []string {
 	return out
 }
 
-func (a *Adapter) drifted(fields map[string]json.RawMessage) (code, why string) {
+func (a *Adapter) pinned(fields map[string]json.RawMessage) (pin environmentPin, code, why string) {
 	is, okName := text(fields["environment"])
 	pin, okPin := pinOf(fields["environmentId"], fields["environmentVersion"])
 	switch {
 	case !okName || !okPin:
-		return "isolation_unproven", "the cloud doesn't say which environment the sandbox has"
-	case is != a.c.Environment || !a.approved.fits(pin):
-		return "environment_drift", "the sandbox has another environment than the one that burst checked"
+		return pin, "isolation_unproven", "the cloud doesn't say which environment the sandbox has"
+	case is != a.c.Environment:
+		return pin, drift, driftWhy
 	}
-	return "", ""
+	return pin, "", ""
+}
+
+// prove checks the environment again when nobody here has approved the version of the sandbox, as in a
+// later collect. Only the newest version can pass, because Boat shows the settings of no other one.
+func (a *Adapter) prove(ctx context.Context, obs provider.Observation, pin environmentPin) (provider.Observation, error) {
+	if a.approved.fits(pin) {
+		return obs, nil
+	}
+	if err := a.vetEnvironment(ctx, "inspect"); err != nil {
+		f := *provider.AsFault(err)
+		if f.Effect = provider.EffectAccepted; f.Kind == provider.FaultConfig {
+			f.Kind = provider.FaultIsolation
+		}
+		obs.Phase = provider.PhaseUnknown
+		return obs, &f
+	}
+	if !a.approved.fits(pin) {
+		return refuse(obs, drift, driftWhy)
+	}
+	return obs, nil
+}
+
+// cleared lets a call into a sandbox only after an Inspect has proven it.
+func (a *Adapter) cleared(ctx context.Context, op string, ref provider.Ref) error {
+	if !a.login() || a.approved.admitted(ref.ID) {
+		return nil
+	}
+	obs, err := a.Inspect(ctx, provider.Ref{ID: ref.ID})
+	if err != nil {
+		f := *provider.AsFault(err)
+		f.Op, f.Effect = op, provider.EffectRejected
+		return &f
+	}
+	kind := provider.FaultRetryable
+	switch obs.Phase {
+	case provider.PhaseReady:
+		return nil
+	case provider.PhaseGone:
+		kind = provider.FaultGone
+	case provider.PhaseInactive:
+		kind = provider.FaultInactive
+	}
+	f := provider.Reject(kind, name, op, "the sandbox is not ready")
+	f.Code = "sandbox_not_ready"
+	return f
 }

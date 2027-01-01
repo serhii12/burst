@@ -111,6 +111,9 @@ func TestOnlyACheckedEnvironmentGetsASandbox(t *testing.T) {
 		"a repository":               {nil, set("selectedRepositories", []map[string]any{{"fullName": "a/b"}}), "environment_not_empty"},
 		"rules of its own":           {nil, set("network", map[string]any{"mode": "deny"}), "environment_network"},
 		"no version":                 {nil, set("latestVersionNumber", 0), "environment_unproven"},
+		"a null version ID":          {nil, set("latestVersionId", nil), "environment_unproven"},
+		"no version ID":              {nil, drop("latestVersionId"), "environment_unproven"},
+		"an empty version ID":        {nil, set("latestVersionId", ""), "environment_unproven"},
 	} {
 		for _, fork := range []bool{false, true} {
 			c, a := loggedIn(t, fork, tt.config)
@@ -255,10 +258,19 @@ func TestAnEditDoesNotStopCheckedSandboxes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cold := adapter(t, c, agents) // such as a later collect
+	if _, err := a.Inspect(t.Context(), first.Ref); err != nil {
+		t.Errorf("the first version: %v", err)
+	}
+	cold := adapter(t, c, agents) // such as a later collect, which can't see what an older version passes
+	if _, err := cold.Inspect(t.Context(), first.Ref); provider.AsFault(err) == nil || provider.AsFault(err).Code != "environment_drift" {
+		t.Errorf("an older version in a later process: %v", err)
+	}
 	other := adapter(t, c, func(c *Config) { agents(c); c.Environment = "other" })
 	for _, ref := range []provider.Ref{first.Ref, second.Ref} {
 		for what, x := range map[string]*Adapter{"the same": a, "a later": cold} {
+			if x == cold && ref.ID == first.Ref.ID {
+				continue
+			}
 			if obs, err := x.Inspect(t.Context(), ref); err != nil || obs.Phase != provider.PhaseReady {
 				t.Errorf("%s process: %+v %v", what, obs, err)
 			}
@@ -270,7 +282,7 @@ func TestAnEditDoesNotStopCheckedSandboxes(t *testing.T) {
 			t.Errorf("a strict profile: %v", err)
 		}
 	}
-	if n := len(c.Requests("", "/environments")); n != 2 {
+	if n := len(c.Requests("", "/environments")); n != 3 {
 		t.Errorf("%d looks at the environments", n)
 	}
 }
@@ -293,5 +305,160 @@ func TestPreflightLooksAtTheTemplateOfAgents(t *testing.T) {
 		if (f == nil) != (tt.code == "") || f != nil && f.Code != tt.code || f == nil && (strings.Contains(said, "template") != (tt.warning != "") || !strings.Contains(said, tt.warning)) || strings.Contains(said, "boat new --no-env") {
 			t.Errorf("%s: %v, warnings %q", name, err, said)
 		}
+	}
+}
+
+// guestCalls are all ways into a sandbox.
+func guestCalls(a *Adapter, t *testing.T, ref provider.Ref) map[string]error {
+	ref.WorkDir = workDir
+	_, run := a.Exec(t.Context(), ref, provider.Command{CallID: "c", Script: "true", Timeout: time.Second})
+	put := a.Put(t.Context(), ref, workDir+"/x", strings.NewReader("x"), 1)
+	_, get := a.Get(t.Context(), ref, workDir+"/x", &bytes.Buffer{}, 10)
+	return map[string]error{"exec": run, "put": put, "get": get}
+}
+
+func entered(c *providertest.Cloud) int {
+	return len(c.Requests("POST", "/commands")) + len(c.Requests("", "/files"))
+}
+
+// TestAColdProcessChecksTheEnvironment: a later collect has approved nothing, and the environment can be
+// another one by then.
+func TestAColdProcessChecksTheEnvironment(t *testing.T) {
+	flag := func(k string) func(map[string]any) {
+		return func(e map[string]any) { e[k], e["effective"] = true, with(effective(e), k, true) }
+	}
+	for name, tt := range map[string]struct {
+		change func(map[string]any)
+		code   string
+	}{
+		"good":            {func(map[string]any) {}, ""},
+		"secrets":         {flag("passSecrets"), "secrets_pass_enabled"},
+		"a Boat key":      {flag("passSandboxCredentials"), "sandbox_creds_enabled"},
+		"GitHub":          {flag("passGithub"), "github_pass_differs"},
+		"a newer version": {func(e map[string]any) { e["latestVersionNumber"] = 4 }, "environment_drift"},
+		"another name":    {func(e map[string]any) { e["name"] = "other" }, "environment_not_found"},
+	} {
+		c, warm := loggedIn(t, false, nil)
+		made, err := warm.Create(t.Context(), spec(t, time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited := maps.Clone(c.Environments[1])
+		tt.change(edited)
+		c.Environments[1] = edited
+		asked := len(c.Requests("", "/environments"))
+		obs, err := adapter(t, c, agents).Inspect(t.Context(), made.Ref)
+		if f := provider.AsFault(err); (f == nil) != (tt.code == "") || f != nil && (f.Code != tt.code || f.Kind != provider.FaultIsolation || f.Effect != provider.EffectAccepted) || (obs.Phase == provider.PhaseReady) != (tt.code == "") || obs.Owner == (provider.Owner{}) {
+			t.Errorf("%s: %+v %v, want %q", name, obs, err, tt.code)
+		}
+		if n := len(c.Requests("", "/environments")) - asked; n != 1 {
+			t.Errorf("%s: %d looks at the environments", name, n)
+		}
+		for op, err := range guestCalls(adapter(t, c, agents), t, made.Ref) {
+			if f := provider.AsFault(err); (f == nil) != (tt.code == "") || f != nil && (f.Code != tt.code || f.Op != op || f.Effect != provider.EffectRejected) {
+				t.Errorf("%s, %s: %v, want %q", name, op, err, tt.code)
+			}
+		}
+		if n := entered(c); (n == 0) != (tt.code != "") {
+			t.Errorf("%s: %d calls into the sandbox", name, n)
+		}
+	}
+}
+
+// TestAFailedCheckTakesBackTheApproval: a good look at the environment must not outlive a later fault.
+func TestAFailedCheckTakesBackTheApproval(t *testing.T) {
+	for name, tt := range map[string]struct {
+		path   string // where the next preflight fails
+		create bool
+		unsafe bool
+		code   string
+	}{
+		"the plan":                   {path: "/limits"},
+		"the environment":            {path: "/environments"},
+		"the plan, and it changed":   {path: "/limits", unsafe: true, code: "secrets_pass_enabled"},
+		"the environment changed":    {unsafe: true, code: "secrets_pass_enabled"},
+		"a create, and it changed":   {create: true, unsafe: true, code: "secrets_pass_enabled"},
+		"a create without an answer": {create: true, path: "/environments"},
+	} {
+		c, a := loggedIn(t, false, func(c *Config) { c.Transport = &providertest.FaultyTransport{Base: c.Transport} })
+		made, err := a.Create(t.Context(), spec(t, time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if obs, err := a.Inspect(t.Context(), made.Ref); err != nil || obs.Phase != provider.PhaseReady {
+			t.Fatalf("%+v %v", obs, err)
+		}
+		asked := len(c.Requests("", "/environments"))
+		for op, err := range guestCalls(a, t, made.Ref) {
+			if err != nil || len(c.Requests("", "/environments")) != asked {
+				t.Errorf("%s, %s before: %v", name, op, err)
+			}
+		}
+		before := c.Environments[1]
+		if tt.unsafe {
+			c.Environments[1] = with(with(before, "passSecrets", true), "effective", with(effective(before), "passSecrets", true))
+		}
+		if tt.path != "" {
+			c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+				if !strings.HasSuffix(r.URL.Path, tt.path) {
+					return false
+				}
+				w.WriteHeader(http.StatusForbidden)
+				w.Write([]byte(`{"ok":false,"code":"api_key_action_forbidden"}`))
+				return true
+			}
+		}
+		if tt.create {
+			_, err = a.Create(t.Context(), spec(t, time.Hour))
+		} else {
+			_, err = a.Preflight(t.Context())
+		}
+		if err == nil {
+			t.Fatalf("%s: no fault", name)
+		}
+		c.Hook = nil
+		calls := entered(c)
+		asked = len(c.Requests("", "/environments"))
+		for op, err := range guestCalls(a, t, made.Ref) {
+			if f := provider.AsFault(err); (f == nil) != (tt.code == "") || f != nil && f.Code != tt.code {
+				t.Errorf("%s, %s: %v, want %q", name, op, err, tt.code)
+			}
+		}
+		if len(c.Requests("", "/environments")) == asked || (entered(c) == calls) != tt.unsafe {
+			t.Errorf("%s: nobody looked at the environment again, or %d calls", name, entered(c)-calls)
+		}
+	}
+}
+
+// TestALateApprovalCountsForNothing: a check that began before another one failed can't approve.
+func TestALateApprovalCountsForNothing(t *testing.T) {
+	var p approvals
+	pin := environmentPin{"e", 1}
+	round := p.now()
+	p.clear()
+	if p.add(round, pin) || p.fits(pin) || p.admit(pin, "bx_1") || p.admitted("bx_1") {
+		t.Error("an old check approves")
+	}
+	if !p.add(p.now(), pin) || !p.admit(pin, "bx_1") || !p.admitted("bx_1") {
+		t.Error("a new check doesn't")
+	}
+	if p.clear(); p.fits(pin) || p.admitted("bx_1") {
+		t.Error("an approval outlives a fault")
+	}
+
+	c, a := loggedIn(t, false, nil)
+	c.Hook = func(_ http.ResponseWriter, r *http.Request, _ []byte) bool {
+		if strings.HasSuffix(r.URL.Path, "/environments") { // another check fails, and a newer one is good
+			a.approved.clear()
+			a.approved.add(a.approved.now(), pin)
+		}
+		return false
+	}
+	_, err := a.Create(t.Context(), spec(t, time.Hour))
+	if f := provider.AsFault(err); f == nil || f.Code != "approval_revoked" || f.Kind != provider.FaultRetryable || len(c.Requests("POST", "")) != 0 {
+		t.Errorf("a late check: %v", err)
+	}
+	if !a.approved.fits(pin) {
+		t.Error("a late check takes back a newer one")
 	}
 }

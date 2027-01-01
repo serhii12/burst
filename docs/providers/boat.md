@@ -122,9 +122,10 @@ An agent can use the Claude, ChatGPT or Kimi subscription that is connected to y
    ```
 
 - `burst` reads the environment before a wave and before each create. It never changes it. It refuses one with other settings than above, or with variables, secret files, repositories or the AI proxy.
+- A later `burst collect` reads the environment again. So does a run after a failed check. If you changed the environment since the start of a sandbox, `burst` can't check its old version. It then brings nothing home and deletes the sandbox.
 - Before the upload, `burst` looks for a login of Claude Code, Codex or Kimi Code in the sandbox, and waits up to 10 seconds for it. Other logins alone are not enough.
-- `burst` refuses a sandbox with a paid key such as `ANTHROPIC_API_KEY`, because an agent would use and bill that key first.
-- In the output, `burst` replaces each line that has a known token with `[redacted: ...]`. It rejects a patch that has one. It doesn't find a token that a job prints in another form. It doesn't search reports.
+- `burst` refuses a sandbox with a paid key such as `ANTHROPIC_API_KEY`, because an agent would use and bill that key first. It also refuses an `--env-file` with such a key, or with a GitHub login if `allow_github` is off.
+- In the output, `burst` replaces each line that has a known token with `[redacted: ...]`. It does the same with each line of 64 KiB or more. It rejects a patch that has a token. It doesn't find a token that a job prints in another form. It doesn't search reports.
 - `"allow_github": true` also gives each sandbox your GitHub token. The environment must then have `--github true`. Without the option, `burst` refuses such an environment and each sandbox with a GitHub login.
 - With `fork_of`, make the template with `boat new --environment burst-agents`, and not with `--no-env`. Boat never gives a login to a fork of a `--no-env` sandbox. The template must have no variables of its own.
 - `allow_provider_agents` takes only `"login"`. `environment` and `allow_github` need it.
@@ -144,6 +145,6 @@ Do not use the `ci` preset. It has `sandbox.delete-own`, which deletes only the 
 - `from` starts a sandbox from a saved snapshot. It needs the $100 plan and the key action `snapshot.read`.
 - `--size l` needs the $100 plan.
 - `egress`, `deny_egress` and `inbound` need the $500 plan and the key action `network.write`.
-- Each sandbox has an `ASCII_TOKEN` from Boat that can open its own ports. `burst` removes it from the environment of a job. A job can still read it in `~/.bashrc`, so `burst` replaces the value of each `ASCII_TOKEN=...` in the output with `[redacted]`, and rejects a patch that has one. It doesn't find a token that a job prints in another form. `"inbound": "boat-only"` stops its use.
+- Each sandbox has an `ASCII_TOKEN` from Boat that can open its own ports. `burst` removes it from the environment of a job. A job can still read it in `~/.bashrc`, so `burst` replaces the value of each `ASCII_TOKEN=...`, also in JSON or YAML, in the output with `[redacted]`, and rejects a patch that has one. It doesn't find a token that a job prints in another form. `"inbound": "boat-only"` stops its use.
 - Boat limits starts per minute, hour and day. `burst` reads these limits and waits.
 - A deletion can take hours. `burst reap` shows it as `pending` and exits with `3` until it is done.

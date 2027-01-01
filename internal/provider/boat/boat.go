@@ -312,8 +312,13 @@ type limits struct {
 	} `json:"features"`
 }
 
-func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
-	info := provider.AccountInfo{Account: a.c.Account}
+func (a *Adapter) Preflight(ctx context.Context) (info provider.AccountInfo, err error) {
+	defer func() {
+		if err != nil {
+			a.approved.clear() // a good look at the environment must not outlive a later fault
+		}
+	}()
+	info.Account = a.c.Account
 	l, err := call[limits](ctx, a, "preflight", httpx.Req{Method: "GET", Path: "/limits", Query: url.Values{"include": {"features"}}, Replay: true}, "limits.info")
 	if err != nil {
 		return info, err
@@ -879,6 +884,14 @@ type deletion struct {
 }
 
 func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
+	obs, err := a.inspect(ctx, ref)
+	if err != nil || obs.Phase != provider.PhaseReady {
+		a.approved.drop(ref.ID)
+	}
+	return obs, err
+}
+
+func (a *Adapter) inspect(ctx context.Context, ref provider.Ref) (provider.Observation, error) {
 	if ref.DeleteOp != "" {
 		d, err := call[deletion](ctx, a, "delete", httpx.Req{Method: "GET", Path: "/deletion-operations/" + url.PathEscape(ref.DeleteOp), Replay: true, Cleanup: true, Strict: true}, "deletion.operation")
 		if err == nil {
@@ -929,8 +942,10 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 			return refuse(obs, code, why)
 		}
 	}
+	var pin environmentPin
 	if a.login() {
-		if code, why := a.drifted(fields); code != "" {
+		var code, why string
+		if pin, code, why = a.pinned(fields); code != "" {
 			return refuse(obs, code, why)
 		}
 	}
@@ -941,6 +956,11 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 	if a.protects(seen.ID) {
 		return refuse(obs, provider.CodeProtected, "the config protects this sandbox (protected_ids)")
 	}
+	if a.login() {
+		if obs, err = a.prove(ctx, obs, pin); err != nil {
+			return obs, err
+		}
+	}
 	pending, code, err := a.proveNetwork(ctx, "inspect", seen.ID, fields["network"])
 	switch {
 	case err != nil:
@@ -950,6 +970,10 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 		return awaits(obs, "network_pending"), nil
 	case code != "":
 		return refuse(obs, code, "the cloud doesn't confirm the network rules of this profile")
+	}
+	if a.login() && !a.approved.admit(pin, seen.ID) {
+		obs.Phase = provider.PhaseUnknown
+		return obs, revoked("inspect")
 	}
 	return obs, nil
 }
@@ -1042,6 +1066,9 @@ func (a *Adapter) Exec(ctx context.Context, ref provider.Ref, cmd provider.Comma
 	if err := provider.CheckCommand(cmd, provider.MaxCommandBytes); err != nil {
 		return none, provider.Reject(provider.FaultTerminal, name, "exec", "%w", err)
 	}
+	if err := a.cleared(ctx, "exec", ref); err != nil {
+		return none, err
+	}
 	out, err := call[commandReply](ctx, a, "exec", httpx.Req{Method: "POST", Path: box(ref.ID) + "/commands", NotAfter: ref.NotAfter, JSON: commandRequest{
 		Command: cmd.Script, Cwd: ".", TimeoutSeconds: provider.CeilSeconds(cmd.Timeout, 1, 600),
 	}}, "command.finished")
@@ -1084,6 +1111,9 @@ const sumFunc = "sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum
 func (a *Adapter) Put(ctx context.Context, ref provider.Ref, path string, r io.ReaderAt, size int64) error {
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return provider.Reject(provider.FaultTerminal, name, "put", "%w", err)
+	}
+	if err := a.cleared(ctx, "put", ref); err != nil {
+		return err
 	}
 	if size <= directMax {
 		return a.putDirect(ctx, ref, path, r, 0, size)
@@ -1175,6 +1205,9 @@ func (a *Adapter) Get(ctx context.Context, ref provider.Ref, path string, w io.W
 	if err := provider.JailPath(ref.WorkDir, path); err != nil {
 		return 0, provider.Reject(provider.FaultTerminal, name, "get", "%w", err)
 	}
+	if err := a.cleared(ctx, "get", ref); err != nil {
+		return 0, err
+	}
 	if limit <= directMax {
 		return a.getDirect(ctx, ref, path, w, limit)
 	}
@@ -1259,6 +1292,7 @@ while [ "$i" -lt "$N" ]; do tail -c "+$((i*C+1))" "$P" | head -c "$C" > "$D/$(pr
 
 // The confirmation header must repeat the exact ID.
 func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, _ string) (provider.Observation, error) {
+	a.approved.drop(ref.ID)
 	d, err := call[deletion](ctx, a, "delete", httpx.Req{Method: "DELETE", Path: box(ref.ID), Replay: true, Cleanup: true, Strict: true, Header: http.Header{"X-Ascii-Confirm-Delete": {ref.ID}}}, "sandbox.deleting")
 	if err != nil {
 		if provider.AsFault(err).Kind != provider.FaultGone {
