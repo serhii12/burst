@@ -45,14 +45,23 @@ func TestExperimentalGate(t *testing.T) {
 	}
 	want := `provider "aws" is unknown, want heaven, boat, instabox or agent37`
 	if experimentalBuilt {
-		want = `provider "aws" is unknown, want heaven, boat, instabox, agent37, boxd or e2b`
+		want = `provider "aws" is unknown, want heaven, boat, instabox, agent37, boxd, e2b or daytona`
 	}
 	unknown := boxdPart(`{}`)
 	unknown.account.Provider = "aws"
 	if _, _, err := buildProvider(unknown); err == nil || err.Error() != want {
 		t.Errorf("%v", err)
 	}
-	for _, cloud := range []string{"heaven", "boat", "instabox", "agent37", "aws"} {
+	closed := boxdPart(`{"image":"img_1"}`)
+	closed.account.Provider = "daytona"
+	if p, _, err := buildProvider(closed); experimentalBuilt {
+		if err != nil || fmt.Sprintf("%T", p) != "*daytona.Adapter" {
+			t.Errorf("an experimental build: %T %v", p, err)
+		}
+	} else if err == nil || p != nil || !strings.Contains(err.Error(), `provider "daytona" is experimental`) || !strings.Contains(err.Error(), "go install -tags experimental_adapters ./cmd/burst") {
+		t.Errorf("an ordinary build: %v %v", p, err)
+	}
+	for _, cloud := range []string{"heaven", "boat", "instabox", "agent37", "daytona", "aws"} {
 		other := boxdPart(options(cloud))
 		other.account.Provider, other.baseURL = cloud, boxdSelf
 		if _, _, err := buildProvider(other); err == nil || !strings.Contains(err.Error(), "base_url") {
@@ -83,7 +92,8 @@ func TestExperimentalHints(t *testing.T) {
 		cloud string
 		kind  provider.FaultKind
 		want  string
-	}{{"boxd", provider.FaultAuth, "Make a new key: https://app.boxd.sh"}, {"boxd", provider.FaultFunds, "Look at the bill: https://app.boxd.sh"}, {"boxd", provider.FaultConfig, ""}, {"aws", provider.FaultAuth, ""}} {
+	}{{"boxd", provider.FaultAuth, "Make a new key: https://app.boxd.sh"}, {"boxd", provider.FaultFunds, "Look at the bill: https://app.boxd.sh"}, {"boxd", provider.FaultConfig, ""},
+		{"daytona", provider.FaultAuth, "Make a new key: https://app.daytona.com/dashboard/keys"}, {"daytona", provider.FaultFunds, "Look at the bill: https://app.daytona.com/dashboard/billing/wallet"}, {"daytona", provider.FaultConfig, ""}, {"aws", provider.FaultAuth, ""}} {
 		if !experimentalBuilt {
 			tt.want = ""
 		}

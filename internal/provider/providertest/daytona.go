@@ -53,12 +53,11 @@ type Daytona struct {
 	FrameSize          int
 	FramesPerPage      int
 
-	tools   *Spec
-	graves  map[string]*daytonaGrave
-	tokens  map[string]daytonaGrant
-	runs    map[string]*daytonaRun
-	stale   map[string]int
-	toolbox string
+	tools  *Spec
+	graves map[string]*daytonaGrave
+	tokens map[string]daytonaGrant
+	runs   map[string]*daytonaRun
+	stale  map[string]int
 }
 
 type daytonaGrave struct {
@@ -129,11 +128,12 @@ func NewDaytona(t testing.TB, ownToolboxHost bool) *Daytona {
 		c.URL = c.serve(checked, false, open)
 		c.URL2 = c.URL
 	}
-	c.toolbox = c.URL2 + "/toolbox"
+	c.URL2 += "/toolbox"
 	return c
 }
 
-func (c *Daytona) ToolboxURL() string { return c.toolbox }
+// WorkDir is where the engine keeps its files in the sandbox.
+func (c *Daytona) WorkDir(id string) string { return c.vm(id).guest.WorkDir() }
 
 func DaytonaError(code, source string) map[string]any {
 	return node{"code": code, "message": "simulated", "source": source, "trace_id": "0af7651916cd43dd8448eb211c80319c"}
@@ -207,7 +207,7 @@ func (c *Daytona) start(w http.ResponseWriter, r *http.Request) {
 	if old != nil {
 		token["access_token"] = nil
 	}
-	out := node{"id": vm.id, "name": q["name"], "region_id": "us", "status": "pending", "toolbox_proxy_url": c.toolbox, "wait_cap_seconds": 60, "create_timeout_at": vm.ends("create_timeout_seconds")}
+	out := node{"id": vm.id, "name": q["name"], "region_id": "us", "status": "pending", "toolbox_proxy_url": c.URL2, "wait_cap_seconds": 60, "create_timeout_at": vm.ends("create_timeout_seconds")}
 	maps.Copy(out, token)
 	c.whole(w, r, 202, out)
 }
@@ -240,7 +240,7 @@ func (c *Daytona) view(vm *simVM, status string) node {
 	out := node{
 		"id": vm.id, "name": vm.body["name"], "class": "linux", "status": status, "cpu": 1, "cores_max": 1, "memory_mib": 4096, "disk_mib": 10240, "region_id": "us", "port_map": []node{},
 		"labels": labels, "created_at": stamp(vm.born), "persistent": vm.body["persistent"], "spot": vm.body["spot"], "kvm": vm.body["kvm"], "user": vm.body["user"],
-		"toolbox_proxy_url": c.toolbox, "lifecycle_policy": life, "forked_from": nil, "error": nil,
+		"toolbox_proxy_url": c.URL2, "lifecycle_policy": life, "forked_from": nil, "error": nil,
 	}
 	switch status {
 	case "queued", "pending", "assigned", "booting":

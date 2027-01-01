@@ -55,9 +55,10 @@ jobs:
 
       - name: Keep experimental Adapters out of an ordinary build
         run: |
-          if go list -deps ./cmd/burst | grep -Eq 'internal/provider/(boxd|e2b)$'; then exit 1; fi
+          if go list -deps ./cmd/burst | grep -Eq 'internal/provider/(boxd|e2b|daytona)$'; then exit 1; fi
           go list -deps -tags experimental_adapters ./cmd/burst | grep -q 'internal/provider/boxd$'
           go list -deps -tags experimental_adapters ./cmd/burst | grep -q 'internal/provider/e2b$'
+          go list -deps -tags experimental_adapters ./cmd/burst | grep -q 'internal/provider/daytona$'
 
       - name: Build static binaries
         run: |
@@ -74,6 +75,7 @@ jobs:
           go test -run xxx -fuzz=FuzzParse -fuzztime=15s ./internal/provider/boxd
           go test -run xxx -fuzz=FuzzReply -fuzztime=15s ./internal/provider/boxd
           go test -run '^$' -fuzz=FuzzReadExecStream -fuzztime=15s ./internal/provider/e2b
+          go test -run '^$' -fuzz=FuzzReadSandbox -fuzztime=15s ./internal/provider/daytona
 
       - name: Pack a release without publishing it
         run: make release-dry-run DIST="$RUNNER_TEMP/burst-dist"

@@ -28,7 +28,7 @@ func account() provider.AccountKey {
 func adapter(t *testing.T, c *providertest.Daytona, change func(*Config)) *Adapter {
 	t.Helper()
 	cfg := Config{
-		Account: account(), Key: func() string { return providertest.Key }, UserAgent: "burst/test", ControlURL: c.URL, ToolboxURL: c.ToolboxURL(), Transport: c.Transport,
+		Account: account(), Key: func() string { return providertest.Key }, UserAgent: "burst/test", ControlURL: c.URL, ToolboxURL: c.URL2, Transport: c.Transport,
 		Image: providertest.DaytonaImage, AllowUncapped: true,
 	}
 	if change != nil {

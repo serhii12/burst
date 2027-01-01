@@ -2857,6 +2857,7 @@ func TestDocsMatchTheBinary(t *testing.T) {
 		"docs/providers/agent37.md",
 		"docs/providers/boat.md",
 		"docs/providers/boxd.md",
+		"docs/providers/daytona.md",
 		"docs/providers/e2b.md",
 		"docs/providers/heaven.md",
 		"docs/providers/instabox.md",

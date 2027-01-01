@@ -25,6 +25,7 @@ No row in this table proves that a real account works.
 | Create, run, copy files, list and delete on [InstaBox](providers/instabox.md) | [instabox_test.go](../internal/provider/instabox/instabox_test.go) |
 | The same on [Agent37](providers/agent37.md) | [agent37_test.go](../internal/provider/agent37/agent37_test.go) |
 | The same on [E2B](providers/e2b.md), built with `-tags experimental_adapters` | [e2b_test.go](../internal/provider/e2b/e2b_test.go), [experimental_on_test.go](../internal/app/experimental_on_test.go) |
+| The same on [Daytona v2](providers/daytona.md), built with `-tags experimental_adapters`. The guide lists what is [unproven](providers/daytona.md#what-is-unproven) | [toolbox_test.go](../internal/provider/daytona/toolbox_test.go), [sandbox_test.go](../internal/provider/daytona/sandbox_test.go), [experimental_on_test.go](../internal/app/experimental_on_test.go) |
 | Stop a run before the upload when the source contains a secret | [source_test.go](../internal/source/source_test.go) |
 | Check each returned patch in a temporary Git index, and refuse a hostile one | [patch_test.go](../internal/patch/patch_test.go) |
 | Fork a golden template on [Boat](providers/boat.md#fork-a-golden-template) with `fork_of`, and never delete the template | [fork_test.go](../internal/provider/boat/fork_test.go), [app_test.go](../internal/app/app_test.go) |

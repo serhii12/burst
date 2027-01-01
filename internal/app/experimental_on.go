@@ -11,6 +11,7 @@ import (
 	"github.com/serhii12/burst/internal/httpx"
 	"github.com/serhii12/burst/internal/provider"
 	"github.com/serhii12/burst/internal/provider/boxd"
+	"github.com/serhii12/burst/internal/provider/daytona"
 	"github.com/serhii12/burst/internal/provider/e2b"
 )
 
@@ -30,6 +31,17 @@ type e2bOptions struct {
 	Egress     []string `json:"egress"`
 	DenyEgress bool     `json:"deny_egress"`
 	DNS        []string `json:"dns"`
+}
+
+type daytonaOptions struct {
+	guestOptions
+	Image                string   `json:"image"`
+	Region               string   `json:"region"`
+	Network              string   `json:"network"`
+	AllowDomains         []string `json:"allow_domains"`
+	PassthroughDomains   []string `json:"passthrough_domains"`
+	AllowCIDRs           []string `json:"allow_cidrs"`
+	AllowUncappedBilling bool     `json:"allow_uncapped_billing"`
 }
 
 // Options reject duplicate keys, so a second value can't quietly reopen a closed network.
@@ -63,8 +75,22 @@ func experimental(p part, raw json.RawMessage) (provider.Provider, guestOptions,
 			return nil, o.guestOptions, err
 		}
 		return a, o.guestOptions, nil
+	case "daytona":
+		var o daytonaOptions
+		if err := httpx.Unambiguous(raw); err != nil {
+			return nil, o.guestOptions, fmt.Errorf("options: %w", err)
+		}
+		if err := strict(raw, &o); err != nil {
+			return nil, o.guestOptions, err
+		}
+		a, err := daytona.New(daytona.Config{ControlURL: p.endpoint, ToolboxURL: p.endpoint2, Transport: p.transport, Account: p.account, Key: p.key.Reveal, Pacer: p.pacer, UserAgent: p.agent, MaxSourceBytes: p.maxSource, Size: p.size,
+			ReaperOnly: p.reaperOnly, Image: o.Image, Region: o.Region, Network: o.Network, Domains: o.AllowDomains, Passthrough: o.PassthroughDomains, CIDRs: o.AllowCIDRs, AllowUncapped: o.AllowUncappedBilling})
+		if err != nil {
+			return nil, o.guestOptions, err
+		}
+		return a, o.guestOptions, nil
 	}
-	return nil, guestOptions{}, fmt.Errorf("provider %q is unknown, want heaven, boat, instabox, agent37, boxd or e2b", p.account.Provider)
+	return nil, guestOptions{}, fmt.Errorf("provider %q is unknown, want heaven, boat, instabox, agent37, boxd, e2b or daytona", p.account.Provider)
 }
 
 func experimentalFix(cloud string, kind provider.FaultKind) (text, page string) {
@@ -82,6 +108,13 @@ func experimentalFix(cloud string, kind provider.FaultKind) (text, page string) 
 			return "Make a new key: ", "https://console.e2b.dev/?tab=keys"
 		case provider.FaultFunds:
 			return "Look at the bill: ", "https://console.e2b.dev/?tab=billing"
+		}
+	case "daytona":
+		switch kind {
+		case provider.FaultAuth:
+			return "Make a new key: ", "https://app.daytona.com/dashboard/keys"
+		case provider.FaultFunds:
+			return "Look at the bill: ", "https://app.daytona.com/dashboard/billing/wallet"
 		}
 	}
 	return "", ""
@@ -102,6 +135,8 @@ func experimentalClockHost(cloud, baseURL string) string {
 		return "https://" + net.JoinHostPort(host, cmp.Or(port, "9443"))
 	case "e2b":
 		return "https://api.e2b.app"
+	case "daytona":
+		return "https://api.daytona.com"
 	}
 	return ""
 }

@@ -11,7 +11,7 @@ import (
 
 const experimentalBuilt = false
 
-func unproven(cloud string) bool { return cloud == "boxd" }
+func unproven(cloud string) bool { return cloud == "boxd" || cloud == "daytona" }
 
 func experimental(p part, _ json.RawMessage) (provider.Provider, guestOptions, error) {
 	if unproven(p.account.Provider) {

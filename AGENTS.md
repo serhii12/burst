@@ -39,9 +39,9 @@ Think of the workflow defaults below as strong defaults — the maintainer's exp
 
 The most common defect here is fixing only the one provider, mode, or OS you tested.
 
-- **Provider changes:** when touching the `Provider` Seam, pagination, JSON decoding, fault mapping, or owner labels, check **all four default Adapters** (`boat`, `heaven`, `instabox`, `agent37`), the experimental Adapters (`boxd`, `e2b`), `fake`, `providertest.Conformance`, and `docs/providers.md`.
+- **Provider changes:** when touching the `Provider` Seam, pagination, JSON decoding, fault mapping, or owner labels, check **all four default Adapters** (`boat`, `heaven`, `instabox`, `agent37`), the experimental Adapters (`boxd`, `e2b`, `daytona`), `fake`, `providertest.Conformance`, and `docs/providers.md`.
 - **Reaper & deletion changes:** verify both **Mode A** (local leases + `burst reap`) and **Mode B** (`burst reap --stateless` with write-ahead receipts), plus `burst collect` and `burst doctor`.
-- **Experimental Adapters:** experimental Adapters (`boxd`, `e2b`) stay out of an ordinary build. Their packages carry **no** build tag, so every `go test ./...` covers them. Only `internal/app/experimental_{on,off}.go` and their tests carry `experimental_adapters`, and `experimental_on.go` is the only file that imports them.
+- **Experimental Adapters:** experimental Adapters (`boxd`, `e2b`, `daytona`) stay out of an ordinary build. Their packages carry **no** build tag, so every `go test ./...` covers them. Only `internal/app/experimental_{on,off}.go` and their tests carry `experimental_adapters`, and `experimental_on.go` is the only file that imports them.
 - **CLI & contract changes:** check human output, `--json` NDJSON records, exit codes (`0/1/2/3/4/130`), and `README.md`. Every record lives in `internal/app/wire.go` and in `schemas/v1.json`. `BURST_UPDATE=1 go test ./internal/app` rewrites what is made from them.
 - **SDK changes:** `sdk/typescript` and `sdk/python` keep one set of limits, rules, and argument checks, so change both. Neither may get a runtime dependency, an install script, or a `SIGKILL`: only a living `burst` deletes its sandboxes.
 - **Release changes:** tags, asset names, limits, and `SHA256SUMS` are one contract. Keep `.github/release/package.sh`, `.github/release/formula.sh`, `.github/workflows/release.yml`, `install.sh`, and `internal/release/` aligned.
@@ -105,9 +105,10 @@ GOOS=linux GOARCH=arm64 go vet -tags experimental_adapters ./...
 go vet -tags live,experimental_adapters ./...
 go test -race -count=1 ./...
 go test -race -count=1 -tags experimental_adapters ./internal/app ./cmd/...
-! go list -deps ./cmd/burst | grep -Eq 'internal/provider/(boxd|e2b)$'
+! go list -deps ./cmd/burst | grep -Eq 'internal/provider/(boxd|e2b|daytona)$'
 go list -deps -tags experimental_adapters ./cmd/burst | grep -q 'internal/provider/boxd$'
 go list -deps -tags experimental_adapters ./cmd/burst | grep -q 'internal/provider/e2b$'
+go list -deps -tags experimental_adapters ./cmd/burst | grep -q 'internal/provider/daytona$'
 for tags in "" experimental_adapters; do
   for t in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
     CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -tags="$tags" -o /dev/null ./cmd/burst
@@ -117,6 +118,7 @@ done
 
 - Run the four builds again with `-tags experimental_adapters`.
 - When changing `internal/provider/e2b/connect.go`, also run `go test -run '^$' -fuzz=FuzzReadExecStream -fuzztime=30s ./internal/provider/e2b`.
+- When changing `internal/provider/daytona/wire.go`, also run `go test -run '^$' -fuzz=FuzzReadSandbox -fuzztime=30s ./internal/provider/daytona`. No 404 and no 410 may ever become `FaultGone` there, because an unknown route of Daytona gives the same answer as a deleted sandbox.
 - When changing `sdk/`, `schemas/`, or a `--json` record, also run `npm ci --ignore-scripts && npm run check && npm test` in `sdk/typescript`, `python3 -m unittest discover -s tests` and `mypy` in `sdk/python`, and `python3 schemas/check.py`. `sdk/python/requirements-dev.txt` has the Python tools.
 - When changing `install.sh`, `.github/release/`, or `internal/release`, also run `make shellcheck` and `make release-dry-run`. Neither publishes anything.
 - When changing `internal/patch`, also run `go test -fuzz=FuzzInspect -fuzztime=30s ./internal/patch`.

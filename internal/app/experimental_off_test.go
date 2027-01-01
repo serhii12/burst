@@ -24,7 +24,7 @@ func TestAReleaseKnowsNoExperimentalCloud(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if deps := string(out); strings.Contains(deps, "provider/e2b") || !strings.Contains(deps, "provider/agent37") {
+	if deps := string(out); strings.Contains(deps, "provider/e2b") || strings.Contains(deps, "provider/daytona") || strings.Contains(deps, "provider/boxd") || !strings.Contains(deps, "provider/agent37") {
 		t.Errorf("the plain build is made of\n%s", deps)
 	}
 	if hint := fix("e2b", &provider.Fault{Kind: provider.FaultAuth}); hint != "" {
