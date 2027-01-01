@@ -38,7 +38,7 @@ func adapter(t *testing.T, c *providertest.E2B, change func(*Config)) *Adapter {
 	t.Helper()
 	cfg := Config{
 		Account: account(), Key: func() string { return providertest.Key }, UserAgent: "burst/test",
-		ControlURL: c.URL, SandboxURL: c.URL2, Transport: c.Transport, Template: providertest.E2BTemplate,
+		ControlURL: c.URL, SandboxURL: c.URL2, Transport: c.Transport, Template: providertest.E2BTemplate, Size: provider.SizeSmall,
 	}
 	if change != nil {
 		change(&cfg)
@@ -342,7 +342,8 @@ func TestCreateRefusesBadSpecs(t *testing.T) {
 		kind   provider.FaultKind
 	}{
 		"reaper":         {func(c *Config) { c.ReaperOnly = true }, func(*provider.Spec) {}, provider.FaultConfig},
-		"another size":   {func(c *Config) { c.Size = provider.SizeSmall }, func(s *provider.Spec) { s.Size = provider.SizeLarge }, provider.FaultConfig},
+		"another size":   {nil, func(s *provider.Spec) { s.Size = provider.SizeLarge }, provider.FaultConfig},
+		"size unchecked": {func(c *Config) { c.Size = provider.SizeUnset }, func(s *provider.Spec) { s.Size = provider.SizeLarge }, provider.FaultConfig},
 		"no owner":       {nil, func(s *provider.Spec) { s.Owner = provider.Owner{} }, provider.FaultTerminal},
 		"other account":  {nil, func(s *provider.Spec) { s.Owner.AccountID = "x" }, provider.FaultTerminal},
 		"other cloud":    {nil, func(s *provider.Spec) { s.Owner.Provider = "boat" }, provider.FaultTerminal},
@@ -721,7 +722,7 @@ func TestReadyNeedsProof(t *testing.T) {
 	ends := func(d time.Duration) func(map[string]any) {
 		return set("endAt", time.Now().Add(d).UTC().Format(time.RFC3339))
 	}
-	size := func(c *Config) { c.Size = provider.SizeSmall }
+	sizeless := func(c *Config) { c.Size = provider.SizeUnset }
 	deny := func(c *Config) { c.DenyEgress = true }
 	some := func(c *Config) { c.Egress, c.DNS = []string{"a.com", "1.2.3.4"}, []string{"9.9.9.9", "1.1.1.1"} }
 	reap := func(c *Config) { c.ReaperOnly = true }
@@ -733,7 +734,6 @@ func TestReadyNeedsProof(t *testing.T) {
 		code   string // "" for a sandbox that is ready
 	}{
 		"untouched":               {nil, func(map[string]any) {}, 0, ""},
-		"right size":              {size, func(map[string]any) {}, 0, ""},
 		"no lifecycle":            {nil, drop("lifecycle"), config, "no_hard_delete"},
 		"pauses at the end":       {nil, set("lifecycle", map[string]any{"autoResume": false, "onTimeout": "pause"}), config, "no_hard_delete"},
 		"wakes up by itself":      {nil, set("lifecycle", map[string]any{"autoResume": true, "onTimeout": "kill"}), config, "no_hard_delete"},
@@ -754,9 +754,9 @@ func TestReadyNeedsProof(t *testing.T) {
 		"no envd":                 {nil, drop("envdVersion"), config, "old_envd"},
 		"no template":             {nil, drop("templateID"), config, "size_mismatch"},
 		"no size":                 {nil, set("cpuCount", 0), config, "size_mismatch"},
-		"another CPU count":       {size, set("cpuCount", 4), config, "size_mismatch"},
-		"other memory":            {size, set("memoryMB", 8192), config, "size_mismatch"},
-		"any size without a wish": {nil, func(d map[string]any) { d["cpuCount"], d["memoryMB"] = 7, 512 }, 0, ""},
+		"another CPU count":       {nil, set("cpuCount", 4), config, "size_mismatch"},
+		"other memory":            {nil, set("memoryMB", 8192), config, "size_mismatch"},
+		"any size without a wish": {sizeless, func(d map[string]any) { d["cpuCount"], d["memoryMB"] = 7, 512 }, 0, ""},
 		"no network":              {nil, drop("network"), isolation, "inbound_open"},
 		"public ports":            {nil, network(set("allowPublicTraffic", true)), isolation, "inbound_open"},
 		"perhaps public ports":    {nil, network(drop("allowPublicTraffic")), isolation, "inbound_open"},
@@ -800,19 +800,14 @@ func TestReadyNeedsProof(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := providertest.NewE2B(t)
-			if tt.config != nil {
-				reaper := Config{}
-				if tt.config(&reaper); reaper.ReaperOnly {
-					ref, s := started(t, adapter(t, c, nil))
-					c.Detail = tt.change
-					judge(t, adapter(t, c, tt.config), ref, s, tt.kind, tt.code)
-					return
+			ref, s := started(t, adapter(t, c, func(c *Config) {
+				if tt.config != nil {
+					tt.config(c)
 				}
-			}
-			a := adapter(t, c, tt.config)
-			ref, s := started(t, a)
+				c.ReaperOnly, c.Size = false, provider.SizeSmall
+			}))
 			c.Detail = tt.change
-			judge(t, a, ref, s, tt.kind, tt.code)
+			judge(t, adapter(t, c, tt.config), ref, s, tt.kind, tt.code)
 		})
 	}
 }
@@ -1445,7 +1440,7 @@ func TestSecretsStayPut(t *testing.T) {
 // offline is an Adapter on a cloud without a socket.
 func offline(t *testing.T, w wire) *Adapter {
 	t.Helper()
-	a, err := New(Config{Account: account(), Key: func() string { return "k" }, Template: "burst-base", Transport: w})
+	a, err := New(Config{Account: account(), Key: func() string { return "k" }, Template: "burst-base", Transport: w, Size: provider.SizeSmall})
 	if err != nil {
 		t.Fatal(err)
 	}

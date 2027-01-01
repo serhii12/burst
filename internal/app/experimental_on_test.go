@@ -315,7 +315,7 @@ func (c *smallE2B) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (c *smallE2B) adapter() provider.Provider {
-	a, err := e2b.New(e2b.Config{Account: provider.AccountKey{Provider: "e2b", AccountID: "a"}, Key: func() string { return "k" }, Transport: c, Template: "t"})
+	a, err := e2b.New(e2b.Config{Account: provider.AccountKey{Provider: "e2b", AccountID: "a"}, Key: func() string { return "k" }, Transport: c, Template: "t", Size: provider.SizeSmall})
 	if err != nil {
 		c.t.Fatal(err)
 	}

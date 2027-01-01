@@ -421,7 +421,7 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 		return refuse(provider.FaultTerminal, "attempt %d", s.Attempt)
 	case !sized:
 		return refuse(provider.FaultConfig, "size is not set")
-	case a.c.Size != provider.SizeUnset && s.Size != a.c.Size:
+	case s.Size != a.c.Size:
 		return refuse(provider.FaultConfig, "size %s, but this profile is set up for size %s", s.Size, a.c.Size)
 	case s.TTL <= 0 || s.TTL > maxTTL:
 		return refuse(provider.FaultConfig, "ttl %s: want up to %s", s.TTL, maxTTL)
