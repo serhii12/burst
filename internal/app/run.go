@@ -28,7 +28,9 @@ const (
 	maxJobs    = 10000
 	maxJobLine = 32 << 10
 	setupTime  = 5 * time.Minute
-	maxReport  = 256 << 20
+	maxReport  = engine.MaxReport
+
+	minShortKey = 20
 )
 
 type jobFlags struct {
@@ -264,14 +266,35 @@ func forAgents(j jobFlags, all []engine.Task) error {
 	}
 	for _, t := range all {
 		for _, v := range t.Job.Env {
-			for _, p := range []string{"sk-ant-", "sk-proj-", "boat_", "box_", "bxd_", "bxdm_", "dtn_", "fm2_", "ak-", "as-", "e2b_"} {
-				if strings.Contains(v.Value, p) {
-					return fmt.Errorf("--env-file: %s looks like a raw key (%s...), and a profile for agents takes none", v.Key, p)
-				}
+			if p := rawKey(v.Value); p != "" {
+				return fmt.Errorf("--env-file: %s looks like a raw key (%s...), and a profile for agents takes none", v.Key, p)
 			}
 		}
 	}
 	return nil
+}
+
+func rawKey(value string) (prefix string) {
+	for _, p := range []string{"sk-ant-", "sk-proj-", "boat_", "box_", "bxd_", "bxdm_", "dtn_", "fm2_", "e2b_"} {
+		if strings.Contains(value, p) {
+			return p
+		}
+	}
+	// These two are also ordinary text, as in "as-is" or "peak-load", so the rest must look random too: long,
+	// and more than lower case letters.
+	for word := range strings.FieldsFuncSeq(value, func(r rune) bool { return !alphanumeric(r) && r != '-' }) {
+		parts := strings.Split(word, "-")
+		for i, part := range parts[1:] {
+			if before := parts[i]; (before == "ak" || before == "as") && len(part) >= minShortKey && strings.ContainsFunc(part, func(r rune) bool { return r < 'a' }) {
+				return before + "-"
+			}
+		}
+	}
+	return ""
+}
+
+func alphanumeric(r rune) bool {
+	return r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
 }
 
 func (a *app) plan(ctx context.Context, j jobFlags, rd ready, tasks func(engine.Task) ([]engine.Task, error)) ([]engine.Task, time.Duration, error) {

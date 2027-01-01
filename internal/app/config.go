@@ -152,6 +152,14 @@ const (
 	reaperOnly
 )
 
+// The decoder ignores the case of a field and takes the last of two, so a second "Protected_IDs" would
+// open what the first one closes. Only accounts, profiles and reap keys have names of the user.
+func unambiguous(raw []byte) error {
+	return httpx.UnambiguousBut(raw, func(path []string) bool {
+		return len(path) == 1 && (path[0] == "accounts" || path[0] == "profiles") || slices.Equal(path, []string{"reap_keys", "files"})
+	})
+}
+
 // The file decides where keys come from, so it and its directory must be private.
 func loadConfig(path string, u use) (config, error) {
 	c := defaults()
@@ -159,7 +167,7 @@ func loadConfig(path string, u use) (config, error) {
 	if err != nil {
 		return c, err
 	}
-	if err := strict(raw, &c); err != nil {
+	if err := errors.Join(strict(raw, &c), unambiguous(raw)); err != nil {
 		return c, fmt.Errorf("config %s: %w", path, err)
 	}
 	c.dir = filepath.Dir(path)

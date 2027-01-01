@@ -28,6 +28,7 @@ import (
 
 	"github.com/serhii12/burst/internal/engine"
 	"github.com/serhii12/burst/internal/fsx"
+	"github.com/serhii12/burst/internal/guest"
 	"github.com/serhii12/burst/internal/lease"
 	"github.com/serhii12/burst/internal/provider"
 	"github.com/serhii12/burst/internal/provider/providertest"
@@ -1703,6 +1704,34 @@ func TestConfigIsStrict(t *testing.T) {
 	if write(append(raw, "{}"...)) == nil {
 		t.Error("text after the config")
 	}
+	guarded := base()
+	account(guarded, "boat-main")["protected_ids"] = []string{"bx_a"}
+	raw, _ = json.Marshal(guarded)
+	for _, tt := range []struct {
+		old, new string
+		ok       bool
+	}{
+		{`"protected_ids":["bx_a"]`, `"protected_ids":["bx_a"],"Protected_IDs":[]`, false},
+		{`"protected_ids":["bx_a"]`, `"protected_ids":["bx_a"],"protected_ids":[]`, false},
+		{`"protected_ids":["bx_a"]`, `"protected_ids":["bx_a"],"protected_id\u017f":[]`, false}, // a long s is an s to the decoder
+		{`"version":1`, `"version":1,"VERSION":1`, false},
+		{`"parallel":`, `"Parallel":1,"parallel":`, false},
+		{`"accounts":{`, `"Accounts":{},"accounts":{`, false},
+		{`"accounts":{`, `"accounts":{"labels":{"protected_ids":["bx_a"],"Protected_IDs":[]},`, false},
+		{`"reap_keys":{`, `"reap_keys":{"Files":{},`, false},
+	} {
+		text := strings.Replace(string(raw), tt.old, tt.new, 1)
+		if err := write([]byte(text)); text == string(raw) || err == nil || !strings.Contains(err.Error(), "same name twice") {
+			t.Errorf("%s: %v", tt.new, err)
+		}
+	}
+	twins := base() // the names of accounts and profiles belong to the user
+	object(t, twins, "accounts")["Boat-Main"] = map[string]any{"provider": "boat", "account_id": "team_other", "key_file": "k", "max_live": 1}
+	object(t, twins, "profiles")["Boat"] = map[string]any{"account": "Boat-Main"}
+	twins["order"] = []string{"ibx", "hvn", "boat", "a37eu", "Boat"}
+	if raw, _ = json.Marshal(twins); write(raw) != nil {
+		t.Errorf("two names that differ in case: %v", write(raw))
+	}
 	for name, change := range tests {
 		c := base()
 		change(c)
@@ -2538,9 +2567,28 @@ func TestCollectAsksForTheSizeOfTheRun(t *testing.T) {
 		t.Fatalf("no size in %s", raw)
 	}
 	os.WriteFile(file, old, 0o600) // as an older version wrote it
-	h.sizes = nil
-	if code, _, errs := h.run("collect", id); code != 0 || !slices.Equal(h.sizes, []provider.Size{provider.SizeUnset}) {
-		t.Errorf("exit %d, sizes %v\n%s", code, h.sizes, errs)
+	for name, want := range map[string]provider.Size{"small": provider.SizeSmall, "medium": provider.SizeMedium} {
+		h.edit(func(c map[string]any) { c["defaults"] = map[string]any{"size": name} })
+		h.sizes = nil
+		if code, _, errs := h.run("collect", id); code != 0 || !slices.Equal(h.sizes, []provider.Size{want}) {
+			t.Errorf("exit %d, sizes %v, want the default %s\n%s", code, h.sizes, name, errs)
+		}
+	}
+}
+
+// TestOnlyARealKeyIsRefusedForAnAgent: two prefixes are so short that ordinary settings hold them.
+func TestOnlyARealKeyIsRefusedForAnAgent(t *testing.T) {
+	key := strings.Repeat("aB3xY9", 4)[:22]
+	for value, raw := range map[string]bool{
+		"as-is": false, "--alias-foo": false, "peak-load": false, "break-fast": false, "/opt/has-bin:/usr/bin": false, "as-" + key[:8]: false,
+		"ak-": false, "as-internationalization": false, "has-" + key: false, "alias-" + key: false, "as-a-service-with-a-long-name-of-many-words": false,
+		"ak-" + key: true, "as-" + key: true, "https://ak-" + key + ":as-" + key + "@x.example": true, "Bearer as-" + key: true, "id=ak-" + key + ";": true,
+		"x-ak-" + key: true, "sk-ant-" + "api03-x": true, "e2b_" + key: true,
+	} {
+		tasks := []engine.Task{{Job: guest.Job{Env: []guest.EnvVar{{Key: "NAME", Value: value}}}}}
+		if err := forAgents(jobFlags{}, tasks); (err != nil) != raw || err != nil && strings.Contains(err.Error(), key) {
+			t.Errorf("%q: %v", value, err)
+		}
 	}
 }
 

@@ -199,7 +199,7 @@ func (h *host) crashed() lease.Lease {
 		t.Fatal(err)
 	}
 	p, o := profiles[0].Provider, h.signed(time.Hour)
-	held, denied, err := h.store().Reserve(t.Context(), lease.Lease{ID: o.Lease, Pool: o.Pool, Account: p.Traits().Account, Profile: "e2b", Expires: o.Expires}, lease.Limits{})
+	held, denied, err := h.store().Reserve(t.Context(), lease.Lease{ID: o.Lease, Pool: o.Pool, Account: p.Traits().Account, Profile: "e2b", Size: provider.SizeSmall, Expires: o.Expires}, lease.Limits{})
 	if err != nil || denied != nil {
 		t.Fatal(denied, err)
 	}

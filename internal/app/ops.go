@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -181,7 +182,8 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	rd, err := a.assemble(c, store, l.Size, runsJobs) // an unset size, from an older version, checks no size
+	usual, _ := provider.ParseSize(c.Defaults.Size) // an older version didn't write the size down
+	rd, err := a.assemble(c, store, cmp.Or(l.Size, usual), runsJobs)
 	if err != nil {
 		return 0, err
 	}
