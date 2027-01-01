@@ -534,7 +534,7 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 	}
 	defer log.Close()
 	began, noted, pause := time.Now(), time.Now(), time.Second
-	var busy, blind, last bool // what the last look found, whether it failed, and whether it came after hang
+	var busy, blind, last bool // what the last look found, whether it failed, and whether it counts as one after hang
 	r.enter(stageFollowing)
 	defer func() {
 		r.logLines(nil)
@@ -605,6 +605,7 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 			r.confirm()
 			l.StartAck = true
 		}
+		last = !time.Now().Before(hang) // a slow look that ends after hang is the last one too
 		if next == followMore {
 			continue
 		}

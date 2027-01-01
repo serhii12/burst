@@ -1197,6 +1197,32 @@ func TestABrokenReviewHidesNoToken(t *testing.T) {
 	}
 }
 
+// TestNoAcceptedPlaceholderIsCleanInAPatch: the scan of a sandbox and the scan of a patch have a grammar
+// each. What the first one takes for a login, the second one has to find.
+func TestNoAcceptedPlaceholderIsCleanInAPatch(t *testing.T) {
+	for value, login := range map[string]bool{
+		"bxds_": false, "bxds_abc": false, "bxds_1234567": false, "bxds_abc.defgh": false, "bxds_1234567é": false,
+		"bxds_12345678": true, "bxds_--__--__": true, "bxds_12345678.x": true, "bxds_" + strings.Repeat("aB3x", 6): true,
+	} {
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+			vm := providertest.NewShellGuest(t)
+			vm.Env = []string{"ANTHROPIC_API_KEY=" + value}
+			err := guest.New(func(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
+				return vm.Exec(ctx, provider.Command{CallID: "scan", Script: script, Timeout: limit})
+			}, vm.WorkDir(), "").AgentScan(t.Context(), provider.PostureAgentProxy)
+			if (err == nil) != login || err != nil && !strings.Contains(err.Error(), "agent_auth_missing") {
+				t.Errorf("the sandbox: %v", err)
+			}
+			file := filepath.Join(t.TempDir(), "p.patch")
+			os.WriteFile(file, []byte("+"+value+"\n"), 0o600)
+			if rule, hit, err := source.FileHoldsToken(t.Context(), file); hit != login || hit && rule != "proxy_placeholder" || err != nil {
+				t.Errorf("the patch: %q %v", rule, err)
+			}
+		})
+	}
+}
+
 // TestAGuestNamesNoLimitOfItsOwn: the sandbox says how large its report is, and that number must not
 // become the limit of the download.
 func TestAGuestNamesNoLimitOfItsOwn(t *testing.T) {

@@ -108,8 +108,9 @@ done
 [ ! -s /var/lib/tailscale/tailscaled.state ] || taint tailscaled.state
 ! env | grep -Eq "(^|[^A-Za-z0-9])($cloud)" || taint cloud_token_in_env
 [ "$MODE" != agent_proxy ] || ! env | grep -Eq "(^|[^A-Za-z0-9])($model)" || taint raw_agent_secret
-# No raw key is no proof of a login. Only the placeholder of the proxy shows that the agent can work.
-[ "$MODE" != agent_proxy ] || env | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=bxds_[A-Za-z0-9]' || { printf 'P0 agent_auth_missing\n'; exit 0; }
+# No raw key is no proof of a login. Only the placeholder of the proxy in a credential is one. Its
+# value must be one that FileHoldsToken finds in a patch too, whatever the locale says of a letter.
+[ "$MODE" != agent_proxy ] || env | LC_ALL=C grep -Eq '^[A-Za-z_][A-Za-z0-9_]*_(KEY|TOKEN|SECRET)=bxds_[A-Za-z0-9_-]{8}' || { printf 'P0 agent_auth_missing\n'; exit 0; }
 printf 'A1 ok\n'
 `
 

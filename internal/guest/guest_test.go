@@ -616,6 +616,13 @@ func TestAnAgentNeedsAProvenLogin(t *testing.T) {
 		"an empty key":                 {[]string{"ANTHROPIC_API_KEY="}, "agent_auth_missing"},
 		"only the prefix":              {[]string{"ANTHROPIC_API_KEY=bxds_"}, "agent_auth_missing"},
 		"a placeholder inside a value": {[]string{"NOTE=see bxds_" + long}, "agent_auth_missing"},
+		"a placeholder in a note":      {[]string{"NOTE=bxds_" + long}, "agent_auth_missing"},
+		"a name that only ends in key": {[]string{"MONKEY=bxds_" + long}, "agent_auth_missing"},
+		"a short placeholder":          {[]string{"ANTHROPIC_API_KEY=bxds_abc"}, "agent_auth_missing"},
+		"one character too few":        {[]string{"ANTHROPIC_API_KEY=bxds_1234567"}, "agent_auth_missing"},
+		"the shortest placeholder":     {[]string{"ANTHROPIC_API_KEY=bxds_12345678"}, ""},
+		"a token":                      {[]string{"ANTHROPIC_AUTH_TOKEN=bxds_" + long}, ""},
+		"a secret":                     {[]string{"PROXY_SECRET=bxds_" + long}, ""},
 		"a placeholder":                {[]string{"ANTHROPIC_API_KEY=bxds_" + long}, ""},
 		"a placeholder and a raw key":  {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "OTHER=sk-ant-" + "api03-x"}, "raw_agent_secret"},
 	} {

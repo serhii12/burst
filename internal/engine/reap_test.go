@@ -942,6 +942,46 @@ func TestAnOutageGivesAColdCollectNoMoreTime(t *testing.T) {
 	}
 }
 
+// slowPolls is a cloud that needs a while for each poll, and looks at the job at the end of it.
+type slowPolls struct {
+	*providertest.Fake
+	takes time.Duration
+	polls int
+}
+
+func (s *slowPolls) Exec(ctx context.Context, ref provider.Ref, c provider.Command) (provider.ExecResult, error) {
+	if strings.HasPrefix(c.Script, "# burst:poll\n") {
+		s.polls++
+		if err := sleep(ctx, s.takes); err != nil {
+			return provider.ExecResult{}, provider.AsFault(err)
+		}
+	}
+	return s.Fake.Exec(ctx, ref, c)
+}
+
+// TestASlowPollGivesAColdCollectNoMoreTime: a poll begins before the deadline of the job and finds it
+// busy after the deadline. One more poll would find a job that took too long and call it good.
+func TestASlowPollGivesAColdCollectNoMoreTime(t *testing.T) {
+	for _, ack := range []bool{true, false} {
+		t.Run(fmt.Sprintf("confirmed=%v", ack), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := providertest.NewFake("a")
+				f.NewGuest = scripted(func(_ string, g *providertest.ScriptedGuest) { g.Duration = 8 * time.Second })
+				l := newLab(t, profile("one", f))
+				dead := l.halt(lease.Running)
+				l.rewrite(dead.ID, func(ls *lease.Lease) { ls.StartAck, ls.RunUntil = ack, time.Now().Add(5*time.Second) })
+				slow := &slowPolls{Fake: f, takes: 6 * time.Second}
+				l.restart(profile("one", slow))
+				start := time.Now()
+				res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+				if ls := res.Lease; err != nil || ls.Outcome != lease.OutcomeInfraFailed || !strings.Contains(ls.Detail, "its own timeout") || ls.Phase != lease.Deleted || len(f.IDs()) != 0 || slow.polls != 1 || time.Since(start) >= 8*time.Second {
+					t.Errorf("after %s and %d polls: %+v %v", time.Since(start), slow.polls, ls, err)
+				}
+			})
+		})
+	}
+}
+
 // TestCollectNeverCrossesPostures: the profile got another posture since the sandbox was made. No
 // command may run there, but the sandbox still has to go.
 func TestCollectNeverCrossesPostures(t *testing.T) {
