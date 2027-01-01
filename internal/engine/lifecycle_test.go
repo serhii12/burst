@@ -241,7 +241,7 @@ func (l *lab) collected(tk Task) lease.Lease {
 		l.t.Fatal(err)
 	}
 	r := newRun(e, held, p, l.src)
-	r.upload = make(chan struct{}, 1)
+	r.turns.upload = make(chan struct{}, 1)
 	if err = r.create(ctx, provider.SizeSmall, 45*time.Minute, 1); err == nil {
 		r.enter(stagePreparing)
 		err = r.prepare(ctx, tk)

@@ -908,3 +908,286 @@ func TestPrintable(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+func TestPosturesNeverMix(t *testing.T) {
+	agent, login, plain := providertest.NewFake("a"), providertest.NewFake("b"), providertest.NewFake("c")
+	agent.T.Posture, login.T.Posture = provider.PostureAgentProxy, provider.PostureAgentLogin
+	l := newLab(t, profile("agent", agent), profile("agent2", agent), profile("login", login), profile("plain", plain))
+	for i, tt := range []struct {
+		names []string
+		ttl   time.Duration
+		want  string
+		why   string
+	}{
+		{nil, time.Hour, "plain", ""}, {nil, 13 * time.Hour, "plain", ""}, {[]string{"agent2", "agent"}, 12 * time.Hour, "agent2 agent", ""},
+		{[]string{"agent"}, 12*time.Hour + 1, "", "12h0m0s"}, {[]string{"plain", "agent"}, time.Hour, "", "postures"}, {[]string{"agent", "plain"}, time.Hour, "", "postures"},
+		{[]string{"login", "agent"}, time.Hour, "", "postures"}, {[]string{"plain", "agent"}, 48 * time.Hour, "", "postures"},
+	} {
+		got, err := l.engine.Check(tt.names, tt.ttl, 1)
+		if strings.Join(got.Profiles, " ") != tt.want || (err == nil) != (tt.want != "") || err != nil && !strings.Contains(err.Error(), tt.why) {
+			t.Errorf("%d: %+v %v", i, got, err)
+		}
+	}
+	if res := l.wave(t.Context(), 1, nil); res[0].Lease.Profile != "plain" || res[0].Lease.Posture != provider.PostureStrict || agent.Calls("preflight")+login.Calls("preflight") != 0 {
+		t.Errorf("%+v", res[0].Lease)
+	}
+	l.restart(profile("agent", agent))
+	if _, err := l.engine.Check(nil, time.Hour, 1); err == nil || !strings.Contains(err.Error(), "--profile agent") {
+		t.Errorf("an agent profile stands in for a strict one: %v", err)
+	}
+	w := WaveSpec{Source: l.src, Tasks: []Task{task("true")}, Profiles: []string{"agent"}, Size: provider.SizeSmall, TTL: time.Hour, RetryAfterStart: true}
+	if _, err := l.engine.Wave(t.Context(), w); err == nil || agent.Calls("create") != 0 {
+		t.Errorf("agent work can be paid for twice: %v", err)
+	}
+}
+
+// TestALostCreateStaysADebt: the reply of the create is lost, and the list doesn't show the sandbox
+// for a while. Two empty looks prove nothing, so nobody tries again and the slot stays taken.
+func TestALostCreateStaysADebt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFoggy()
+		f.DropCreateReply = func(int) bool { return true }
+		f.hidden["vm0001"] = true
+		p := profile("one", f)
+		p.Account.MaxLive = 1
+		l := newLab(t, p)
+		res := l.wave(t.Context(), 1, func(w *WaveSpec) { w.MaxAttempts = 5 })
+		if ls := l.only(); ls.Phase != lease.Creating || !ls.Debt() || ls.Outcome != lease.OutcomeInfraFailed || ExitCode(res, false) != ExitDebt || f.Calls("create") != 1 || provider.AsFault(res[0].Err).Code != "unresolved_create" {
+			t.Errorf("%d creates, exit %d, %+v %v", f.Calls("create"), ExitCode(res, false), ls, res[0].Err)
+		}
+		if again := l.wave(t.Context(), 1, nil); ExitCode(again, false) != ExitDebt || f.Calls("create") != 1 {
+			t.Errorf("the slot is free again: %d creates, %+v", f.Calls("create"), again[0].Lease)
+		}
+		delete(f.hidden, "vm0001") // the list has caught up
+		if rep, err := l.engine.Reap(t.Context(), reapOptions()); err != nil || rep.ExitCode() != ExitOK || len(f.IDs()) != 0 || l.only().Phase != lease.Deleted {
+			t.Errorf("%v, left %v, %+v %v", reasons(rep), f.IDs(), l.only(), err)
+		}
+	})
+}
+
+// TestEachResultComesAsItsJobEnds: a caller acts on one result while the other sandboxes still run.
+func TestEachResultComesAsItsJobEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := providertest.NewFake("a")
+		f.NewGuest = scripted(func(id string, g *providertest.ScriptedGuest) {
+			n := 0
+			fmt.Sscanf(id, "vm%d", &n)
+			g.Duration = time.Duration(n) * 3 * time.Minute
+		})
+		l := newLab(t, profile("one", f))
+		var mu sync.Mutex
+		var order []int
+		start := time.Now()
+		res := l.wave(t.Context(), 3, func(w *WaveSpec) {
+			w.OnResult = func(r Result) {
+				mu.Lock()
+				defer mu.Unlock()
+				order = append(order, r.Index)
+				if held, free, err := l.store.TryAcquire(r.Lease.ID); err != nil || !free {
+					t.Errorf("the lease of job %d is still held: %v", r.Index, err)
+				} else {
+					held.Release(t.Context())
+				}
+				if left := 3 - len(order); r.Lease.Phase != lease.Deleted || r.Lease.Outcome != lease.OutcomeOK || len(f.IDs()) != left || time.Since(start) > time.Duration(len(order))*3*time.Minute+time.Minute {
+					t.Errorf("result %d after %s, sandboxes %v, %+v", len(order), time.Since(start), f.IDs(), r.Lease)
+				}
+			}
+		})
+		slices.Sort(order)
+		if !slices.Equal(order, []int{0, 1, 2}) || res[0].Index != 0 || res[2].Index != 2 {
+			t.Errorf("results of %v", order)
+		}
+	})
+	t.Run("a retry gives one", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := providertest.NewFake("a")
+			f.Fail = func(op string, n int) error {
+				if op == "create" && n == 1 {
+					return fault(provider.FaultCapacity, provider.EffectRejected)
+				}
+				return nil
+			}
+			n := 0
+			newLab(t, profile("one", f)).wave(t.Context(), 1, func(w *WaveSpec) { w.OnResult = func(Result) { n++ } })
+			if n != 1 || f.Calls("create") != 2 {
+				t.Errorf("%d results after %d creates", n, f.Calls("create"))
+			}
+		})
+	})
+}
+
+// TestALargeWaveIsKindToEverybody: fifty jobs end at once. Only some of them bring their work home at
+// the same time, and while they are quiet their polls fit the rate limit of a cloud.
+func TestALargeWaveIsKindToEverybody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := providertest.NewFake("a")
+		var polls, busy, peak atomic.Int32
+		f.NewGuest = scripted(func(_ string, g *providertest.ScriptedGuest) {
+			g.Duration = 20 * time.Minute
+			g.Steps = func(step string) error {
+				switch step {
+				case "poll":
+					polls.Add(1)
+				case "export":
+					now := busy.Add(1)
+					for old := peak.Load(); now > old && !peak.CompareAndSwap(old, now); old = peak.Load() {
+					}
+					time.Sleep(3 * time.Second)
+					busy.Add(-1)
+				}
+				return nil
+			}
+		})
+		l := newLab(t, profile("one", f))
+		tasks := make([]Task, 50)
+		for i := range tasks {
+			tasks[i] = task("true")
+			tasks[i].Reports = []string{"out"}
+			tasks[i].NoPatch = true
+			tasks[i].Job.Timeout = 30 * time.Minute
+		}
+		res := l.wave(t.Context(), 0, func(w *WaveSpec) { w.Tasks, w.TTL = tasks, time.Hour })
+		if ExitCode(res, false) != ExitOK || len(f.IDs()) != 0 || peak.Load() != 4 {
+			t.Errorf("exit %d, left %v, %d downloads at once", ExitCode(res, false), f.IDs(), peak.Load())
+		}
+		if n := polls.Load(); n > 50*20*60/15*5/4 || n < 50*20*60/15/2 {
+			t.Errorf("%d polls in 20 minutes", n)
+		}
+	})
+	for parallel, want := range map[int]time.Duration{0: briefLull, 1: briefLull, 10: briefLull, 15: 7500 * time.Millisecond, 20: 10 * time.Second, 30: longLull, 50: longLull} {
+		if got := lullOf(parallel); got != want {
+			t.Errorf("%d at once: %s, want %s", parallel, got, want)
+		}
+	}
+}
+
+func TestACancelWinsOverAFreeSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newLab(t, profile("one", providertest.NewFake("a")))
+		held, p, err := l.engine.gate.place(t.Context(), l.engine.profiles, lease.Lease{Pool: l.pool, Wave: l.src.Wave}, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.Release(t.Context())
+		r, free := newRun(l.engine, held, p, l.src), make(chan struct{}, 1)
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		for range 50 { // a select picks one of two ready cases at random
+			if err := r.turn(canceled, free); err == nil || len(free) != 0 {
+				t.Fatalf("took a slot after the cancel: %v, %d taken", err, len(free))
+			}
+		}
+		for range 50 { // the slot and the cancel come at the same moment
+			free <- struct{}{}
+			ctx, cancel := context.WithCancel(t.Context())
+			got := make(chan error)
+			go func() { got <- r.turn(ctx, free) }()
+			synctest.Wait()
+			<-free
+			cancel()
+			if err := <-got; err == nil || len(free) != 0 {
+				t.Fatalf("took a slot together with the cancel: %v, %d taken", err, len(free))
+			}
+		}
+		l.store.RequestCancel(held.Lease().ID)
+		if err := r.turn(t.Context(), free); !errors.Is(err, errCanceled) || len(free) != 0 {
+			t.Errorf("the marker of a cancel: %v, %d taken", err, len(free))
+		}
+
+		// The job has ended, so its work still comes home. The cancel comes while it waits in the queue.
+		r.enter(stagePreparing)
+		r.enter(stageStarting)
+		r.enter(stageCollecting)
+		free <- struct{}{}
+		time.AfterFunc(10*time.Second, func() { <-free })
+		ctx, stop := context.WithCancel(t.Context())
+		time.AfterFunc(5*time.Second, stop)
+		done, start := 0, time.Now()
+		err = r.save(ctx, free, time.Hour, func(ctx context.Context) error { done++; return ctx.Err() })
+		if err != nil || done != 1 || len(free) != 0 || time.Since(start) != 10*time.Second {
+			t.Errorf("%v after %s, %d times, %d slots taken", err, time.Since(start), done, len(free))
+		}
+		free <- struct{}{} // and this one never comes back
+		start = time.Now()
+		if err := r.save(t.Context(), free, 7*time.Second, func(context.Context) error { done++; return nil }); err == nil || done != 1 || time.Since(start) != 7*time.Second {
+			t.Errorf("%v after %s", err, time.Since(start))
+		}
+	})
+}
+
+// TestAnAgentSandboxWithALoginGetsNoSource: the scan comes before the upload, and it closes the lane.
+func TestAnAgentSandboxWithALoginGetsNoSource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := providertest.NewFake("a")
+		f.T.Posture = provider.PostureAgentProxy
+		f.NewGuest = scripted(func(_ string, g *providertest.ScriptedGuest) { g.Login = ".npmrc" })
+		l := newLab(t, profile("one", f))
+		res := l.wave(t.Context(), 5, func(w *WaveSpec) { w.Profiles, w.Parallel = []string{"one"}, 1 })
+		if ExitCode(res, false) != ExitInfra || f.Calls("put") != 0 || f.Calls("create") != 1 || len(f.IDs()) != 0 {
+			t.Errorf("exit %d, %d creates, %d uploads, left %v", ExitCode(res, false), f.Calls("create"), f.Calls("put"), f.IDs())
+		}
+	})
+}
+
+func TestAPatchOfAnAgentMayHoldNoToken(t *testing.T) {
+	token := "ghp_" + strings.Repeat("aB3x", 9)
+	for posture, want := range map[provider.Posture]lease.Outcome{provider.PostureStrict: lease.OutcomeOK, provider.PostureAgentProxy: lease.OutcomePatchRejected} {
+		t.Run(string(want), func(t *testing.T) {
+			t.Parallel()
+			f := shellFake(t)
+			f.T.Posture = posture
+			l := newDiskLab(t, profile("one", f))
+			l.realSource()
+			l.engine.patchDir = filepath.Join(t.TempDir(), "patches")
+			res := l.wave(t.Context(), 0, func(w *WaveSpec) {
+				w.Tasks, w.Profiles = []Task{task("echo '" + token + "' >> a.txt")}, []string{"one"}
+			})
+			ls := res[0].Lease
+			_, quarantine := os.Stat(filepath.Join(l.engine.patchDir, ls.ID+".rejected.quarantine"))
+			if ls.Outcome != want || (quarantine == nil) != (posture != provider.PostureStrict) || len(f.IDs()) != 0 {
+				t.Errorf("%+v, quarantine %v", ls, quarantine)
+			}
+			v, err := patch.LoadVerdict(t.Context(), l.store.Path(ls.ID, "verdict.json"))
+			if raw := fmt.Sprintf("%+v", v); err != nil || strings.Contains(raw, "secret:") != (posture != provider.PostureStrict) || strings.Contains(raw, token) {
+				t.Errorf("%+v %v", v, err)
+			}
+		})
+	}
+}
+
+// TestAReviewWaitsForItsTurn: the sandbox is gone by then, so the wait costs nothing, and the lease
+// gets its verdict before the slot goes to the next one.
+func TestAReviewWaitsForItsTurn(t *testing.T) {
+	f := shellFake(t)
+	l := newDiskLab(t, profile("one", f))
+	l.realSource()
+	dead := l.collected(task("echo two >> a.txt"))
+	held, _, err := l.store.TryAcquire(dead.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release(t.Context())
+	r := newRun(l.engine, held, l.engine.profiles[0], l.src)
+	r.state, r.claim, r.turns.review = resumed(dead), ours, make(chan struct{}, reviewsAtOnce)
+	for range 2 {
+		r.turns.review <- struct{}{}
+	}
+	done := make(chan struct{})
+	go func() { r.finish(t.Context()); close(done) }()
+	for len(f.IDs()) != 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case <-done:
+		t.Fatal("a third review at once")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if len(l.log("finished")) != 0 {
+		t.Error("the end came before the review")
+	}
+	<-r.turns.review
+	<-done
+	if ls := held.Lease(); ls.Outcome != lease.OutcomeOK || ls.Verdict != patch.Clean || len(r.turns.review) != 1 {
+		t.Errorf("%d slots taken, %+v", len(r.turns.review), ls)
+	}
+}

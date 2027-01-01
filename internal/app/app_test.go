@@ -57,6 +57,8 @@ type host struct {
 	repo   string
 	clouds map[string]*providertest.Cloud
 	fake   *providertest.Fake
+	agent  *providertest.Fake // for a profile with the option "posture"
+	sizes  []provider.Size    // that Adapters were made for
 	policy string
 	stdin  string
 	skew   time.Duration          // of the clocks of the clouds
@@ -170,6 +172,10 @@ func object(t *testing.T, c map[string]any, keys ...string) map[string]any {
 
 func (h *host) build(p part) (provider.Provider, guestOptions, error) {
 	if p.account.Provider == "fake" {
+		h.sizes = append(h.sizes, p.size)
+		if bytes.Contains(p.options, []byte("posture")) {
+			return h.agent, guestOptions{}, nil
+		}
 		return h.fake, guestOptions{}, nil
 	}
 	c := h.clouds[p.account.Provider]
@@ -1636,6 +1642,11 @@ func TestKitFilesMatchTheBinary(t *testing.T) {
 	if got, err := reaper.reapers(keys, "burst/test", buildProvider); err != nil || len(got) != 4 {
 		t.Errorf("%d reapers (%v)", len(got), err)
 	}
+	for host, accounts := range map[string]map[string]accountConfig{"a job host": c.Accounts, "a reaper host": reaper.Accounts} {
+		if len(accounts["boat-main"].ProtectedIDs) == 0 {
+			t.Errorf("%s has no example of protected_ids", host)
+		}
+	}
 	for _, name := range c.Order {
 		p, a := c.Profiles[name], c.Accounts[c.Profiles[name].Account]
 		if _, _, err := buildProvider(part{account: provider.AccountKey{Provider: a.Provider, AccountID: a.AccountID}, options: p.Options, maxSource: p.MaxSourceBytes}); err != nil {
@@ -1668,10 +1679,14 @@ func TestConfigIsStrict(t *testing.T) {
 			delete(object(t, c, "profiles"), "ibx")
 			c["order"] = []string{"hvn", "boat", "a37eu"}
 		},
-		"order misses one": func(c map[string]any) { c["order"] = []string{"hvn", "boat", "a37eu"} },
-		"order twice":      func(c map[string]any) { c["order"] = []string{"ibx", "ibx", "hvn", "boat", "a37eu"} },
-		"deny exception":   func(c map[string]any) { object(t, c, "source")["deny"] = []string{"!.env"} },
-		"relative dir":     func(c map[string]any) { c["patch_dir"] = "x" },
+		"order misses one":     func(c map[string]any) { c["order"] = []string{"hvn", "boat", "a37eu"} },
+		"order twice":          func(c map[string]any) { c["order"] = []string{"ibx", "ibx", "hvn", "boat", "a37eu"} },
+		"deny exception":       func(c map[string]any) { object(t, c, "source")["deny"] = []string{"!.env"} },
+		"no protected ID":      func(c map[string]any) { account(c, "boat-main")["protected_ids"] = []string{""} },
+		"a list as one ID":     func(c map[string]any) { account(c, "boat-main")["protected_ids"] = []string{"bx_a bx_b"} },
+		"a protected ID twice": func(c map[string]any) { account(c, "boat-main")["protected_ids"] = []string{"bx_a", "bx_a"} },
+		"too large a report":   func(c map[string]any) { object(t, c, "defaults")["max_report"] = 256<<20 + 1 },
+		"relative dir":         func(c map[string]any) { c["patch_dir"] = "x" },
 	}
 	dir := filepath.Join(t.TempDir(), "burst")
 	os.Mkdir(dir, 0o700)
@@ -2429,5 +2444,131 @@ func TestTheSkillCheckHasTeeth(t *testing.T) {
 		if found := checkSkill([]byte(tt.text), "burst"); (len(found) == 0) != (tt.want == "") || !strings.Contains(strings.Join(found, "\n"), tt.want) {
 			t.Errorf("%s: %v, want %q", name, found, tt.want)
 		}
+	}
+}
+
+// withAgents gives the host a second account, whose profile has the posture of an agent.
+func withAgents(t *testing.T) *host {
+	h := newHost(t, "fake")
+	h.agent = providertest.NewFake("acct-agent")
+	h.agent.T.Posture = provider.PostureAgentProxy
+	h.agent.NewGuest = func(string) providertest.Guest { return providertest.NewShellGuest(t) }
+	h.edit(func(c map[string]any) {
+		object(t, c, "accounts")["agents"] = map[string]any{"provider": "fake", "account_id": "acct-agent", "key_file": "secrets/fake.key", "max_live": 50}
+		object(t, c, "profiles")["agent"] = map[string]any{"account": "agents", "options": map[string]any{"posture": "agent_proxy"}}
+		c["order"] = []string{"agent", "fake"}
+	})
+	return h
+}
+
+func TestAnAgentProfileNeedsItsName(t *testing.T) {
+	t.Parallel()
+	h := withAgents(t)
+	if code, _, errs := h.run("run", "--repo", h.repo, "--no-patch", "--ttl", "13h", "--", "true"); code != 0 || h.leases()[0].Profile != "fake" || h.agent.Calls("preflight") != 0 || strings.Contains(errs, "warning") {
+		t.Errorf("without a profile: exit %d, %d preflights of the agent\n%s", code, h.agent.Calls("preflight"), errs)
+	}
+	keys := filepath.Join(h.home, "env")
+	os.WriteFile(keys, []byte("MODEL_KEY=sk-ant-"+"api03-x\n"), 0o600)
+	harmless := filepath.Join(h.home, "env2")
+	os.WriteFile(harmless, []byte("DISABLE_TRAFFIC=1\n"), 0o600)
+	made := h.fake.Calls("create")
+	for _, tt := range []struct {
+		flags []string
+		why   string
+	}{
+		{[]string{"--profile", "fake,agent"}, "different postures"},
+		{[]string{"--profile", "agent,fake"}, "different postures"},
+		{[]string{"--profile", "agent", "--ttl", "12h1m"}, "12h0m0s"},
+		{[]string{"--profile", "agent", "--retry-after-start"}, "paid twice"},
+		{[]string{"--profile", "agent", "--env-file", keys}, "raw key"},
+		{[]string{"--profile", "agent", "--max-report", "268435457"}, "--max-report"},
+		{[]string{"--profile", "agent", "--max-report", "-1"}, "--max-report"},
+	} {
+		code, out, _ := h.run(append(append([]string{"run", "--json", "--repo", h.repo}, tt.flags...), "--", "true")...)
+		if e := lastError(out); code != 4 || !strings.Contains(e.Message, tt.why) || strings.Contains(out, "sk-ant-api03") {
+			t.Errorf("%v: exit %d %s", tt.flags, code, out)
+		}
+	}
+	if n := h.fake.Calls("create"); n != made || h.agent.Calls("create") != 0 {
+		t.Errorf("%d and %d sandboxes", n-made, h.agent.Calls("create"))
+	}
+	code, out, errs := h.run("run", "--json", "--repo", h.repo, "--profile", "agent", "--ttl", "12h", "--env-file", harmless, "--no-patch", "--max-report", "268435456", "--size", "l", "--", "bash", "-c", "echo $DISABLE_TRAFFIC")
+	l := h.leases()[1]
+	if code != 0 || !strings.Contains(out, `"index":0,"lease":"`+l.ID+`","profile":"agent","posture":"agent_proxy"`) || !strings.Contains(out, `"text":"1\n"`) {
+		t.Errorf("exit %d\n%s%s", code, out, errs)
+	}
+	if l.Posture != provider.PostureAgentProxy || l.Size != provider.SizeLarge || l.TimeoutNS != int64(30*time.Minute) || l.MaxReport != 256<<20 || !l.StartAck || l.RunUntil.IsZero() {
+		t.Errorf("%+v", l)
+	}
+	if _, out, _ := h.run("status", "--json", l.ID); !strings.Contains(out, `"posture":"agent_proxy"`) {
+		t.Error(out)
+	}
+	h.agent.Fail = func(op string, _ int) error {
+		if op == "create" {
+			return provider.Reject(provider.FaultCapacity, "fake", op, "full")
+		}
+		return nil
+	}
+	made = h.agent.Calls("create")
+	if h.run("run", "--repo", h.repo, "--profile", "agent", "--", "true"); h.agent.Calls("create") != made+1 {
+		t.Errorf("an agent gets %d tries by default", h.agent.Calls("create")-made)
+	}
+}
+
+// TestCollectAsksForTheSizeOfTheRun: an Adapter compares a sandbox with the size it was made for.
+func TestCollectAsksForTheSizeOfTheRun(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	h.fake.Fail = refuseDeletes
+	h.run("run", "--repo", h.repo, "--no-patch", "--size", "l", "--", "true")
+	id := h.leases()[0].ID
+	h.fake.Fail = nil
+	h.sizes = nil
+	if code, _, errs := h.run("collect", id); code != 0 || !slices.Equal(h.sizes, []provider.Size{provider.SizeLarge}) {
+		t.Errorf("exit %d, sizes %v\n%s", code, h.sizes, errs)
+	}
+	file := h.store().Path(id, "lease.json")
+	raw, _ := os.ReadFile(file)
+	old := bytes.Replace(raw, []byte(`"size": 3,`), nil, 1)
+	if bytes.Equal(raw, old) {
+		t.Fatalf("no size in %s", raw)
+	}
+	os.WriteFile(file, old, 0o600) // as an older version wrote it
+	h.sizes = nil
+	if code, _, errs := h.run("collect", id); code != 0 || !slices.Equal(h.sizes, []provider.Size{provider.SizeUnset}) {
+		t.Errorf("exit %d, sizes %v\n%s", code, h.sizes, errs)
+	}
+}
+
+// TestNoReaperTouchesAProtectedSandbox goes from the config file to the cloud, on a host with jobs and
+// on one that only reaps.
+func TestNoReaperTouchesAProtectedSandbox(t *testing.T) {
+	for _, stateless := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stateless=%v", stateless), func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, "fake")
+			h.fake.Fail = refuseDeletes
+			h.run("run", "--repo", h.repo, "--no-patch", "--", "true") // leaves vm0001 with good labels
+			h.fake.Fail = nil
+			asked := h.fake.Calls("delete")
+			h.edit(func(c map[string]any) {
+				object(t, c, "accounts", "fake-main")["protected_ids"] = []string{"vm0001"}
+				if stateless {
+					c["profiles"], c["order"] = map[string]any{}, []string{}
+				}
+			})
+			args := []string{"reap", "--json"}
+			if stateless {
+				args = append(args, "--stateless")
+			}
+			code, out, errs := h.run(args...)
+			if code == 0 || !strings.Contains(out, `"action":"alert","reason":"unverified","id":"vm0001"`) || h.fake.Calls("delete") != asked || len(h.fake.IDs()) != 1 {
+				t.Errorf("exit %d, %d deletes, left %v\n%s%s", code, h.fake.Calls("delete")-asked, h.fake.IDs(), out, errs)
+			}
+			h.edit(func(c map[string]any) { delete(object(t, c, "accounts", "fake-main"), "protected_ids") })
+			if h.run(args...); !stateless && len(h.fake.IDs()) != 0 {
+				t.Errorf("left %v without the protection", h.fake.IDs())
+			}
+		})
 	}
 }

@@ -336,13 +336,13 @@ func TestE2BDeletionThatDoesNothing(t *testing.T) {
 	})
 }
 
-// TestE2BCreateWithoutAnAnswer writes down what the engine does today with a list that lags.
-// After two seconds it takes the sandbox for never made, and only a later reap finds it.
+// TestE2BCreateWithoutAnAnswer: a list that lags proves nothing, so the lease stays open as a debt
+// until a reap finds the sandbox.
 func TestE2BCreateWithoutAnAnswer(t *testing.T) {
 	for name, tt := range map[string]struct {
-		lag       time.Duration
-		conflict  string
-		abandoned bool
+		lag      time.Duration
+		conflict string
+		debt     bool
 	}{
 		"in the list at once":  {0, "idempotency_in_progress", false},
 		"after one second":     {time.Second, "idempotency_in_progress", false},
@@ -362,9 +362,9 @@ func TestE2BCreateWithoutAnAnswer(t *testing.T) {
 					t.Fatalf("%d creates, %+v %v", c.creates, res, err)
 				}
 				l := res[0].Lease
-				if tt.abandoned {
-					if l.Phase != lease.Abandoned || l.Debt() || c.deletes != 0 || c.labels == "" {
-						t.Errorf("the engine has learned to wait, so change this test and docs/providers.md: %+v, %d deletions", l, c.deletes)
+				if tt.debt {
+					if l.Phase != lease.Creating || engine.ExitCode(res, false) != engine.ExitDebt || c.deletes != 0 || c.labels == "" {
+						t.Errorf("%+v, %d deletions", l, c.deletes)
 					}
 				} else if l.Phase != lease.Deleted || l.RemoteID != "vm" || c.labels != "" {
 					t.Errorf("%+v, %d deletions", l, c.deletes)

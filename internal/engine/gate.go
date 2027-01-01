@@ -136,7 +136,7 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 		}
 		t := p.Provider.Traits()
 		l2 := draft
-		l2.ID, l2.Account, l2.Profile, l2.AwakeMiB = provider.NewLeaseID(), t.Account, p.Name, t.AwakeMiB
+		l2.ID, l2.Account, l2.Profile, l2.AwakeMiB, l2.Posture = provider.NewLeaseID(), t.Account, p.Name, t.AwakeMiB, t.Posture
 		l2.Expires = time.Now().Add(ttl).UTC().Truncate(time.Second)
 		switch l.state {
 		case laneUnchecked:

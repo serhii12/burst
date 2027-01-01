@@ -995,7 +995,7 @@ func TestALeaseWithAnOpenDeletionHadASandbox(t *testing.T) {
 		l := newLab(t, profile("one", f))
 		dead := l.halt(lease.Creating)
 		f.hidden["vm0001"] = true
-		time.Sleep(48 * time.Minute)
+		time.Sleep(58 * time.Minute)
 		return l, f, dead
 	}
 	t.Run("alive", func(t *testing.T) {

@@ -63,7 +63,7 @@ func resumed(l lease.Lease) runState {
 	switch l.Phase {
 	case lease.Reserved, lease.Creating:
 		s.stage = stageCreating
-	case lease.Running: // the start may never have happened, and starting twice is safe
+	case lease.Running:
 		s.stage, s.started = stageStarting, true
 	case lease.Collecting:
 		s.stage, s.started = stageCollecting, true
@@ -108,6 +108,12 @@ func (s runState) repeated() runState {
 	if s.stage == stageStarting {
 		s.work = lease.Work{}
 	}
+	return s
+}
+
+// barren keeps everything in the sandbox: no job ran there, or nobody may trust its work.
+func (s runState) barren() runState {
+	s.started = false
 	return s
 }
 
@@ -158,6 +164,7 @@ const (
 	followStop
 	followEnded
 	followLost
+	followAbsent
 )
 
 const overflow = "the log went over its limit, the rest was cut"
@@ -165,7 +172,7 @@ const overflow = "the log went over its limit, the rest was cut"
 type watch struct {
 	halted  bool
 	left    time.Duration
-	overdue bool
+	overdue bool // after a look that found the job still busy, so a job that ended in time stays good
 	quiet   time.Duration
 }
 
@@ -187,6 +194,8 @@ func heard(res guest.PollResult, offset int64) (followAction, lease.Work) {
 	switch {
 	case res.Lost:
 		return followLost, lease.Work{}
+	case res.Absent:
+		return followAbsent, lease.Work{}
 	case offset < res.Size:
 		return followMore, lease.Work{}
 	case res.Done:

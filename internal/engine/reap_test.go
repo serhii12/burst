@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -39,7 +40,7 @@ func (l *lab) halt(at lease.Phase) lease.Lease {
 	}
 	defer held.Release(ctx)
 	r := newRun(e, held, p, l.src)
-	r.upload = make(chan struct{}, 1)
+	r.turns.upload = make(chan struct{}, 1)
 	step := func(err error) {
 		l.t.Helper()
 		if err != nil {
@@ -198,10 +199,15 @@ func TestReapMatrix(t *testing.T) {
 			f.Vanish("vm0001")
 			return 20 * time.Minute, nil
 		}, nil, 0, 0},
+		{"create that never was, expired but too early", func(l *lab, f *providertest.Fake) (time.Duration, func(*ReapOptions)) {
+			l.halt(lease.Creating)
+			f.Vanish("vm0001")
+			return 56 * time.Minute, nil
+		}, nil, 0, 0},
 		{"create that never was, after expiry", func(l *lab, f *providertest.Fake) (time.Duration, func(*ReapOptions)) {
 			l.halt(lease.Creating)
 			f.Vanish("vm0001")
-			return 48 * time.Minute, nil
+			return 58 * time.Minute, nil
 		}, []string{"close:never_created"}, 0, 0},
 		{"dead before create", func(l *lab, _ *providertest.Fake) (time.Duration, func(*ReapOptions)) {
 			l.halt(lease.Reserved)
@@ -769,4 +775,197 @@ func TestARetriedReviewIsNeverOkBeforeItsEnd(t *testing.T) {
 	if err != nil || looks != 1 || res.Lease.Outcome != lease.OutcomePatchRejected || !res.Lease.Unreviewed || res.Lease.Verdict != "" {
 		t.Errorf("%d looks, %+v %v", looks, res.Lease, err)
 	}
+}
+
+// TestAColdCollectNeverStartsTheJob: nobody can tell whether the first start still arrives, so a
+// second one could run the job twice.
+func TestAColdCollectNeverStartsTheJob(t *testing.T) {
+	for name, tt := range map[string]struct {
+		arrives time.Duration // of the first start, after the controller died. Zero is never
+		change  func(*lease.Lease)
+		outcome lease.Outcome
+		detail  string
+		took    time.Duration // at most
+		exports int
+	}{
+		"the start never left":       {0, nil, lease.OutcomeInfraFailed, "start_unconfirmed", 15 * time.Second, 0},
+		"the start arrives late":     {5 * time.Second, nil, lease.OutcomeOK, "", 4 * time.Minute, 1},
+		"a confirmed start vanished": {0, func(l *lease.Lease) { l.StartAck = true }, lease.OutcomeInfraFailed, "wrapper_lost", 5 * time.Second, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := providertest.NewFake("a")
+				var g *providertest.ScriptedGuest
+				var mu sync.Mutex
+				var steps []string
+				f.NewGuest = scripted(func(_ string, made *providertest.ScriptedGuest) {
+					g = made
+					g.Duration = 3 * time.Minute
+					g.Steps = func(step string) error { mu.Lock(); defer mu.Unlock(); steps = append(steps, step); return nil }
+				})
+				l := newLab(t, profile("one", f))
+				dead := l.halt(lease.Ready)
+				l.rewrite(dead.ID, func(ls *lease.Lease) {
+					ls.Phase, ls.RunUntil, ls.Reports = lease.Running, time.Now().Add(10*time.Minute), []string{"out"}
+					if tt.change != nil {
+						tt.change(ls)
+					}
+				})
+				if tt.arrives > 0 {
+					time.AfterFunc(tt.arrives, func() {
+						g.Exec(context.WithoutCancel(t.Context()), provider.Command{Script: "# burst:start\n"})
+					})
+				}
+				l.restart(profile("one", f))
+				start, late := time.Now(), 0
+				if tt.arrives > 0 {
+					late = 1 // the one of the dead controller
+				}
+				res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+				ls := res.Lease
+				if err != nil || ls.Outcome != tt.outcome || !strings.Contains(ls.Detail, tt.detail) || ls.Phase != lease.Deleted || len(f.IDs()) != 0 || time.Since(start) > tt.took {
+					t.Errorf("after %s: %+v %v", time.Since(start), ls, err)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				count := func(want string) (n int) {
+					for _, step := range steps {
+						if step == want {
+							n++
+						}
+					}
+					return n
+				}
+				if count("start") != late || count("poll") == 0 || count("export") != tt.exports || (late == 1) != (ls.StartAck && tt.change == nil) {
+					t.Errorf("%v, %+v", steps, ls)
+				}
+			})
+		})
+	}
+}
+
+// TestAColdCollectKeepsTheDeadlineOfTheJob: the job had ten minutes, and its sandbox lives for much
+// longer. One that ended in time stays good, however late somebody asks.
+func TestAColdCollectKeepsTheDeadlineOfTheJob(t *testing.T) {
+	for name, tt := range map[string]struct {
+		takes, asleep, took time.Duration
+		log                 int
+		outcome             lease.Outcome
+	}{
+		"a wrapper that hangs":         {5 * time.Hour, 0, 12 * time.Minute, 0, lease.OutcomeInfraFailed},
+		"ended in time, asked in time": {time.Minute, 0, 2 * time.Minute, 0, lease.OutcomeOK},
+		"ended in time, asked late":    {time.Minute, 20 * time.Minute, time.Minute, 0, lease.OutcomeOK},
+		"asked late, with a long log":  {time.Minute, 20 * time.Minute, time.Minute, 5 << 20, lease.OutcomeOK},
+		"hangs, and asked late":        {5 * time.Hour, 20 * time.Minute, time.Minute, 0, lease.OutcomeInfraFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := providertest.NewFake("a")
+				f.NewGuest = scripted(func(_ string, g *providertest.ScriptedGuest) {
+					g.Duration, g.Log = tt.takes, strings.Repeat("x", tt.log)
+				})
+				l := newLab(t, profile("one", f))
+				dead := l.halt(lease.Running)
+				l.rewrite(dead.ID, func(ls *lease.Lease) { ls.StartAck, ls.RunUntil = true, time.Now().Add(10*time.Minute) })
+				time.Sleep(tt.asleep)
+				start := time.Now()
+				res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+				if err != nil || res.Lease.Outcome != tt.outcome || res.Lease.Phase != lease.Deleted || time.Since(start) > tt.took || res.Lease.LogOffset != int64(tt.log) {
+					t.Errorf("after %s: %+v %v", time.Since(start), res.Lease, err)
+				}
+			})
+		})
+	}
+}
+
+// TestCollectNeverCrossesPostures: the profile got another posture since the sandbox was made. No
+// command may run there, but the sandbox still has to go.
+func TestCollectNeverCrossesPostures(t *testing.T) {
+	for _, now := range []provider.Posture{provider.PostureStrict, provider.PostureAgentProxy, provider.PostureAgentLogin} {
+		for _, then := range []provider.Posture{provider.PostureStrict, provider.PostureAgentProxy} {
+			for _, at := range []lease.Phase{lease.Running, lease.Collecting} {
+				t.Run(fmt.Sprintf("%q to %q/%s", then, now, at), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						f := providertest.NewFake("a")
+						f.T.Posture = then
+						l := newLab(t, profile("one", f))
+						dead := l.halt(at)
+						if dead.Posture != then {
+							t.Fatalf("%+v", dead)
+						}
+						l.rewrite(dead.ID, func(ls *lease.Lease) { ls.Reports = []string{"out"} })
+						f.T.Posture = now
+						commands := f.Calls("exec") + f.Calls("put") + f.Calls("get")
+						res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+						sent := f.Calls("exec") + f.Calls("put") + f.Calls("get") - commands
+						if err != nil || res.Lease.Phase != lease.Deleted || len(f.IDs()) != 0 || (sent == 0) != (now != then) {
+							t.Errorf("%d commands, left %v, %+v %v", sent, f.IDs(), res.Lease, err)
+						}
+						if at == lease.Running && (res.Lease.Outcome == lease.OutcomeOK) != (now == then) {
+							t.Errorf("%+v", res.Lease)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestACollectScansAnAgentSandboxFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := providertest.NewFake("a")
+		f.T.Posture = provider.PostureAgentProxy
+		var g *providertest.ScriptedGuest
+		var steps []string
+		f.NewGuest = scripted(func(_ string, made *providertest.ScriptedGuest) { g = made })
+		l := newLab(t, profile("one", f))
+		dead := l.halt(lease.Running)
+		g.Login, g.Steps = "raw_agent_secret", func(step string) error { steps = append(steps, step); return nil }
+		res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+		if err != nil || res.Lease.Outcome != lease.OutcomeInfraFailed || !strings.Contains(res.Lease.Detail, "raw_agent_secret") || !slices.Equal(steps, []string{"agent-scan"}) || len(f.IDs()) != 0 {
+			t.Errorf("%v, left %v, %+v %v", steps, f.IDs(), res.Lease, err)
+		}
+	})
+}
+
+// TestAProtectedSandboxOutlivesEveryReaper: a golden template carries the labels of a lease, by an
+// accident or by an attack. Both kinds of reaper report it, and nothing touches it.
+func TestAProtectedSandboxOutlivesEveryReaper(t *testing.T) {
+	for _, stateless := range []bool{false, true} {
+		for _, known := range []bool{false, true} { // whether a lease and a receipt here name it too
+			t.Run(fmt.Sprintf("stateless=%v/known=%v", stateless, known), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := providertest.NewFake("a")
+					guarded := profile("one", provider.Protect(f, []string{"other", "vm0001"}))
+					l := newLab(t, profile("one", f))
+					dead := l.halt(lease.Running)
+					if known {
+						if err := l.store.KeepReceipt(lease.Receipt{Account: f.Key, RemoteID: dead.RemoteID, Lease: dead.ID, Asked: time.Now().UTC()}); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						l.store.Disk().RemoveAll(l.store.Path(dead.ID))
+					}
+					l.restart(guarded)
+					time.Sleep(3 * time.Hour)
+					o, before := reapOptions(), f.Calls("inspect")
+					o.Stateless = stateless
+					rep, err := l.engine.Reap(t.Context(), o)
+					if err != nil || rep.ExitCode() == ExitOK || !slices.Contains(reasons(rep), "alert:unverified") || f.Calls("delete") != 0 || f.Calls("inspect") != before || len(f.IDs()) != 1 {
+						t.Errorf("exit %d, %v, %d deletes, left %v, %v", rep.ExitCode(), reasons(rep), f.Calls("delete"), f.IDs(), err)
+					}
+				})
+			})
+		}
+	}
+	synctest.Test(t, func(t *testing.T) { // the same for a collect
+		f := providertest.NewFake("a")
+		l := newLab(t, profile("one", f))
+		dead := l.halt(lease.Running)
+		l.restart(profile("one", provider.Protect(f, []string{dead.RemoteID})))
+		commands := f.Calls("exec")
+		if res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false); err == nil || !res.Lease.Debt() || f.Calls("delete") != 0 || f.Calls("exec") != commands || len(f.IDs()) != 1 {
+			t.Errorf("%+v %v", res.Lease, err)
+		}
+	})
 }

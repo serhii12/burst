@@ -343,11 +343,11 @@ func samples(t *testing.T) []sample {
 			engine.Event{Time: at, Kind: "log", Lease: id, Task: "lint", Profile: "fast", Text: "größe <ok> 漢字\n"},
 			engine.Event{Time: at, Kind: "exported"}),
 		sampleOf(t, "ResultRecord",
-			resultLine{Event: "result", Lease: id, Task: "lint", Profile: "fast", Outcome: lease.OutcomeJobFailed, Cleanup: lease.CleanupConfirmed, Exit: &exit, Verdict: patch.Warn, Patch: sum, Report: "report", Skipped: []string{"big.bin"}, Detail: "exit 7", Next: "burst apply " + id + " --check"},
+			resultLine{Event: "result", Index: new(3), Lease: id, Task: "lint", Profile: "fast", Posture: provider.PostureAgentProxy, Outcome: lease.OutcomeJobFailed, Cleanup: lease.CleanupConfirmed, Exit: &exit, Verdict: patch.Warn, Patch: sum, Report: "report", Skipped: []string{"big.bin"}, Detail: "exit 7", Next: "burst apply " + id + " --check"},
 			resultOf(lease.Lease{Outcome: lease.OutcomeInfraFailed})),
 		sampleOf(t, "DoneRecord", doneLine{Event: "done", Wave: wave, Exit: engine.ExitDebt, Next: "burst reap"}, doneLine{Event: "done", Wave: wave}),
 		sampleOf(t, "StatusRecord",
-			statusLine{Event: "status", Lease: id, Wave: wave, Task: "lint", Pool: "p0123456789abcdef", Account: account, Profile: "fast", Phase: lease.Deleting, Attempt: 2, Created: at, Updated: at, Expires: later,
+			statusLine{Event: "status", Lease: id, Wave: wave, Task: "lint", Pool: "p0123456789abcdef", Account: account, Profile: "fast", Posture: provider.PostureAgentLogin, Phase: lease.Deleting, Attempt: 2, Created: at, Updated: at, Expires: later,
 				RemoteID: remote, Repo: "/work/repo", Outcome: lease.OutcomeOK, Exit: &exit, Cleanup: lease.CleanupRemoving, Evidence: lease.EvidenceProvider, Detail: "slow", Patch: sum, PatchBytes: 9007199254740993, Verdict: patch.Clean, Report: "report", Skipped: []string{"big.bin"}, Debt: true},
 			statusOf(lease.Lease{ID: id, Pool: "p0123456789abcdef", Account: account, Profile: "fast", Phase: lease.Reserved, Created: at, Updated: at, Expires: later, Cleanup: lease.CleanupNone})),
 		sampleOf(t, "VerdictRecord",
@@ -632,7 +632,7 @@ func TestWireEnums(t *testing.T) {
 		"ExitCode": exits, "EventKind": kinds, "CheckLevel": levels, "VerdictLevel": append(verdicts, ""), "ErrorCode": constants(own, of("errorCode")),
 		"Outcome": constants(leases, of("Outcome")), "Cleanup": constants(leases, of("Cleanup")), "Phase": constants(leases, of("Phase")),
 		"Evidence": constants(leases, of("Evidence")), "ReapAction": constants(engines, of("reapAction")),
-		"DemoStep": constants(own, of("demoStep")),
+		"DemoStep": constants(own, of("demoStep")), "Posture": {provider.PostureAgentProxy.String(), provider.PostureAgentLogin.String()},
 	} {
 		var got []string
 		for _, raw := range d.Defs.get(name).Enum {
@@ -713,7 +713,7 @@ func (h *host) checkWire(args []string, code int, out string) {
 		}
 	}
 	grammar, known := map[string]string{
-		"run": `^E*R*(X?D|X)$`, "wave": `^E*R*(X?D|X)$`, "collect": `^E*R*(X?D|X)$`, "status": `^S*X?$`, "apply": `^V?X?$`,
+		"run": `^E*R*(X?D|X)$`, "wave": `^[ER]*(X?D|X)$`, "collect": `^E*R*(X?D|X)$`, "status": `^S*X?$`, "apply": `^V?X?$`,
 		"reap": `^P?X?$`, "doctor": `^C*X?$`, "cancel": `^X?$`, "prune": `^X?$`, "init": `^X?$`,
 		"demo": `^(D{4}|X)$`, "version": `^[VX]$`, "upgrade": `^[VX]$`,
 	}[args[0]]
@@ -1483,6 +1483,52 @@ type gated struct {
 
 func (g *gated) Write(p []byte) (int, error) { <-g.open; return g.output.Write(p) }
 
+// TestAFullQueueLosesOnlyLiveLines: more output than memory should hold. A record is never lost, the
+// stream says where lines are missing, and nobody ever waits.
+func TestAFullQueueLosesOnlyLiveLines(t *testing.T) {
+	out := &gated{open: make(chan struct{})}
+	a := &app{json: true, stdout: newOutlet(out, t.Context().Done(), nil)}
+	a.Stdout, a.Stderr = a.stdout, io.Discard
+	text := strings.Repeat("x", 1<<20) + "\n"
+	log := func() { a.event(engine.Event{Time: time.Now(), Kind: "log", Task: "t", Text: text}) }
+	began := make(chan struct{})
+	go func() {
+		defer close(began)
+		for range 50 {
+			log()
+		}
+		a.event(engine.Event{Time: time.Now(), Kind: "deleting"})
+		a.tell(engine.Result{Lease: lease.Lease{Outcome: lease.OutcomeOK}}, new(0))
+	}()
+	select {
+	case <-began:
+	case <-time.After(20 * time.Second):
+		t.Fatal("a worker waits for the reader")
+	}
+	close(out.open)
+	if err := a.stdout.flush(); err != nil {
+		t.Fatal(err)
+	}
+	log() // there is room again
+	if code := a.summary(t.Context(), "w1", false, engine.ExitOK, nil); code != engine.ExitOK {
+		t.Errorf("exit %d", code)
+	}
+	a.stdout.flush()
+	d, kinds := readSchema(t), []string{}
+	for text := range strings.Lines(out.String()) {
+		var rec struct{ Event string }
+		if _, bad := d.recordOf([]byte(text)); len(bad) > 0 {
+			t.Fatalf("%.200q: %q", text, bad)
+		}
+		json.Unmarshal([]byte(text), &rec)
+		kinds = append(kinds, rec.Event)
+	}
+	kept := slices.Index(kinds, "warning")
+	if kept < 25 || kept > 32 || !slices.Equal(kinds[kept:], []string{"warning", "deleting", "result", "log", "done"}) {
+		t.Errorf("%d lines, then %v", kept, kinds[max(kept, 0):])
+	}
+}
+
 // TestAStoppedCommandGivesAStalledReaderUp: after a Ctrl-C burst must end, also when nobody reads.
 func TestAStoppedCommandGivesAStalledReaderUp(t *testing.T) {
 	for name, stop := range map[string]func(leaving, abort chan struct{}){
@@ -1503,5 +1549,31 @@ func TestAStoppedCommandGivesAStalledReaderUp(t *testing.T) {
 			t.Errorf("%s: a reader that was given up gets more", name)
 		}
 		close(out.open)
+	}
+}
+
+// TestResultsComeWhileOthersRun: the second job waits for a file that the test makes only after it saw the
+// result of the first one.
+func TestResultsComeWhileOthersRun(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	gate := filepath.Join(h.home, "gate")
+	h.stdin = `{"name":"slow","command":"while [ ! -e '` + gate + `' ]; do sleep 0.1; done"}` + "\n" + `{"name":"quick","argv":["true"]}` + "\n"
+	var live output
+	go func() {
+		for !strings.Contains(live.String(), `{"event":"result","index":1,"lease":"`) && t.Context().Err() == nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if ids := h.fake.IDs(); len(ids) != 1 || strings.Contains(live.String(), `"index":0`) {
+			t.Errorf("at the first result: %v", ids)
+		}
+		os.WriteFile(gate, nil, 0o600)
+	}()
+	code, out, errs := h.runCtx(t.Context(), &live, "wave", "--repo", h.repo, "--jobs", "-", "--parallel", "2", "--no-patch", "--timeout", "1m", "--json")
+	if code != 0 || strings.Count(out, `"event":"result"`) != 2 || strings.Contains(out, `"posture"`) {
+		t.Errorf("exit %d\n%s%s", code, out, errs)
+	}
+	if code, out, _ := h.run("collect", h.leases()[0].ID, "--json"); code != 0 || strings.Contains(out, `"index"`) {
+		t.Errorf("collect: exit %d %s", code, out)
 	}
 }

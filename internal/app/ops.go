@@ -173,11 +173,15 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 	if err := a.allowed(ctx, "--out", *out); err != nil {
 		return 0, err
 	}
-	rd, err := a.start(ctx, provider.SizeUnset, runsJobs)
+	c, store, err := a.load(ctx, runsJobs)
 	if err != nil {
 		return 0, err
 	}
-	l, err := find(rd.store, pos[0])
+	l, err := find(store, pos[0])
+	if err != nil {
+		return 0, err
+	}
+	rd, err := a.assemble(c, store, l.Size, runsJobs) // an unset size, from an older version, checks no size
 	if err != nil {
 		return 0, err
 	}
@@ -211,7 +215,8 @@ func (a *app) collect(ctx context.Context, args []string) (int, error) {
 			code, copyErr = combineExit(code, engine.ExitInfra), &codedError{codeInfra, "burst status " + l.ID, copyErr}
 		}
 	}
-	return a.summary(ctx, l.Wave, results, code, copyErr), copyErr
+	a.tell(res, nil)
+	return a.summary(ctx, l.Wave, res.Debt(), code, copyErr), copyErr
 }
 
 func copyBundle(ctx context.Context, from, to string) error {
@@ -295,6 +300,13 @@ func (a *app) apply(ctx context.Context, args []string) (int, error) {
 	}
 	pol := c.patchPolicy()
 	pol.AllowPath = allow
+	if l.Posture != provider.PostureStrict { // a new policy reviews the patch again, and knows nothing of tokens
+		if rule, hit, err := source.FileHoldsToken(ctx, s.Path(l.ID, l.PatchSHA+".patch")); err != nil {
+			return 0, err
+		} else if hit {
+			return engine.ExitJobFailed, fmt.Errorf("the patch holds a secret (%s): %w", rule, patch.ErrRefused)
+		}
+	}
 	verdict, err = patch.Apply(ctx, patch.ApplyOptions{
 		Repo: dir, File: s.Path(l.ID, l.PatchSHA+".patch"), Verdict: verdict, Policy: pol, Skipped: l.Skipped,
 		Base:  patch.Base{Tree: src.Manifest.BaseTree, ObjectFormat: src.Manifest.ObjectFormat, Objects: source.ObjectsPath(src.Dir)},

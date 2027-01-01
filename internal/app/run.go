@@ -28,6 +28,7 @@ const (
 	maxJobs    = 10000
 	maxJobLine = 32 << 10
 	setupTime  = 5 * time.Minute
+	maxReport  = 256 << 20
 )
 
 type jobFlags struct {
@@ -36,7 +37,7 @@ type jobFlags struct {
 	noPatch, binary, late, ignored, strict      bool
 	skipOnCancel                                bool
 	attempts                                    int
-	maxLog                                      int64
+	maxLog, maxReport                           int64
 	include, report                             list
 }
 
@@ -59,6 +60,7 @@ func (j *jobFlags) register(f *flag.FlagSet) {
 	f.Var(&j.report, "report", "file or directory to bring home (repeat)")
 	f.IntVar(&j.attempts, "attempts", 0, "tries per job before it starts")
 	f.Int64Var(&j.maxLog, "max-log", 0, "log limit of each job in bytes")
+	f.Int64Var(&j.maxReport, "max-report", 0, "limit of all reports of a job in bytes, up to 256 MiB")
 }
 
 func (a *app) run(ctx context.Context, args []string) (int, error) {
@@ -198,8 +200,15 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 	if j.profiles != "" {
 		w.Profiles = strings.Split(j.profiles, ",")
 	}
-	if err := rd.engine.Check(w.Profiles, ttl, 0); err != nil {
+	chosen, err := rd.engine.Check(w.Profiles, ttl, 0)
+	if err != nil {
 		return 0, refuse(codeConfig, "burst doctor", err)
+	}
+	if chosen.Posture != provider.PostureStrict {
+		if err := forAgents(j, all); err != nil {
+			return 0, refuse(codeUsage, "", err)
+		}
+		w.MaxAttempts = cmp.Or(j.attempts, 1)
 	}
 	repo, err := a.repo(ctx, j.repo)
 	if err != nil {
@@ -218,10 +227,10 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		return 0, refuse(codeExport, "", err)
 	}
 	defer unlock()
-	if err := rd.engine.Check(w.Profiles, ttl, src.Manifest.Bytes); err != nil {
+	if chosen, err = rd.engine.Check(w.Profiles, ttl, src.Manifest.Bytes); err != nil {
 		return 0, refuse(codeExport, "", err)
 	}
-	for _, r := range rd.engine.Preflight(ctx, w.Profiles) {
+	for _, r := range rd.engine.Preflight(ctx, chosen.Profiles) {
 		for _, text := range r.Info.Warnings {
 			a.errorf("warning: %s: %s", r.Profile, text)
 		}
@@ -230,11 +239,39 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		}
 	}
 	w.Source = src
+	if a.json {
+		w.OnResult = func(r engine.Result) { a.tell(r, &r.Index) }
+	}
 	results, err := rd.engine.Wave(ctx, w)
 	if err != nil {
 		return 0, refuse(codeConfig, "burst doctor", err)
 	}
-	return a.summary(ctx, src.Wave, results, engine.ExitCode(results, ctx.Err() != nil), nil), nil
+	debt := false
+	for _, r := range results {
+		debt = debt || r.Debt()
+		if !a.json {
+			a.tell(r, nil)
+		}
+	}
+	return a.summary(ctx, src.Wave, debt, engine.ExitCode(results, ctx.Err() != nil), nil), nil
+}
+
+// A start that is repeated pays for the tokens of the agent twice, and in its sandbox only the cloud
+// may hand out a key.
+func forAgents(j jobFlags, all []engine.Task) error {
+	if j.late {
+		return errors.New("--retry-after-start is only for a strict profile, because an agent would be paid twice")
+	}
+	for _, t := range all {
+		for _, v := range t.Job.Env {
+			for _, p := range []string{"sk-ant-", "sk-proj-", "boat_", "box_", "bxd_", "bxdm_", "dtn_", "fm2_", "ak-", "as-", "e2b_"} {
+				if strings.Contains(v.Value, p) {
+					return fmt.Errorf("--env-file: %s looks like a raw key (%s...), and a profile for agents takes none", v.Key, p)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (a *app) plan(ctx context.Context, j jobFlags, rd ready, tasks func(engine.Task) ([]engine.Task, error)) ([]engine.Task, time.Duration, error) {
@@ -282,6 +319,9 @@ func (a *app) baseTask(ctx context.Context, j jobFlags, rd ready) (engine.Task, 
 	t.AllowBinary, t.Reports = j.binary || c.Patch.AllowBinary, j.report
 	if j.binary && !c.Patch.AllowBinary {
 		return t, 0, errors.New("--allow-binary also needs patch.allow_binary in the config, because the review uses it")
+	}
+	if t.MaxReport = cmp.Or(j.maxReport, c.Defaults.MaxReport); t.MaxReport < 0 || t.MaxReport > maxReport {
+		return t, 0, fmt.Errorf("--max-report must be 1 to %d", maxReport)
 	}
 	t.Job.Setup, t.Job.MaxLog = j.setup, j.maxLog
 	if t.Job.MaxLog == 0 {
@@ -420,19 +460,18 @@ func (a *app) export(ctx context.Context, repo string, j jobFlags, rd ready) (en
 	return src, unlock, nil
 }
 
-func (a *app) summary(ctx context.Context, wave string, results []engine.Result, code int, after error) int {
-	debt := false
-	for _, r := range results {
-		l := a.shown(r.Lease)
-		debt = debt || r.Debt()
-		if a.json {
-			rec := resultOf(l)
-			rec.Next = resultNext(r)
-			line(a, rec)
-			continue
-		}
+func (a *app) tell(r engine.Result, index *int) {
+	l := a.shown(r.Lease)
+	if !a.json {
 		a.errorf("%s", describe(l))
+		return
 	}
+	rec := resultOf(l)
+	rec.Index, rec.Next = index, resultNext(r)
+	line(a, rec)
+}
+
+func (a *app) summary(ctx context.Context, wave string, debt bool, code int, after error) int {
 	if after != nil {
 		a.problem("collect", code, after)
 	}

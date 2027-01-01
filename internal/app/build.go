@@ -229,7 +229,7 @@ func (c config) profiles(s secrets, size provider.Size, agent string, build buil
 			continue
 		}
 		out = append(out, engine.Profile{
-			Name: name, Provider: p, MaxLive: pc.MaxLive, GuestUser: guest.GuestUser, WaitDocker: guest.WaitDocker, Tools: pc.RequireTools,
+			Name: name, Provider: provider.Protect(p, ac.ProtectedIDs), MaxLive: pc.MaxLive, GuestUser: guest.GuestUser, WaitDocker: guest.WaitDocker, Tools: pc.RequireTools,
 			BootTimeout: time.Duration(pc.BootTimeout), NativeDelete: c.Policy.RequireNativeDelete,
 			Account: engine.Account{MaxLive: ac.MaxLive, PerMinute: ac.StartsPerMin, PerHour: ac.StartsPerHour, PerDay: ac.StartsPerDay},
 		})
@@ -267,7 +267,7 @@ func (c config) reapers(s secrets, agent string, build builder) ([]engine.Profil
 			errs = append(errs, fmt.Errorf("account %s: %w", name, err))
 			continue
 		}
-		out = append(out, engine.Profile{Name: "reap-" + name, Provider: p})
+		out = append(out, engine.Profile{Name: "reap-" + name, Provider: provider.Protect(p, ac.ProtectedIDs)})
 	}
 	return out, errors.Join(errs...)
 }

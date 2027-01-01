@@ -517,6 +517,8 @@ func (s *sweep) close(ctx context.Context, held *lease.Held) bool {
 	f := localFacts{phase: l.Phase, named: l.RemoteID != "", elsewhere: elsewhere, dry: s.o.DryRun, damaged: s.damaged}
 	if f.young = !time.Now().After(l.Expires.Add(s.o.Skew)); l.Phase == lease.Reserved {
 		f.young = time.Since(l.Updated) < s.o.CreateGrace
+	} else if l.Phase == lease.Creating {
+		f.young = !time.Now().After(l.Expires.Add(s.o.Skew + s.o.CreateGrace))
 	}
 	switch f.verdict() {
 	case localAstray:
