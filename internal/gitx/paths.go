@@ -14,6 +14,9 @@ func SecretPaths() []string {
 		".npmrc", ".netrc", ".pypirc", ".git-credentials",
 		"*.tfstate*", "*.tfvars",
 		"**/.aws/credentials", "**/.ssh/**", "**/.gnupg/**", "**/.git/**", ".git",
+		".claude.json", "**/.claude/.credentials.json", "**/.claude/projects/**", "**/.codex/auth.json", "**/.codex/sessions/**",
+		"**/.config/gh/hosts.yml", "**/.config/ascii/**", "**/.config/boxd/**", "**/.config/gcloud/**",
+		"**/.docker/config.json", "**/.kube/config", "**/.cargo/credentials*",
 	}
 }
 

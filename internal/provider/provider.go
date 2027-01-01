@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"iter"
 	"time"
@@ -99,6 +100,53 @@ func ParseSize(s string) (Size, bool) {
 	return SizeUnset, false
 }
 
+// Posture says whose credentials a sandbox may hold. A strict one holds none.
+type Posture uint8
+
+const (
+	PostureStrict Posture = iota
+	PostureAgentProxy
+	PostureAgentLogin
+)
+
+func (p Posture) String() string {
+	switch p {
+	case PostureAgentProxy:
+		return "agent_proxy"
+	case PostureAgentLogin:
+		return "agent_login"
+	}
+	return ""
+}
+
+func ParsePosture(s string) (Posture, bool) {
+	switch s {
+	case "":
+		return PostureStrict, true
+	case "agent_proxy":
+		return PostureAgentProxy, true
+	case "agent_login":
+		return PostureAgentLogin, true
+	}
+	return PostureStrict, false
+}
+
+func (p Posture) MarshalText() ([]byte, error) {
+	if p > PostureAgentLogin {
+		return nil, fmt.Errorf("posture %d is unknown", uint8(p))
+	}
+	return []byte(p.String()), nil
+}
+
+func (p *Posture) UnmarshalText(text []byte) error {
+	got, ok := ParsePosture(string(text))
+	if !ok {
+		return fmt.Errorf("posture %q is unknown", SafeCode(string(text)))
+	}
+	*p = got
+	return nil
+}
+
 type Traits struct {
 	Provider       string
 	Account        AccountKey
@@ -107,6 +155,7 @@ type Traits struct {
 	MaxSourceBytes int64
 	RunsAsRoot     bool
 	AwakeMiB       int64
+	Posture        Posture
 }
 
 type AccountInfo struct {
