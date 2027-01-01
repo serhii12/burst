@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,11 +34,12 @@ type ShellGuest struct {
 	Env   []string
 
 	killPIDOnly bool
+	t           testing.TB
 
 	mu       sync.Mutex
 	runs     int
 	gone     bool
-	sessions []int
+	sessions map[int]bool // true while the command runs
 	running  sync.WaitGroup
 }
 
@@ -53,7 +53,7 @@ func NewShellGuest(t testing.TB) *ShellGuest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &ShellGuest{Root: dir}
+	g := &ShellGuest{Root: dir, t: t, sessions: map[int]bool{}}
 	for _, d := range []string{g.home(), filepath.Join(dir, "tmp")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -93,15 +93,8 @@ func (g *ShellGuest) Destroy() {
 	sessions := g.sessions
 	g.sessions = nil
 	g.mu.Unlock()
-	for range 300 {
-		left := members(sessions)
-		for _, pid := range left {
-			syscall.Kill(pid, syscall.SIGKILL)
-		}
-		if len(left) == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !g.end(sessions) {
+		return
 	}
 	g.running.Wait()
 	for range 3 {
@@ -118,19 +111,37 @@ func (g *ShellGuest) Destroy() {
 	}
 }
 
-func members(sessions []int) []int {
-	if len(sessions) == 0 {
-		return nil
-	}
-	out, _ := exec.Command("ps", "-axo", "pid=").Output()
-	var found []int
-	for _, field := range strings.Fields(string(out)) {
-		pid, _ := strconv.Atoi(field)
-		if sid, _, errno := syscall.RawSyscall(syscall.SYS_GETSID, uintptr(pid), 0, 0); errno == 0 && slices.Contains(sessions, int(sid)) {
-			found = append(found, pid)
+func (g *ShellGuest) end(sessions map[int]bool) bool {
+	for sid, running := range sessions {
+		if !running && syscall.Kill(sid, 0) != syscall.ESRCH { // nobody can get the PID while the session has members
+			delete(sessions, sid)
 		}
 	}
-	return found
+	if len(sessions) == 0 {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(g.t.Context()), 5*time.Second)
+	defer cancel()
+	for {
+		out, err := exec.CommandContext(ctx, "ps", "-axo", "pid=").Output()
+		if err != nil {
+			g.t.Errorf("the simulated sandbox can't see its processes, so some may live on: %v", err)
+			return false
+		}
+		left := 0
+		for _, field := range strings.Fields(string(out)) {
+			pid, _ := strconv.Atoi(field)
+			sid, _, errno := syscall.RawSyscall(syscall.SYS_GETSID, uintptr(pid), 0, 0)
+			if _, ours := sessions[int(sid)]; ours && errno == 0 {
+				syscall.Kill(pid, syscall.SIGKILL)
+				left++
+			}
+		}
+		if left == 0 {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func (g *ShellGuest) in(s string) string {
@@ -206,15 +217,15 @@ func (g *ShellGuest) run(cmd *exec.Cmd) error {
 		g.mu.Unlock()
 		return err
 	}
-	g.sessions = append(g.sessions, cmd.Process.Pid)
+	g.sessions[cmd.Process.Pid] = true
 	g.running.Add(1)
 	g.mu.Unlock()
 	defer g.running.Done()
 	err := cmd.Wait()
-	if len(members([]int{cmd.Process.Pid})) == 0 { // the PID can go to a stranger now
-		g.mu.Lock()
-		g.sessions = slices.DeleteFunc(g.sessions, func(sid int) bool { return sid == cmd.Process.Pid })
-		g.mu.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.gone {
+		g.sessions[cmd.Process.Pid] = false
 	}
 	return err
 }

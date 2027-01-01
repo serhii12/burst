@@ -1023,3 +1023,56 @@ func TestDestroyEndsEachProcess(t *testing.T) {
 		})
 	}
 }
+
+type complaints struct {
+	testing.TB
+	said []string
+}
+
+func (c *complaints) Errorf(format string, args ...any) {
+	c.said = append(c.said, fmt.Sprintf(format, args...))
+}
+
+func TestDestroySaysThatItIsBlind(t *testing.T) {
+	for name, ps := range map[string]string{"a broken ps": "exit 1", "a ps that hangs": "exec sleep 20"} {
+		t.Run(name, func(t *testing.T) {
+			heard := &complaints{TB: t}
+			g := NewShellGuest(heard)
+			g.killPIDOnly = true
+			pids, bin := filepath.Join(t.TempDir(), "pids"), t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\n"+ps+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			begun := time.Now()
+			_, err := g.spawn(t.Context(), []string{"bash", "-c", `sleep 20 >/dev/null 2>&1 & echo $! > "$1"`, "x", pids}, time.Second)
+			if took := time.Since(begun); err != nil || took > time.Second {
+				t.Errorf("the command took %s: %v", took, err)
+			}
+			g.Destroy()
+			left := alive(t, pids)
+			for _, pid := range left {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+			if len(left) != 1 || len(heard.said) != 1 {
+				t.Errorf("%d processes live on, and Destroy says %q", len(left), heard.said)
+			}
+		})
+	}
+}
+
+// TestDestroySparesStrangers: the PID of a command that has ended can go to anybody.
+func TestDestroySparesStrangers(t *testing.T) {
+	stranger := exec.Command("sleep", "20")
+	stranger.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := stranger.Start(); err != nil {
+		t.Fatal(err)
+	}
+	g := NewShellGuest(t)
+	g.sessions = map[int]bool{stranger.Process.Pid: false}
+	g.Destroy()
+	stranger.Process.Signal(syscall.SIGTERM)
+	if err := stranger.Wait(); err == nil || err.Error() != "signal: terminated" {
+		t.Errorf("the stranger ended with %v", err)
+	}
+}
