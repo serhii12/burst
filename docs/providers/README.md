@@ -9,7 +9,7 @@ Pick a provider, follow its guide, then run `burst doctor`. Each guide has five 
 | Provider | Status | Build | Native delete | Template required? | Setup guide |
 |---|---|---|---|---|---|
 | **Boat** | Verified live 2026-12-31 | Default | No. Boat stops the sandbox and erases its disk | No | [boat.md](boat.md) |
-| **Heaven** | Simulated (OpenAPI pinned 2026-12-31) | Default | No. Heaven stops the sandbox | No | [heaven.md](heaven.md) |
+| **Heaven** | Verified live 2027-01-01 | Default | No. Heaven stops the sandbox | No | [heaven.md](heaven.md) |
 | **InstaBox** | Simulated (OpenAPI pinned 2026-12-31) | Default | Yes, in any state | Yes. Use `agent-browser` | [instabox.md](instabox.md) |
 | **Agent37** | Simulated (vendor docs, no OpenAPI file) | Default | No. Agent37 deletes only a sandbox that sleeps | No. The default is `agent37-ubuntu` | [agent37.md](agent37.md) |
 

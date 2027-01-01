@@ -94,7 +94,7 @@ go install github.com/serhii12/burst/cmd/burst@latest
 | Provider | Status | Native delete | Template required? | Setup guide |
 |---|---|---|---|---|
 | Boat | Verified live 2026-12-31 | No | No | [Set up Boat](docs/providers/boat.md) |
-| Heaven | Simulated | No | No | [Set up Heaven](docs/providers/heaven.md) |
+| Heaven | Verified live 2027-01-01 | No | No | [Set up Heaven](docs/providers/heaven.md) |
 | InstaBox | Simulated | Yes | Yes | [Set up InstaBox](docs/providers/instabox.md) |
 | Agent37 | Simulated | No | No | [Set up Agent37](docs/providers/agent37.md) |
 | boxd (experimental build) | Verified live 2026-12-31 | Yes | No | [Set up boxd](docs/providers/boxd.md) |

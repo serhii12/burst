@@ -339,6 +339,7 @@ func TestSecretsStopTheExport(t *testing.T) {
 		{"instabox access", "a.txt", "iba_" + strings.Repeat("a1", 12), "instabox_key", 1},
 		{"instabox ssh", "a.txt", "ibssh_" + strings.Repeat("a1", 12), "instabox_key", 1},
 		{"heaven cli", "a.txt", "hcli_" + strings.Repeat("a1", 12), "heaven_key", 1},
+		{"heaven project", "a.txt", "hprj_" + strings.Repeat("a1_B", 10), "heaven_key", 1},
 		{"boxd key", "a.txt", "key: bxd_" + strings.Repeat("Ab", 16), "boxd_key", 1}, // a real one may have no digit
 		{"boxd token", "a.txt", "\nbxdm_" + strings.Repeat("Ab", 16), "boxd_token", 2},
 		{"own key in text", "a.txt", "provider-key-0123456789", ownKeyRule, 1},

@@ -7,7 +7,7 @@ What you need from each cloud, where to click, and what will surprise you. Specs
 | Cloud | Verification status | Backstop | Egress default and read-back | Plan gates |
 |---|---|---|---|---|
 | **InstaBox** | Simulated (OpenAPI pinned 2026-12-31) | Deletes at the deadline in any state | Cloud default unspecified; `restricted` + allow lists and `vault: false` read back on every `Inspect` | Free plan requires card & pauses quiet machines after 30 min; `universal` needs paid plan; `ci` is GitHub Actions-only; snapshot fixes size |
-| **Heaven** | Simulated (OpenAPI pinned 2026-12-31) | Stops at the deadline; never deletes (needs reaper) | Omitted or snapshot-inherited; `off` / `domains:...` sent at create; reply has no outbound field (no read-back) | Key requires `create`, `idle`, `pause`, `status`, `exec`, `result`, `files`, `delete` (`fork` for snapshots); `wallet` optional |
+| **Heaven** | Verified live 2027-01-01 | Stops at the deadline; never deletes (needs reaper) | Omitted or snapshot-inherited; `off` / `domains:...` sent at create; reply has no outbound field (no read-back) | Key requires `create`, `idle`, `pause`, `status`, `exec`, `result`, `files`, `delete` (`fork` for snapshots); `wallet` optional (owner keys) |
 | **Boat** | Verified live 2026-12-31 | Stops and erases disk, but keeps the disk of a `fork_of` fork; deletion record can take hours (needs reaper) | Unspecified unless requested; `egress`, `deny_egress`, `inbound` and `holdsCreatorLogins: false` read back on every `Inspect` | `from` and `--size l` require $100 plan; network rules require $500 plan (`networkControls` checked in `Preflight`) |
 | **Agent37** | Simulated (prose docs, no OpenAPI spec) | Sleeps after 5 idle min, deletes ~60 min later; no running cutoff (needs reaper) | Closed (`deny-all`) by default; optional `allow` or `allow-all`; no read-back | Keys have no scopes; auto top-up must be off (`allow_auto_top_up` opt-in); awake RAM limit & 60 GB small-disk cap |
 
@@ -64,13 +64,13 @@ When a cloud doesn't answer a create, `burst` looks twice for the new sandbox. I
 | Projects | <https://heaven.dev/projects> |
 | Keys | <https://heaven.dev/docs/keys> |
 | Bill and caps | <https://heaven.dev/docs/spending> |
-| `account_id` | The project UUID. It's in the URL as `?project=<uuid>`, and in `GET /v2/project` |
-| Mode A | `create`, `idle`, `pause`, `status`, `exec`, `result`, `files`, `delete`. Add `fork` for a snapshot |
-| Mode B | `status` and `delete` |
+| `account_id` | The Project ID UUID from the project's General page, `hvn project list`, or `GET /v2/project` |
+| Mode A | Full access key (or custom key with `create`, `idle`, `pause`, `status`, `exec`, `result`, `files`, `delete`, plus `fork` for a snapshot) |
+| Mode B | `status` and `delete` (or a Full access key in a capped project if custom keys are unavailable) |
 
-- `idle` and `pause` look odd, but each create sets an idle timeout, and that needs both. `result` reads any command that takes longer than 20 seconds.
-- Two more are nice to have. `wallet` lets `burst doctor` show the money that is left. `cancel` takes a machine out of the queue before it costs anything.
-- A snapshot brings its own size, template and outbound rule. Leave those options out.
+- `idle` and `pause` look odd, but each create sets a 10-minute idle timeout, and that needs both. Background jobs alone do not reset idle time if `burst` stops polling for 10 minutes. `result` reads any command that takes longer than 20 seconds.
+- Two more are nice to have. `wallet` (owner keys only) lets `burst doctor` show the money that is left. `cancel` takes a machine out of the queue before it costs anything.
+- A snapshot brings its own size, template, outbound rule and saved credentials. Leave those options out. Deleted snapshot names cannot be reused.
 - Heaven stops a machine at the deadline but never deletes it. Keep a reaper running.
 
 ## Boat

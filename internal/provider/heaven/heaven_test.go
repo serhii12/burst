@@ -77,7 +77,7 @@ func TestCreateBody(t *testing.T) {
 	reqs := c.Requests("POST", "/v2/sandboxes")
 	b := reqs[0].JSON()
 	if b["size"] != "medium" || b["outbound"] != "domains:github.com" || b["stop_after_seconds"] != 3720.0 || b["idle_timeout_seconds"] != 600.0 ||
-		b["wait_seconds"] != 0.0 || b["budget_micros"] != 48600.0 || b["name"] != "b-"+s.Owner.Lease || reqs[0].Header.Get("Idempotency-Key") != s.Owner.Lease+"-1" {
+		b["wait_seconds"] != 0.0 || b["budget_micros"] != 48600.0 || b["name"] != "b-"+s.Owner.Lease || reqs[0].Header.Get("Idempotency-Key") != "create-"+s.Owner.Lease+"-1" {
 		t.Errorf("%v", b)
 	}
 	b = reqs[1].JSON()
@@ -251,7 +251,7 @@ func TestLostRepliesAndRedirects(t *testing.T) {
 func TestListShowsFailedAndUnhealthy(t *testing.T) {
 	c := providertest.NewHeaven(t)
 	a := adapter(t, c, nil)
-	for i, state := range []string{"failed", "not_responding", "paused", "", "stopped"} {
+	for i, state := range []string{"failed", "not_responding", "node_not_responding", "save_stuck", "paused", "", "stopped"} {
 		s := spec(t, time.Hour)
 		if _, err := a.Create(t.Context(), s); err != nil {
 			t.Fatal(err)
@@ -269,10 +269,10 @@ func TestListShowsFailedAndUnhealthy(t *testing.T) {
 		}
 		got = append(got, text)
 	}
-	if !slices.Equal(got, []string{"failed", "ready!", "inactive", "ready", "inactive"}) {
+	if !slices.Equal(got, []string{"failed", "ready!", "ready!", "ready!", "inactive", "ready", "inactive"}) {
 		t.Errorf("%v", got)
 	}
-	if n := len(c.Requests("GET", "/v2/sandboxes")); n != 3 {
+	if n := len(c.Requests("GET", "/v2/sandboxes")); n != 4 {
 		t.Errorf("%d pages", n)
 	}
 	c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {

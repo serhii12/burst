@@ -348,8 +348,8 @@ func NewHeaven(t testing.TB) *Cloud {
 				state = "starting"
 			}
 		}
-		if state == "not_responding" {
-			state, reason = "running", node{"code": "not_responding", "message": "x"}
+		if state == "not_responding" || state == "node_not_responding" || state == "save_stuck" {
+			state, reason = "running", node{"code": state, "message": "x"}
 		}
 		var started string
 		if state != "failed" && up {
@@ -367,8 +367,30 @@ func NewHeaven(t testing.TB) *Cloud {
 	mux.HandleFunc("GET /v2/snapshots", func(w http.ResponseWriter, r *http.Request) {
 		c.reply(w, r, 200, node{"snapshots": []node{{"snapshot": "old", "size": "large", "state": "deleted"}, {"snapshot": "snap", "size": "small", "state": "ready"}}})
 	})
+	seenKeys := map[string]string{}
+	checkKey := func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+		k := r.Header.Get("Idempotency-Key")
+		if k == "" {
+			return true
+		}
+		sig := r.Method + " " + r.URL.Path + "\n" + string(body)
+		c.mu.Lock()
+		prev, used := seenKeys[k]
+		if !used {
+			seenKeys[k] = sig
+		}
+		c.mu.Unlock()
+		if used && prev != sig {
+			fail(w, r, 409, "idempotency_key_reused")
+			return false
+		}
+		return true
+	}
 	mux.HandleFunc("POST /v2/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		if !checkKey(w, r, body) {
+			return
+		}
 		vm := c.create(r.Header.Get("Idempotency-Key"), func(n int) string { return fmt.Sprintf("sb-%04d", n) }, "labels", "/work/burst", body, nil)
 		c.reply(w, r, 202, show(vm, false))
 	})
@@ -409,6 +431,9 @@ func NewHeaven(t testing.TB) *Cloud {
 		if r.URL.Query().Get("wait_seconds") != "0" || r.ContentLength != 0 {
 			t.Errorf("heaven: delete with query %v and %d body bytes", r.URL.Query(), r.ContentLength)
 		}
+		if !checkKey(w, r, nil) {
+			return
+		}
 		vm := c.vm(r.PathValue("id"))
 		if vm == nil {
 			fail(w, r, 404, "not_found")
@@ -428,6 +453,10 @@ func NewHeaven(t testing.TB) *Cloud {
 		c.reply(w, r, 202, out)
 	})
 	mux.HandleFunc("POST /v2/runs/{run}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !checkKey(w, r, body) {
+			return
+		}
 		fail(w, r, 409, "wrong_state")
 	})
 	finish := func(res provider.ExecResult) node {
@@ -443,11 +472,15 @@ func NewHeaven(t testing.TB) *Cloud {
 			fail(w, r, 404, "not_found")
 			return
 		}
+		body, _ := io.ReadAll(r.Body)
+		if !checkKey(w, r, body) {
+			return
+		}
 		var q struct {
 			Command, Job string
 			Timeout      int `json:"execution_timeout_seconds"`
 		}
-		json.NewDecoder(r.Body).Decode(&q)
+		json.Unmarshal(body, &q)
 		if q.Job == "" || q.Job != r.Header.Get("Idempotency-Key") {
 			t.Errorf("heaven: job %q key %q", q.Job, r.Header.Get("Idempotency-Key"))
 		}
@@ -505,12 +538,25 @@ func (c *Cloud) heavenTransfer(w http.ResponseWriter, r *http.Request, fail func
 	var q struct {
 		Transfer struct {
 			ID, Direction, Step, Path, Digest string
-			Offset, Size                      int64
+			Offset                            *int64
+			Size                              int64
 		}
 		Run, Data string
 	}
 	json.NewDecoder(r.Body).Decode(&q)
 	t := q.Transfer
+	if t.Size != 0 && !(t.Step == "start" && t.Direction == "upload") {
+		fail(w, r, 400, "invalid_request")
+		return
+	}
+	if t.Offset != nil && t.Step != "chunk" {
+		fail(w, r, 400, "invalid_request")
+		return
+	}
+	var off int64
+	if t.Offset != nil {
+		off = *t.Offset
+	}
 	run := "run-" + vm.id
 	c.mu.Lock()
 	x := c.xfer[t.ID]
@@ -536,7 +582,7 @@ func (c *Cloud) heavenTransfer(w http.ResponseWriter, r *http.Request, fail func
 		fail(w, r, 400, "invalid_request")
 		return
 	}
-	if once := fmt.Sprint(t.Step, t.Offset); c.Growing && t.Step != "abort" && !x.grew[once] {
+	if once := fmt.Sprint(t.Step, off); c.Growing && t.Step != "abort" && !x.grew[once] {
 		x.grew[once] = true
 		c.reply(w, r, 200, node{"run": run, "offset": len(x.data), "size": len(x.data), "growing": true})
 		return
@@ -545,14 +591,14 @@ func (c *Cloud) heavenTransfer(w http.ResponseWriter, r *http.Request, fail func
 	switch {
 	case t.Step == "chunk" && t.Direction == "upload":
 		raw, err := base64.StdEncoding.DecodeString(q.Data)
-		if err != nil || len(raw) > 512<<10 || t.Offset != int64(len(x.data)) {
-			c.T.Errorf("heaven: chunk of %d bytes at %d, have %d", len(raw), t.Offset, len(x.data))
+		if err != nil || len(raw) > 512<<10 || off != int64(len(x.data)) {
+			c.T.Errorf("heaven: chunk of %d bytes at %d, have %d", len(raw), off, len(x.data))
 		}
 		x.data = append(x.data, raw...)
 		out["offset"], out["size"] = len(x.data), len(x.data)
 	case t.Step == "chunk":
-		end := min(int(t.Offset)+512<<10, len(x.data))
-		out["offset"], out["data"] = t.Offset, base64.StdEncoding.EncodeToString(x.data[t.Offset:end])
+		end := min(int(off)+512<<10, len(x.data))
+		out["offset"], out["data"] = off, base64.StdEncoding.EncodeToString(x.data[off:end])
 	case t.Step == "commit":
 		sum := sha256.Sum256(x.data)
 		if t.Digest != hex.EncodeToString(sum[:]) {

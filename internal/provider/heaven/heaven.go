@@ -289,9 +289,10 @@ func (s sandbox) reason() string {
 
 func (a *Adapter) observe(s sandbox, ref provider.Ref) provider.Observation {
 	ref.ID, ref.WorkDir = s.ID, workDir
+	reason := s.reason()
 	return provider.Observation{
 		Ref: ref, Phase: s.phase(), Owner: provider.OwnerFromLabels(a.c.Account, s.Labels), Created: s.Created, Cutoff: s.StopAt,
-		Unhealthy: s.reason() == "not_responding", Reason: s.reason(),
+		Unhealthy: reason == "not_responding" || reason == "node_not_responding" || reason == "save_stuck", Reason: reason,
 	}
 }
 
@@ -313,7 +314,8 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	var out sandbox
 	_, err := a.http.JSON(ctx, httpx.Req{
 		Method: "POST", Path: "/v2/sandboxes", Query: a.query(), JSON: req,
-		Header: http.Header{"Idempotency-Key": {fmt.Sprintf("%s-%d", s.Owner.Lease, s.Attempt)}},
+		// Heaven shares one Idempotency-Key table across endpoints, so create keys stay disjoint from exec CallIDs.
+		Header: http.Header{"Idempotency-Key": {fmt.Sprintf("create-%s-%d", s.Owner.Lease, s.Attempt)}},
 	}, &out, replyMax)
 	obs := a.observe(out, provider.Ref{CreateOp: out.Run})
 	if err != nil {
@@ -455,7 +457,7 @@ type transferStep struct {
 	Direction string `json:"direction"`
 	Step      string `json:"step"`
 	Path      string `json:"path"`
-	Offset    int64  `json:"offset"`
+	Offset    *int64 `json:"offset,omitempty"`
 	Size      int64  `json:"size,omitempty"`
 	Digest    string `json:"digest,omitempty"`
 }
@@ -572,7 +574,8 @@ func (a *Adapter) upload(ctx context.Context, ref provider.Ref, path string, r i
 		}
 		sum.Write(part)
 		res, err := t.step(ctx, "chunk", func(q *transferRequest) {
-			q.Transfer.Offset, q.Data = off, base64.StdEncoding.EncodeToString(part)
+			at := off
+			q.Transfer.Offset, q.Data = &at, base64.StdEncoding.EncodeToString(part)
 		})
 		if err != nil {
 			return err
@@ -583,7 +586,7 @@ func (a *Adapter) upload(ctx context.Context, ref provider.Ref, path string, r i
 	}
 	digest := hex.EncodeToString(sum.Sum(nil))
 	res, err := t.step(ctx, "commit", func(q *transferRequest) {
-		q.Transfer.Offset, q.Transfer.Size, q.Transfer.Digest = size, size, digest
+		q.Transfer.Digest = digest
 	})
 	if err != nil {
 		return err
@@ -625,7 +628,10 @@ func (a *Adapter) download(ctx context.Context, ref provider.Ref, path string, w
 	sum := sha256.New()
 	digest := start.Digest
 	for n < start.Size {
-		res, err := t.step(ctx, "chunk", func(q *transferRequest) { q.Transfer.Offset = n })
+		res, err := t.step(ctx, "chunk", func(q *transferRequest) {
+			at := n
+			q.Transfer.Offset = &at
+		})
 		if err != nil {
 			return n, err
 		}
@@ -652,12 +658,12 @@ func (a *Adapter) download(ctx context.Context, ref provider.Ref, path string, w
 func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, key string) (provider.Observation, error) {
 	if ref.CreateOp != "" {
 		// Best effort: the delete below works in every state.
-		_, _ = a.http.JSON(ctx, httpx.Req{Method: "POST", Path: "/v2/runs/" + url.PathEscape(ref.CreateOp) + "/cancel", Query: a.query(), JSON: struct{}{}, Replay: true, Cleanup: true, Header: http.Header{"Idempotency-Key": {key + "-c"}}}, nil, replyMax)
+		_, _ = a.http.JSON(ctx, httpx.Req{Method: "POST", Path: "/v2/runs/" + url.PathEscape(ref.CreateOp) + "/cancel", Query: a.query(), JSON: struct{}{}, Replay: true, Cleanup: true, Header: http.Header{"Idempotency-Key": {"c-" + key}}}, nil, replyMax)
 	}
 	var s sandbox
 	_, err := a.http.JSON(ctx, httpx.Req{
 		Method: "DELETE", Path: box(ref.ID), Query: a.query("wait_seconds", strconv.Itoa(0)), Replay: true, Cleanup: true, Strict: true,
-		Header: http.Header{"Idempotency-Key": {key}},
+		Header: http.Header{"Idempotency-Key": {"d-" + key}},
 	}, &s, replyMax)
 	obs := provider.Observation{Ref: ref, Phase: provider.PhaseGone}
 	if err != nil {

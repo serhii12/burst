@@ -6,12 +6,13 @@ Release `v0.1.0` is live on [GitHub Releases](https://github.com/serhii12/burst/
 
 ## Verified live on real clouds
 
-Each provider below passed both checks on 2026-12-31 with its stock image.
+Each provider below passed both checks with its stock image.
 
-| Provider | Contract test | Complete job |
-|---|---|---|
-| [Boat](providers/boat.md) | `TestLiveConformance/boat` | `burst run`, `burst apply`, then `burst reap` |
-| [boxd](providers/boxd.md), built with `-tags experimental_adapters` | `TestLiveConformance/boxd` | `burst run`, `burst apply`, then `burst reap` |
+| Provider | Verified | Contract test | Complete job |
+|---|---|---|---|
+| [Boat](providers/boat.md) | 2026-12-31 | `TestLiveConformance/boat` | `burst run`, `burst apply`, then `burst reap` |
+| [boxd](providers/boxd.md), built with `-tags experimental_adapters` | 2026-12-31 | `TestLiveConformance/boxd` | `burst run`, `burst apply`, then `burst reap` |
+| [Heaven](providers/heaven.md) | 2027-01-01 | `TestLiveConformance/heaven` | `burst run`, `burst apply`, then `burst reap` |
 
 The contract test is in [internal/app/live_test.go](../internal/app/live_test.go). To run it on your account, see [Live checks](../README.md#live-checks-make-live).
 
@@ -21,8 +22,7 @@ No row in this table proves that a real account works.
 
 | What works | Test |
 |---|---|
-| Create, run, copy files, list and delete on [Heaven](providers/heaven.md) | [heaven_test.go](../internal/provider/heaven/heaven_test.go) |
-| The same on [InstaBox](providers/instabox.md) | [instabox_test.go](../internal/provider/instabox/instabox_test.go) |
+| Create, run, copy files, list and delete on [InstaBox](providers/instabox.md) | [instabox_test.go](../internal/provider/instabox/instabox_test.go) |
 | The same on [Agent37](providers/agent37.md) | [agent37_test.go](../internal/provider/agent37/agent37_test.go) |
 | The same on [E2B](providers/e2b.md), built with `-tags experimental_adapters` | [e2b_test.go](../internal/provider/e2b/e2b_test.go), [experimental_on_test.go](../internal/app/experimental_on_test.go) |
 | Stop a run before the upload when the source contains a secret | [source_test.go](../internal/source/source_test.go) |

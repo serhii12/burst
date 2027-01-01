@@ -44,7 +44,7 @@ func ToFault(name, op string, err error, classify func(*StatusError, *provider.F
 func knownRefusal(code string) bool {
 	switch code {
 	case "api_key_expired", "ip_not_allowed", "unauthenticated", "unauthorized", "forbidden", "permission_denied",
-		"invalid_api_key", "invalid_token", "token_expired", "insufficient_scope":
+		"permission_missing", "invalid_api_key", "invalid_token", "token_expired", "insufficient_scope":
 		return true
 	}
 	return false

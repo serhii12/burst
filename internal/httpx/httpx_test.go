@@ -690,6 +690,7 @@ func TestAnErrorReplyEchoesNoKey(t *testing.T) {
 		"the organization is public":         {"", 400, `{"code":"team_0123456789"}`, provider.FaultTerminal, "team_0123456789"},
 		"an expired key":                     {"", 401, `{"code":"api_key_expired"}`, provider.FaultAuth, "api_key_expired"},
 		"a wrong address":                    {"", 403, `{"code":"ip_not_allowed"}`, provider.FaultAuth, "ip_not_allowed"},
+		"a missing permission":               {"", 403, `{"code":"permission_missing"}`, provider.FaultAuth, "permission_missing"},
 		"no key":                             {"", 401, `{"code":"unauthenticated"}`, provider.FaultAuth, "unauthenticated"},
 		"a 403 that is no matter of the key": {"", 403, `{"code":"plan_required"}`, provider.FaultConfig, "plan_required"},
 	} {
