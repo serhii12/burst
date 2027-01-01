@@ -326,7 +326,8 @@ printf 'E1 %s %s %s %s %s\n' "$sha" "$size" "$over" "$rsize" "$sk"
 // front of it: W, LIMIT, MAXLOG, HAS_TIMEOUT and the base64 payloads.
 const jobScript = `set -u
 umask 022
-unset BASH_ENV ENV
+# ASCII_TOKEN opens ports of a Boat sandbox to the internet, even with noEnv. No job or log needs it.
+unset BASH_ENV ENV ASCII_TOKEN
 if [ "${1:-}" = inner ]; then
   cd "$W/src" || exit 126
   if [ -f "$W/job.env" ]; then . "$W/job.env" || exit 126; fi

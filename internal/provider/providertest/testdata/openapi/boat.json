@@ -46,6 +46,24 @@
      "type": "string"
     }
    },
+   "IncludeNetworkPolicy": {
+    "explode": false,
+    "in": "query",
+    "name": "include",
+    "required": false,
+    "schema": {
+     "items": {
+      "enum": [
+       "inboundAllow",
+       "httpsAllow",
+       "access"
+      ],
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "style": "form"
+   },
    "Limit": {
     "in": "query",
     "name": "limit",
@@ -638,6 +656,66 @@
        "status",
        "ttlSeconds",
        "sandbox"
+      ],
+      "type": "object"
+     }
+    ]
+   },
+   "DataRetentionPolicyResponse": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/SuccessBase"
+     },
+     {
+      "properties": {
+       "acceptedDeletionOperationsIrreversible": {
+        "type": "boolean"
+       },
+       "enabled": {
+        "type": "boolean"
+       },
+       "enabledAt": {
+        "format": "date-time",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "monitoringOff": {
+        "type": "boolean"
+       },
+       "monitoringOffAt": {
+        "format": "date-time",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "queuedSandboxes": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "snapshotsOff": {
+        "type": "boolean"
+       },
+       "snapshotsOffAt": {
+        "format": "date-time",
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "type": {
+        "enum": [
+         "data_retention.info",
+         "data_retention.updated"
+        ],
+        "type": "string"
+       }
+      },
+      "required": [
+       "enabled",
+       "enabledAt"
       ],
       "type": "object"
      }
@@ -1640,6 +1718,56 @@
     },
     "type": "object"
    },
+   "NetworkPolicyResponse": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/SuccessBase"
+     },
+     {
+      "properties": {
+       "access": {
+        "properties": {
+         "canChange": {
+          "type": "boolean"
+         },
+         "managed": {
+          "type": "boolean"
+         }
+        },
+        "type": "object"
+       },
+       "network": {
+        "$ref": "#/components/schemas/SandboxNetwork"
+       },
+       "sandbox": {
+        "properties": {
+         "id": {
+          "type": "string"
+         },
+         "state": {
+          "type": [
+           "string",
+           "null"
+          ]
+         }
+        },
+        "type": "object"
+       },
+       "type": {
+        "enum": [
+         "network.info",
+         "network.updated"
+        ],
+        "type": "string"
+       }
+      },
+      "required": [
+       "network"
+      ],
+      "type": "object"
+     }
+    ]
+   },
    "PageInfo": {
     "properties": {
      "hasMore": {
@@ -2131,6 +2259,69 @@
     ],
     "type": "object"
    },
+   "SandboxActionResponse": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/SuccessBase"
+     },
+     {
+      "properties": {
+       "conversationId": {
+        "type": "string"
+       },
+       "forced": {
+        "type": "boolean"
+       },
+       "freshMachine": {
+        "type": "boolean"
+       },
+       "giftLimitNotice": {
+        "type": "string"
+       },
+       "id": {
+        "type": "string"
+       },
+       "operation": {
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/StopOperation"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "sandbox": {
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/Sandbox"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "status": {
+        "type": "string"
+       },
+       "statusUrl": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "type": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "status"
+      ],
+      "type": "object"
+     }
+    ]
+   },
    "SandboxInfoResponse": {
     "allOf": [
      {
@@ -2411,6 +2602,27 @@
  },
  "openapi": "3.1.0",
  "paths": {
+  "/account/data-retention": {
+   "get": {
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DataRetentionPolicyResponse"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     }
+    }
+   }
+  },
   "/deletion-operations/{operationId}": {
    "get": {
     "parameters": [
@@ -3026,6 +3238,159 @@
      },
      "409": {
       "$ref": "#/components/responses/Conflict"
+     }
+    }
+   }
+  },
+  "/sandboxes/{sandboxId}/fork": {
+   "post": {
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/SandboxId"
+     },
+     {
+      "$ref": "#/components/parameters/IdempotencyKey"
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "properties": {
+         "env": {
+          "additionalProperties": {
+           "type": "string"
+          },
+          "type": "object"
+         },
+         "environment": {
+          "type": "string"
+         },
+         "failFast": {
+          "default": false,
+          "type": "boolean"
+         },
+         "keepFiles": {
+          "default": false,
+          "type": "boolean"
+         },
+         "labels": {
+          "additionalProperties": {
+           "type": "string"
+          },
+          "type": "object"
+         },
+         "monitoring": {
+          "type": "boolean"
+         },
+         "network": {
+          "$ref": "#/components/schemas/NetworkPolicyRequest"
+         },
+         "noEnv": {
+          "type": "boolean"
+         },
+         "requireDiskRetention": {
+          "type": "boolean"
+         },
+         "ttlSeconds": {
+          "default": 3600,
+          "oneOf": [
+           {
+            "maximum": 2592000,
+            "minimum": 1,
+            "type": "integer"
+           },
+           {
+            "type": "null"
+           }
+          ]
+         },
+         "type": {
+          "enum": [
+           "small",
+           "default",
+           "large",
+           "xlarge"
+          ],
+          "type": "string"
+         }
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": false
+    },
+    "responses": {
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SandboxActionResponse"
+        }
+       }
+      },
+      "headers": {
+       "RateLimit": {
+        "$ref": "#/components/headers/RateLimit"
+       },
+       "RateLimit-Policy": {
+        "$ref": "#/components/headers/RateLimitPolicy"
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "402": {
+      "$ref": "#/components/responses/PaymentRequired"
+     },
+     "403": {
+      "$ref": "#/components/responses/EnvironmentForbidden"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/Conflict"
+     },
+     "429": {
+      "$ref": "#/components/responses/RateLimited"
+     },
+     "503": {
+      "$ref": "#/components/responses/NoReadyMachine"
+     }
+    }
+   }
+  },
+  "/sandboxes/{sandboxId}/network": {
+   "get": {
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/SandboxId"
+     },
+     {
+      "$ref": "#/components/parameters/IncludeNetworkPolicy"
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/NetworkPolicyResponse"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
      }
     }
    }

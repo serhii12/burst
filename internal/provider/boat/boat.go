@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -31,6 +32,10 @@ const (
 	directMax = 4 << 20
 	replyMax  = 8 << 20
 	signedTTL = 60 // seconds, short because an open upload link delays a delete
+
+	ttlMargin    = 2 * time.Minute
+	cutoffWindow = 20 * time.Minute
+	keepsDisk    = 72 * time.Hour
 )
 
 type Config struct {
@@ -43,6 +48,8 @@ type Config struct {
 
 	Org              string
 	From             string
+	ForkOf           string
+	ProtectedIDs     []string
 	Egress           []string
 	DenyEgress       bool
 	InboundClosed    bool
@@ -75,6 +82,12 @@ func New(c Config) (*Adapter, error) {
 	if strings.HasPrefix(c.From, "bsh_") {
 		return nil, errors.New("boat: a share code of another account is not a trusted image")
 	}
+	if c.ForkOf != "" && !sandboxID(c.ForkOf) {
+		return nil, errors.New("boat: fork_of is no sandbox ID such as bx_abcdef23")
+	}
+	if c.ForkOf != "" && c.From != "" {
+		return nil, errors.New("boat: set either from or fork_of")
+	}
 	if c.Endpoint == "" {
 		c.Endpoint = endpoint
 	}
@@ -91,6 +104,11 @@ func New(c Config) (*Adapter, error) {
 			}
 		},
 	})}, nil
+}
+
+func sandboxID(id string) bool {
+	rest, ok := strings.CutPrefix(id, "bx_")
+	return ok && len(rest) == 8 && strings.Trim(rest, "23456789abcdefghjkmnpqrstuvwxyz") == ""
 }
 
 func machineType(s provider.Size) (string, bool) {
@@ -174,7 +192,8 @@ func byCode(f *provider.Fault) {
 	case "service_unavailable":
 		f.Kind, f.Effect = provider.FaultCapacity, provider.EffectUncertain
 		f.RetryAfter = max(f.RetryAfter, 120*time.Second)
-	case "machine_class_plan_required", "plan_required", "trial_auto_stop_required", "trial_machine_class_not_allowed", "environment_forbidden", "snapshot_data_expired":
+	case "machine_class_plan_required", "plan_required", "trial_auto_stop_required", "trial_machine_class_not_allowed", "environment_forbidden", "snapshot_data_expired",
+		"snapshots_disabled", "no_snapshot", "type_too_small":
 		f.Kind = provider.FaultConfig
 	case "org_suspended", "trial_compute_limit_reached":
 		f.Kind = provider.FaultFunds
@@ -182,7 +201,7 @@ func byCode(f *provider.Fault) {
 		f.Kind = provider.FaultTerminal
 	case "idempotency_in_progress":
 		f.Kind, f.Effect = provider.FaultRetryable, provider.EffectUncertain
-	case "sandbox_starting", "sandbox_restoring": // the command didn't run
+	case "sandbox_starting", "sandbox_restoring", "sandbox_securing", "box_securing": // the command didn't run
 		f.Kind, f.Effect = provider.FaultRetryable, provider.EffectRejected
 	case "sandbox_deleted":
 		f.Kind = provider.FaultGone
@@ -193,22 +212,28 @@ func byCode(f *provider.Fault) {
 
 // A 2xx reply can still carry "ok": false.
 func call[T any](ctx context.Context, a *Adapter, op string, r httpx.Req, want string) (T, error) {
+	out, _, err := answer[T](ctx, a, op, r, want)
+	return out, err
+}
+
+func answer[T any](ctx context.Context, a *Adapter, op string, r httpx.Req, want string) (T, int, error) {
 	var out T
 	var raw json.RawMessage
-	if _, err := a.http.JSON(ctx, r, &raw, replyMax); err != nil {
-		return out, fault(op, err)
+	meta, err := a.http.JSON(ctx, r, &raw, replyMax)
+	if err != nil {
+		return out, 0, fault(op, err)
 	}
 	var env struct {
 		OK   bool   `json:"ok"`
 		Type string `json:"type"`
 	}
 	if json.Unmarshal(raw, &env) != nil || !env.OK || env.Type != want {
-		return out, &provider.Fault{Provider: name, Op: op, Code: "bad_envelope", Err: fmt.Errorf("ok=%v type=%q", env.OK, provider.SafeCode(env.Type))}
+		return out, meta.Status, &provider.Fault{Provider: name, Op: op, Code: "bad_envelope", Err: fmt.Errorf("ok=%v type=%q", env.OK, provider.SafeCode(env.Type))}
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return out, &provider.Fault{Provider: name, Op: op, Code: "bad_reply"}
+		return out, meta.Status, &provider.Fault{Provider: name, Op: op, Code: "bad_reply"}
 	}
-	return out, nil
+	return out, meta.Status, nil
 }
 
 func box(id string) string { return "/sandboxes/" + url.PathEscape(id) }
@@ -301,7 +326,85 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	if err := a.entitled(l, info.Features); err != nil {
 		return info, err
 	}
+	if a.c.ForkOf != "" {
+		if info.Warnings, err = a.template(ctx); err != nil {
+			return info, err
+		}
+		info.Warnings = append(info.Warnings, a.retention(ctx)...)
+	}
 	return info, startable(l)
+}
+
+// What the cloud says here changes no job, so no answer is only a warning too.
+func (a *Adapter) retention(ctx context.Context) []string {
+	out, err := call[struct {
+		SnapshotsOff *bool `json:"snapshotsOff"`
+	}](ctx, a, "preflight", httpx.Req{Method: "GET", Path: "/account/data-retention", Replay: true, Strict: true}, "data_retention.info")
+	switch {
+	case err != nil || out.SnapshotsOff == nil:
+		return []string{"the cloud doesn't say whether snapshots are off for the account, so it may keep the disk of a stopped fork until burst reap deletes it"}
+	case !*out.SnapshotsOff:
+		return []string{"snapshots are on for the account (snapshotsOff is false), so the cloud keeps the disk of a stopped fork until burst reap deletes it"}
+	}
+	return nil
+}
+
+// It reads the template past provider.Protect, which stays closed for every call about a sandbox.
+func (a *Adapter) template(ctx context.Context) (warnings []string, err error) {
+	out, err := call[single](ctx, a, "preflight", httpx.Req{Method: "GET", Path: box(a.c.ForkOf), Query: url.Values{"include": {"variables,dataExpiresAt"}}, Replay: true, Strict: true}, "sandbox.info")
+	if err != nil {
+		if f := provider.AsFault(err); f.Kind == provider.FaultConfig && (f.Status == http.StatusNotFound || f.Status == http.StatusGone) {
+			f.Code, f.Err = "template_gone", errors.New("the account has no sandbox with the ID in fork_of")
+		}
+		return nil, err
+	}
+	seen, fields, err := out.decode("preflight")
+	if err != nil {
+		return nil, err
+	}
+	if err := provider.Named(name, "preflight", a.c.ForkOf, seen.ID); err != nil {
+		return nil, err
+	}
+	refuse := func(code, why string) ([]string, error) {
+		f := provider.Reject(provider.FaultConfig, name, "preflight", "%s", why)
+		f.Code = code
+		return nil, f
+	}
+	for label := range seen.Labels {
+		if strings.HasPrefix(label, "burst.") {
+			return refuse("template_labeled", "the template has a label of burst, which marks a sandbox for deletion")
+		}
+	}
+	switch expired := string(fields["dataExpiredAt"]); {
+	case seen.State != "archived":
+		return refuse("template_running", "stop the template first, a fork of a running one misses its newest files")
+	case expired != "" && expired != "null":
+		return refuse("snapshot_data_expired", "the cloud deleted the disk of the template")
+	case string(fields["snapshots"]) != "true":
+		return refuse("template_snapshots_off", "the template has snapshots off, and a fork needs one")
+	case string(fields["snapshotAvailable"]) != "true":
+		return refuse("no_snapshot", "the template has no finished snapshot")
+	}
+	if a.network() == nil {
+		pending, code, err := a.proveNetwork(ctx, "preflight", seen.ID, fields["network"])
+		if err != nil {
+			return nil, err
+		}
+		if pending || code != "" {
+			return refuse("template_network", "a fork takes over the network rules of the template, so set rules in the profile or open the template")
+		}
+	}
+	if names, ok := entries(fields["variables"]); !ok || len(names) > 0 {
+		warnings = append(warnings, "the template has variables, which no fork gets")
+	}
+	if string(fields["holdsCreatorLogins"]) != "false" {
+		warnings = append(warnings, "the template can hold your personal logins, make a new one with: boat new --no-env")
+	}
+	raw, _ := text(fields["dataExpiresAt"])
+	if until, err := time.Parse(time.RFC3339, raw); err == nil && time.Until(until) < keepsDisk {
+		warnings = append(warnings, fmt.Sprintf("the cloud may delete the disk of the template after %s, resume and stop it to keep it", until.UTC().Format(time.DateTime)))
+	}
+	return warnings, nil
 }
 
 func (a *Adapter) entitled(l limits, features []string) error {
@@ -415,8 +518,42 @@ func entries(raw json.RawMessage) ([]string, bool) {
 	return out, distinct(out)
 }
 
+const (
+	unproven = "network_unproven"
+	unlisted = "network_unlisted" // all fits, but the lists of who may connect are missing
+)
+
+type policy struct {
+	Network json.RawMessage `json:"network"`
+	Sandbox struct {
+		ID string `json:"id"`
+	} `json:"sandbox"`
+}
+
+// The cloud never puts the lists of who may connect into a sandbox object, only into this other reply.
+func (a *Adapter) proveNetwork(ctx context.Context, op, id string, inline json.RawMessage) (pending bool, code string, err error) {
+	if pending, code = a.checkNetwork(inline); code != unlisted {
+		return pending, code, nil
+	}
+	out, err := call[policy](ctx, a, op, httpx.Req{Method: "GET", Path: box(id) + "/network", Query: url.Values{"include": {"inboundAllow,httpsAllow"}}, Replay: true, Strict: true}, "network.info")
+	if err != nil {
+		if provider.AsFault(err).Kind == provider.FaultGone { // the sandbox itself has just answered
+			return false, unproven, nil
+		}
+		return false, "", err
+	}
+	if err := provider.Named(name, op, id, out.Sandbox.ID); err != nil {
+		return false, "", err
+	}
+	if pending, code = a.checkNetwork(out.Network); code == unlisted {
+		code = unproven
+	}
+	return pending, code, nil
+}
+
 func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) {
-	const unproven, mismatch = "network_unproven", "network_mismatch"
+	const mismatch = "network_mismatch"
+	want := a.network()
 	var got map[string]json.RawMessage
 	if json.Unmarshal(raw, &got) != nil || got == nil {
 		return false, unproven
@@ -433,7 +570,7 @@ func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) 
 		return false, unproven
 	case status == "pending":
 		return true, ""
-	case status != "enforced":
+	case status != "enforced" && (want != nil || status != "none"):
 		return false, "network_not_enforced"
 	}
 	if _, ok := text(got["updatedAt"]); !ok && string(got["updatedAt"]) != "null" {
@@ -444,9 +581,11 @@ func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) 
 	if !okMode || !okAllow {
 		return false, unproven
 	}
+	rest := ""
 	for _, name := range []string{"httpsAllow", "inboundAllow"} {
 		var extra []json.RawMessage
 		if raw, sent := got[name]; !sent {
+			rest = unlisted
 			continue
 		} else if json.Unmarshal(raw, &extra) != nil || extra == nil {
 			return false, unproven
@@ -461,7 +600,12 @@ func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) 
 			return false, unproven
 		}
 	}
-	want := a.network()
+	if want == nil { // only a fork comes here, and it takes over what its template has
+		if mode != "open" || len(allow) > 0 || inbound == "boat-only" {
+			return false, "network_inherited"
+		}
+		return false, rest
+	}
 	fits := want.Inbound == "" || inbound == want.Inbound
 	switch want.Mode {
 	case "allow":
@@ -474,7 +618,7 @@ func (a *Adapter) checkNetwork(raw json.RawMessage) (pending bool, code string) 
 	if !fits {
 		return false, mismatch
 	}
-	return false, ""
+	return false, rest
 }
 
 // The isolation flags have no omitempty: without them the sandbox gets the secrets of the owner.
@@ -492,13 +636,45 @@ type createRequest struct {
 	Network    *network          `json:"network,omitempty"`
 }
 
+// Boat refuses name, snapshots and count here. Env is always sent and always empty, because without
+// it a fork takes over the variables of its template.
+type forkRequest struct {
+	Type       string            `json:"type"`
+	Labels     map[string]string `json:"labels"`
+	NoEnv      bool              `json:"noEnv"`
+	KeepFiles  bool              `json:"keepFiles"`
+	Env        struct{}          `json:"env"`
+	Monitoring bool              `json:"monitoring"`
+	FailFast   bool              `json:"failFast"`
+	TTLSeconds int64             `json:"ttlSeconds"`
+	Network    *network          `json:"network,omitempty"`
+}
+
+type forked struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	single
+}
+
 type sandbox struct {
 	ID           string            `json:"id"`
 	State        string            `json:"state"`
 	Labels       map[string]string `json:"labels"`
 	Created      time.Time         `json:"createdAt"`
-	ArchiveAfter time.Time         `json:"archiveAfter"`
+	ArchiveAfter cutoff            `json:"archiveAfter"`
 	Health       string            `json:"health"`
+}
+
+// An odd time must not hide the owner next to it, or nobody could delete the sandbox.
+type cutoff struct {
+	at  time.Time
+	odd bool
+}
+
+func (c *cutoff) UnmarshalJSON(b []byte) error {
+	*c = cutoff{}
+	c.odd = json.Unmarshal(b, &c.at) != nil
+	return nil
 }
 
 type single struct {
@@ -534,7 +710,7 @@ func (s sandbox) phase() provider.Phase {
 
 func (a *Adapter) observe(s sandbox, ref provider.Ref) provider.Observation {
 	ref.ID, ref.WorkDir = s.ID, workDir
-	obs := provider.Observation{Ref: ref, Phase: s.phase(), Owner: provider.OwnerFromLabels(a.c.Account, s.Labels), Created: s.Created, Cutoff: s.ArchiveAfter, Reason: provider.SafeCode(s.State)}
+	obs := provider.Observation{Ref: ref, Phase: s.phase(), Owner: provider.OwnerFromLabels(a.c.Account, s.Labels), Created: s.Created, Cutoff: s.ArchiveAfter.at, Reason: provider.SafeCode(s.State)}
 	if obs.Unhealthy = s.degraded(); obs.Unhealthy {
 		obs.Reason = "degraded"
 	}
@@ -556,8 +732,35 @@ func withoutLogins(obs provider.Observation, fields map[string]json.RawMessage) 
 	return refuse(obs, "isolation_unproven", "the cloud doesn't say whether the sandbox holds your personal logins")
 }
 
-func awaitsNetwork(obs provider.Observation) provider.Observation {
-	obs.Phase, obs.Reason = provider.PhasePending, "network_pending"
+// The flag about the logins can be false before the wipe of a fork has ended, so it proves nothing
+// until then.
+func wiped(obs provider.Observation, fields map[string]json.RawMessage) (provider.Observation, error) {
+	switch raw := string(fields["wipePendingUntilRestart"]); {
+	case obs.Phase != provider.PhaseReady || raw == "false":
+		return obs, nil
+	case raw == "true":
+		return awaits(obs, "wipe_pending"), nil
+	}
+	return refuse(obs, "isolation_unproven", "the cloud doesn't say whether it still removes logins from the fork")
+}
+
+func inherited(s sandbox, o provider.Owner, fields map[string]json.RawMessage) (code, why string) {
+	names, ok := entries(fields["variables"])
+	switch {
+	case !ok:
+		return "isolation_unproven", "the cloud doesn't say which variables the fork has"
+	case len(names) > 0:
+		return "inherited_variables", "the fork has variables that burst didn't set"
+	case !maps.Equal(s.Labels, o.Labels()):
+		return "inherited_labels", "the fork has labels that burst didn't set"
+	case s.ArchiveAfter.at.Before(o.Expires) || s.ArchiveAfter.at.After(o.Expires.Add(cutoffWindow)):
+		return "no_cutoff", "the cloud doesn't stop the fork soon after its expiry"
+	}
+	return "", ""
+}
+
+func awaits(obs provider.Observation, reason string) provider.Observation {
+	obs.Phase, obs.Reason = provider.PhasePending, reason
 	return obs
 }
 
@@ -570,32 +773,55 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	if !ok {
 		return provider.Observation{}, provider.Reject(provider.FaultConfig, name, "create", "size is not set")
 	}
+	ttl := provider.CeilSeconds(s.TTL+ttlMargin, 1, 2592000)
+	key := http.Header{"Idempotency-Key": {fmt.Sprintf("%s-%d", s.Owner.Lease, s.Attempt)}}
+	if a.c.ForkOf != "" {
+		return a.fork(ctx, forkRequest{Type: kind, Labels: s.Owner.Labels(), NoEnv: true, FailFast: true, TTLSeconds: ttl, Network: a.network()}, key)
+	}
 	req := createRequest{
 		Name: s.Owner.Name(), Type: kind, Labels: s.Owner.Labels(), NoEnv: true, Snapshots: false, Monitoring: false, FailFast: true,
-		TTLSeconds: provider.CeilSeconds(s.TTL+2*time.Minute, 1, 2592000), From: a.c.From, Network: a.network(),
+		TTLSeconds: ttl, From: a.c.From, Network: a.network(),
 	}
 	if a.c.From != "" {
 		req.KeepFiles = new(bool) // false: remove credential files of the snapshot
 	}
 	out, err := call[single](ctx, a, "create", httpx.Req{
-		Method: "POST", Path: "/sandboxes", JSON: req, Strict: true,
-		Header: http.Header{"Idempotency-Key": {fmt.Sprintf("%s-%d", s.Owner.Lease, s.Attempt)}},
+		Method: "POST", Path: "/sandboxes", JSON: req, Strict: true, Header: key,
 	}, "sandbox.created")
 	if err != nil {
 		return provider.Observation{}, err
 	}
 	made, fields, err := out.decode("create")
+	if made.ID == "" || a.protects(made.ID) { // first, because a broken reply can name one too
+		return provider.Observation{}, cmp.Or(err, error(&provider.Fault{Provider: name, Op: "create", Err: errors.New("the reply names no new sandbox")}))
+	}
 	if err != nil {
 		return provider.Observation{Ref: provider.Ref{ID: made.ID}}, err
 	}
-	if made.ID == "" {
-		return provider.Observation{}, &provider.Fault{Provider: name, Op: "create", Err: errors.New("the reply has no sandbox ID")}
-	}
 	obs, err := withoutLogins(a.observe(made, provider.Ref{}), fields)
 	if err == nil && obs.Phase == provider.PhaseReady && a.network() != nil {
-		return awaitsNetwork(obs), nil // this reply may leave the rules out, so only an Inspect proves them
+		return awaits(obs, "network_pending"), nil // this reply may leave the rules out, so only an Inspect proves them
 	}
 	return obs, err
+}
+
+// An ID that is stored for a lease but that the config protects could never be cleaned up.
+func (a *Adapter) protects(id string) bool {
+	return id == a.c.ForkOf || slices.Contains(a.c.ProtectedIDs, id)
+}
+
+// Only an Inspect proves a fork. A reply that names no clear child stays uncertain, so that the caller
+// looks for its labels.
+func (a *Adapter) fork(ctx context.Context, req forkRequest, key http.Header) (provider.Observation, error) {
+	out, status, err := answer[forked](ctx, a, "create", httpx.Req{Method: "POST", Path: box(a.c.ForkOf) + "/fork", JSON: req, Strict: true, Header: key}, "sandbox.forking")
+	if err != nil {
+		return provider.Observation{}, err
+	}
+	child, fields, err := out.decode("create")
+	if err != nil || fields != nil && child.ID != out.ID || status != http.StatusAccepted || out.Status != "forking" || !sandboxID(out.ID) || a.protects(out.ID) {
+		return provider.Observation{}, &provider.Fault{Provider: name, Op: "create", Code: "bad_fork", Err: errors.New("the reply names no new sandbox")}
+	}
+	return provider.Observation{Ref: provider.Ref{ID: out.ID, WorkDir: workDir}, Phase: provider.PhasePending, Reason: "forking"}, nil
 }
 
 type deletion struct {
@@ -618,7 +844,11 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 		}
 		// The operation is unknown. The sandbox itself can still answer.
 	}
-	out, err := call[single](ctx, a, "inspect", httpx.Req{Method: "GET", Path: box(ref.ID), Replay: true, Strict: true}, "sandbox.info")
+	look := httpx.Req{Method: "GET", Path: box(ref.ID), Replay: true, Strict: true}
+	if a.c.ForkOf != "" {
+		look.Query = url.Values{"include": {"variables"}}
+	}
+	out, err := call[single](ctx, a, "inspect", look, "sandbox.info")
 	if err != nil {
 		if provider.AsFault(err).Kind != provider.FaultGone {
 			return provider.Observation{Ref: ref}, err
@@ -633,13 +863,38 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 		ref.ID = seen.ID
 		return provider.Observation{Ref: ref, Phase: provider.PhaseFailed}, &provider.Fault{Effect: provider.EffectAccepted, Provider: name, Op: "delete", Code: "operation_forgotten", Err: errors.New("the delete operation is gone, but the sandbox isn't")}
 	}
-	obs, err := withoutLogins(a.observe(seen, ref), fields)
-	if err != nil || obs.Phase != provider.PhaseReady || a.network() == nil {
+	obs := a.observe(seen, ref)
+	if seen.ArchiveAfter.odd {
+		return refuse(obs, "no_cutoff", "the cloud names no valid time for the stop of the sandbox")
+	}
+	if a.c.ForkOf != "" {
+		if obs, err = wiped(obs, fields); err != nil {
+			return obs, err
+		}
+	}
+	obs, err = withoutLogins(obs, fields)
+	if err != nil || obs.Phase != provider.PhaseReady || a.network() == nil && a.c.ForkOf == "" {
 		return obs, err
 	}
-	switch pending, code := a.checkNetwork(fields["network"]); {
+	if a.c.ForkOf != "" {
+		if code, why := inherited(seen, obs.Owner, fields); code != "" {
+			return refuse(obs, code, why)
+		}
+	}
+	if err := provider.Named(name, "inspect", ref.ID, seen.ID); err != nil { // no request may follow a wrong ID
+		obs.Phase = provider.PhaseUnknown
+		return obs, err
+	}
+	if a.protects(seen.ID) {
+		return refuse(obs, provider.CodeProtected, "the config protects this sandbox (protected_ids)")
+	}
+	pending, code, err := a.proveNetwork(ctx, "inspect", seen.ID, fields["network"])
+	switch {
+	case err != nil:
+		obs.Phase = provider.PhaseUnknown
+		return obs, err
 	case pending:
-		return awaitsNetwork(obs), nil
+		return awaits(obs, "network_pending"), nil
 	case code != "":
 		return refuse(obs, code, "the cloud doesn't confirm the network rules of this profile")
 	}

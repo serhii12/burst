@@ -880,6 +880,35 @@ func TestAColdCollectKeepsTheDeadlineOfTheJob(t *testing.T) {
 	}
 }
 
+// TestACollectGoesOnInARedactedLog: the file is shorter than the log in the sandbox, so its length says
+// nothing about where the dead controller stopped.
+func TestACollectGoesOnInARedactedLog(t *testing.T) {
+	const raw, want = "one\nexport ASCII_TOKEN=" + "\"boat_tok_synthetic_123456\"\ntwo A", "one\nexport ASCII_TOKEN=\"[redacted]\"\ntwo A"
+	for kept := range len(want) + 1 {
+		synctest.Test(t, func(t *testing.T) {
+			f := providertest.NewFake("a")
+			f.NewGuest = scripted(func(_ string, g *providertest.ScriptedGuest) { g.Duration, g.Log = time.Minute, raw })
+			l := newLab(t, profile("one", f))
+			dead := l.halt(lease.Running)
+			path := l.store.Path(dead.ID, "out.log")
+			log, _, err := l.store.Disk().Append(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			log.Write([]byte(want[:kept]))
+			res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+			got, _ := l.store.Disk().ReadFile(path)
+			live := ""
+			for _, e := range l.log("log") {
+				live += e.Text
+			}
+			if err != nil || res.Lease.Outcome != lease.OutcomeOK || string(got) != want || live != want[kept:] || res.Lease.LogOffset != int64(len(raw)) {
+				t.Errorf("after %q: log %q, live %q, %+v %v", want[:kept], got, live, res.Lease, err)
+			}
+		})
+	}
+}
+
 // deafPolls is a cloud that never answers a poll.
 type deafPolls struct{ *providertest.Fake }
 

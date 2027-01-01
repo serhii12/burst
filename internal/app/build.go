@@ -29,6 +29,7 @@ type part struct {
 	size       provider.Size
 	maxSource  int64
 	baseURL    string
+	protected  []string
 	options    json.RawMessage
 	reaperOnly bool
 
@@ -52,12 +53,13 @@ type heavenOptions struct {
 
 type boatOptions struct {
 	guestOptions
-	Org              string   `json:"org"`
-	From             string   `json:"from"`
-	Egress           []string `json:"egress"`
-	DenyEgress       bool     `json:"deny_egress"`
-	Inbound          string   `json:"inbound"`
-	DisablePresigned bool     `json:"disable_presigned"`
+	Org              string     `json:"org"`
+	From             string     `json:"from"`
+	ForkOf           templateID `json:"fork_of"`
+	Egress           []string   `json:"egress"`
+	DenyEgress       bool       `json:"deny_egress"`
+	Inbound          string     `json:"inbound"`
+	DisablePresigned bool       `json:"disable_presigned"`
 }
 
 type instaboxOptions struct {
@@ -101,14 +103,14 @@ func buildProvider(p part) (provider.Provider, guestOptions, error) {
 		return a, o.guestOptions, err
 	case "boat":
 		var o boatOptions
-		if err := strict(raw, &o); err != nil {
+		if err := errors.Join(strict(raw, &o), httpx.Unambiguous(raw)); err != nil {
 			return nil, o.guestOptions, err
 		}
 		if o.Inbound != "" && o.Inbound != "boat-only" && o.Inbound != "open" {
 			return nil, o.guestOptions, errors.New(`inbound must be "open" or "boat-only"`)
 		}
 		a, err := boat.New(boat.Config{Endpoint: p.endpoint, Transport: p.transport, Account: p.account, Key: key, Pacer: p.pacer, UserAgent: p.agent, MaxSourceBytes: p.maxSource, Size: p.size,
-			Org: o.Org, From: o.From, Egress: o.Egress, DenyEgress: o.DenyEgress, InboundClosed: o.Inbound == "boat-only", DisablePresigned: o.DisablePresigned})
+			Org: o.Org, From: o.From, ForkOf: string(o.ForkOf), ProtectedIDs: p.protected, Egress: o.Egress, DenyEgress: o.DenyEgress, InboundClosed: o.Inbound == "boat-only", DisablePresigned: o.DisablePresigned})
 		return a, o.guestOptions, err
 	case "instabox":
 		var o instaboxOptions
@@ -222,7 +224,7 @@ func (c config) profiles(s secrets, size provider.Size, agent string, build buil
 		}
 		p, guest, err := build(part{
 			account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: pacers[pc.Account],
-			agent: agent, size: size, maxSource: pc.MaxSourceBytes, options: pc.Options, baseURL: ac.BaseURL,
+			agent: agent, size: size, maxSource: pc.MaxSourceBytes, options: pc.Options, baseURL: ac.BaseURL, protected: ac.ProtectedIDs,
 		})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("profile %s: %w", name, err))
@@ -262,7 +264,7 @@ func (c config) reapers(s secrets, agent string, build builder) ([]engine.Profil
 		if ac.Provider == "boat" && strings.HasPrefix(ac.AccountID, "team_") {
 			options = fmt.Sprintf(`{"org":%q}`, ac.AccountID)
 		}
-		p, _, err := build(part{account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: ac.pacer(), agent: agent, options: json.RawMessage(options), baseURL: ac.BaseURL, reaperOnly: true})
+		p, _, err := build(part{account: provider.AccountKey{Provider: ac.Provider, AccountID: ac.AccountID}, key: key, pacer: ac.pacer(), agent: agent, options: json.RawMessage(options), baseURL: ac.BaseURL, protected: ac.ProtectedIDs, reaperOnly: true})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("account %s: %w", name, err))
 			continue

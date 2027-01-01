@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	rulesetVersion = "3"
+	rulesetVersion = "5"
 	ownKeyRule     = "own_provider_key"
 	windowSize     = 1 << 20
 	minOverlap     = 256
@@ -193,6 +193,18 @@ func (s *scanner) window(win []byte, judge int, prev byte, text bool) {
 	if !text {
 		return
 	}
+	before := func(at int) byte {
+		if at > 0 {
+			return win[at-1]
+		}
+		return prev
+	}
+	each([]byte(portToken), func(at int) bool {
+		return before(at) != '_' && assigned(win[at+len(portToken):])
+	}, portTokenRule)
+	if len(s.rules) == 0 {
+		return
+	}
 	each([]byte("-----BEGIN "), func(at int) bool {
 		rest := win[at:min(at+100, len(win))]
 		if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
@@ -202,11 +214,7 @@ func (s *scanner) window(win []byte, judge int, prev byte, text bool) {
 	}, "private_key")
 	for _, ru := range s.rules {
 		each([]byte(ru.prefix), func(at int) bool {
-			before := prev
-			if at > 0 {
-				before = win[at-1]
-			}
-			return !wordByte(before) && ru.match(win[at+len(ru.prefix):])
+			return !wordByte(before(at)) && ru.match(win[at+len(ru.prefix):])
 		}, ru.id)
 	}
 }
@@ -254,14 +262,23 @@ func (s *scanner) result() error {
 }
 
 func FileHoldsToken(ctx context.Context, name string) (string, bool, error) {
+	s := newScanner(nil, nil)
+	// Only here: a tree may name a placeholder, but what an agent sends home must not.
+	s.rules = append(s.rules, rule{id: "proxy_placeholder", prefix: "bxds_", min: 8, extra: "_-"})
+	return s.file(ctx, name)
+}
+
+// FileHoldsPortToken looks for the one token that a sandbox without any login still has.
+func FileHoldsPortToken(ctx context.Context, name string) (string, bool, error) {
+	return (&scanner{overlap: minOverlap}).file(ctx, name)
+}
+
+func (s *scanner) file(ctx context.Context, name string) (string, bool, error) {
 	f, err := os.Open(name)
 	if err != nil {
 		return "", false, err
 	}
 	defer f.Close()
-	s := newScanner(nil, nil)
-	// Only here: a tree may name a placeholder, but what an agent sends home must not.
-	s.rules = append(s.rules, rule{id: "proxy_placeholder", prefix: "bxds_", min: 8, extra: "_-"})
 	if _, err := s.scan(name, fsx.Stoppable(ctx, f)); err != nil || len(s.found) == 0 {
 		return "", false, err
 	}

@@ -40,7 +40,7 @@ func spec(t *testing.T, ttl time.Duration) provider.Spec {
 }
 
 func TestConformance(t *testing.T) {
-	for _, mode := range []string{"signed links", "inbound closed", "links disabled"} {
+	for _, mode := range []string{"signed links", "inbound closed", "links disabled", "fork"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			c := providertest.NewBoat(t)
@@ -50,17 +50,26 @@ func TestConformance(t *testing.T) {
 				if c.DisablePresigned = mode == "links disabled"; c.DisablePresigned { // and the whole way with network rules
 					c.Egress, c.InboundClosed = []string{"registry.npmjs.org", "github.com"}, true
 				}
+				if mode == "fork" {
+					c.ForkOf = providertest.Template
+				}
 			})
+			p := provider.Provider(a)
+			if mode == "fork" {
+				c.AddTemplate()
+				c.WipePolls = 2
+				p = provider.Protect(a, []string{providertest.Template})
+			}
 			sizes := []int{0, 1, directMax, directMax + 1, 9 << 20}
 			if mode == "signed links" {
 				sizes[4] = 20 << 20 // the other two share the way in pieces
 			}
 			wire := providertest.Refusing(t, func(*http.Request) string { return "Authorization" })
 			refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
-			providertest.Conformance(t, providertest.Harness{Provider: a, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes, Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
+			providertest.Conformance(t, providertest.Harness{Provider: p, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes, Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
 			links, signed := len(c.Requests("POST", "-url")), len(c.Requests("", "/signed/"))
 			switch mode {
-			case "signed links":
+			case "signed links", "fork":
 				if links != 4 || signed != 4 {
 					t.Errorf("%d links, %d signed calls for two large files", links, signed)
 				}
@@ -71,6 +80,11 @@ func TestConformance(t *testing.T) {
 			case "links disabled":
 				if links != 0 || signed != 0 {
 					t.Errorf("%d links, %d signed calls", links, signed)
+				}
+			}
+			if mode == "fork" {
+				if left := c.Alive(); len(left) != 1 || left[0] != providertest.Template || len(c.Requests("POST", "/fork")) != 2 {
+					t.Errorf("left %v after %d forks", left, len(c.Requests("POST", "/fork")))
 				}
 			}
 			for _, r := range c.Requests("", "/api/v1/") {
@@ -344,6 +358,9 @@ func TestSignedUploadFailureIsNotHidden(t *testing.T) {
 func TestConfigRules(t *testing.T) {
 	good := Config{Account: provider.AccountKey{Provider: "boat", AccountID: "w"}, Key: func() string { return "k" }}
 	for i, change := range []func(*Config){func(c *Config) { c.From = "bsh_x" }, func(c *Config) { c.DenyEgress, c.Egress = true, []string{"a"} }, func(c *Config) { c.Key = nil },
+		func(c *Config) { c.ForkOf, c.From = "bx_abcdef23", "node22" }, func(c *Config) { c.ForkOf = "bx_abcdef2" }, func(c *Config) { c.ForkOf = "bx_abcdef234" },
+		func(c *Config) { c.ForkOf = "bx_abcdef2/" }, func(c *Config) { c.ForkOf = "bx_abc/ef23" }, func(c *Config) { c.ForkOf = "bx_abc?ef23" }, func(c *Config) { c.ForkOf = "bx_abc ef23" },
+		func(c *Config) { c.ForkOf = "bx_abcdef23\n" }, func(c *Config) { c.ForkOf = "../abcdef23" }, func(c *Config) { c.ForkOf = "BX_ABCDEF23" }, func(c *Config) { c.ForkOf = "bx_abcdel10" }, func(c *Config) { c.ForkOf = "abcdef23" },
 		func(c *Config) { c.Egress = []string{"a", ""} }, func(c *Config) { c.Egress = []string{"a", "b", "a"} }} {
 		c := good
 		change(&c)
@@ -541,14 +558,17 @@ func TestDownloadInPieces(t *testing.T) {
 // TestAnUnclearErrorProvesNothing: a 409 says "not ready" and "deleted" at once. Both
 // readings are possible, so the sandbox may still exist.
 func TestAnUnclearErrorProvesNothing(t *testing.T) {
-	c := providertest.NewBoat(t)
-	providertest.ProvesNothing(t, adapter(t, c, nil), provider.Ref{ID: "bx_aaaaaaaa"}, "sandbox_not_ready", "sandbox_deleted", func(status int, body string) {
-		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
-			w.WriteHeader(status)
-			w.Write([]byte(body))
-			return true
-		}
-	})
+	for _, template := range []string{"", providertest.Template} {
+		c := providertest.NewBoat(t)
+		a := adapter(t, c, func(c *Config) { c.ForkOf = template })
+		providertest.ProvesNothing(t, a, provider.Ref{ID: "bx_aaaaaaaa"}, "sandbox_not_ready", "sandbox_deleted", func(status int, body string) {
+			c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+				w.WriteHeader(status)
+				w.Write([]byte(body))
+				return true
+			}
+		})
+	}
 }
 
 // TestAnswersNameTheirSandbox: the caller compares the ID, so the Adapter must hand on
@@ -630,8 +650,13 @@ func boxed(t *testing.T, owner provider.Owner, state, more string) string {
 	return fmt.Sprintf(`{"id":"bx_aaaaaaaa","state":%q,"labels":%s,"createdAt":"2026-12-31T00:00:00Z"%s}`, state, labels, more)
 }
 
+// rulesReply answers for the route of the network rules, which also has the lists of who may connect.
+func rulesReply(w http.ResponseWriter, id, rules string) {
+	fmt.Fprintf(w, `{"ok":true,"type":"network.info","network":%s,"sandbox":{"id":%q,"state":"ready"}}`, rules, id)
+}
+
 // TestOnlyProvenNetworkRulesRunAJob: a profile with rules takes a sandbox only when the cloud
-// says, in one look, that exactly these rules hold.
+// says that exactly these rules hold. A second look only follows a first one that is fine.
 func TestOnlyProvenNetworkRulesRunAJob(t *testing.T) {
 	deny := func(c *Config) { c.DenyEgress = true }
 	allow := func(c *Config) { c.Egress = []string{"b.com", "https://a.com/x"} }
@@ -719,7 +744,12 @@ func TestOnlyProvenNetworkRulesRunAJob(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := providertest.NewBoat(t)
 			owner := spec(t, time.Hour).Owner
-			c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+			c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+				if strings.HasSuffix(r.URL.Path, "/network") {
+					_, rules, _ := strings.Cut(tt.more, `"network":{`)
+					rulesReply(w, "bx_aaaaaaaa", `{"httpsAllow":[],"inboundAllow":[],`+strings.TrimSuffix(rules, "}")+"}")
+					return true
+				}
 				w.Write([]byte(`{"ok":true,"type":"sandbox.info","sandbox":` + boxed(t, owner, "ready", tt.more) + `}`))
 				return true
 			}
@@ -731,10 +761,91 @@ func TestOnlyProvenNetworkRulesRunAJob(t *testing.T) {
 			if obs.Phase != tt.phase || obs.Owner != owner || obs.Ref.ID != "bx_aaaaaaaa" || obs.Created.IsZero() || (obs.Reason == "network_pending") != (tt.phase == provider.PhasePending) {
 				t.Errorf("%+v", obs) // without the owner nobody could delete it
 			}
-			if n := len(c.Requests("", "")); n != 1 {
+			looks := 1
+			if tt.change != nil && tt.phase == provider.PhaseReady && !strings.Contains(tt.more, "httpsAllow") {
+				looks = 2
+			}
+			if n := len(c.Requests("", "")); n != looks {
 				t.Errorf("%d requests for one look", n)
 			}
 		})
+	}
+}
+
+// TestHiddenListsNeverRunAJob: a sandbox object leaves out who may connect, and that proves nothing.
+func TestHiddenListsNeverRunAJob(t *testing.T) {
+	const (
+		rules    = `"mode":"deny","allow":[],"inbound":"open","status":"enforced","updatedAt":null`
+		id       = "bx_aaaaaaaa"
+		unproven = "network_unproven"
+	)
+	for name, tt := range map[string]struct {
+		id, rules string
+		phase     provider.Phase
+		code      string
+	}{
+		"both empty":         {id, rules + `,"httpsAllow":[],"inboundAllow":[]`, provider.PhaseReady, ""},
+		"pending by now":     {id, `"status":"pending","httpsAllow":[],"inboundAllow":[]`, provider.PhasePending, ""},
+		"an HTTPS source":    {id, rules + `,"httpsAllow":["192.0.43.8"],"inboundAllow":[]`, provider.PhaseUnknown, "network_mismatch"},
+		"an inbound source":  {id, rules + `,"httpsAllow":[],"inboundAllow":["192.0.43.7"]`, provider.PhaseUnknown, "network_mismatch"},
+		"other rules by now": {id, `"mode":"open","allow":[],"status":"enforced","updatedAt":null,"httpsAllow":[],"inboundAllow":[]`, provider.PhaseUnknown, "network_mismatch"},
+		"one still missing":  {id, rules + `,"inboundAllow":[]`, provider.PhaseUnknown, unproven},
+		"both still missing": {id, rules, provider.PhaseUnknown, unproven},
+		"one is null":        {id, rules + `,"httpsAllow":null,"inboundAllow":[]`, provider.PhaseUnknown, unproven},
+		"another sandbox":    {"bx_bbbbbbbb", rules + `,"httpsAllow":[],"inboundAllow":[]`, provider.PhaseUnknown, provider.CodeWrongSandbox},
+		"no such route":      {"", "", provider.PhaseUnknown, unproven},
+	} {
+		c := providertest.NewBoat(t)
+		owner := spec(t, time.Hour).Owner
+		c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+			switch {
+			case !strings.HasSuffix(r.URL.Path, "/network"):
+				w.Write([]byte(`{"ok":true,"type":"sandbox.info","sandbox":` + boxed(t, owner, "ready", `,"holdsCreatorLogins":false,"network":{`+rules+`}`) + `}`))
+			case tt.id == "":
+				providertest.WriteJSON(w, 404, providertest.BoatError(404, "not_found"))
+			default:
+				rulesReply(w, tt.id, "{"+tt.rules+"}")
+			}
+			return true
+		}
+		obs, err := adapter(t, c, func(c *Config) { c.DenyEgress = true }).Inspect(t.Context(), provider.Ref{ID: id})
+		f := provider.AsFault(err)
+		if (f == nil) != (tt.code == "") || f != nil && (f.Code != tt.code || tt.code != provider.CodeWrongSandbox && f.Kind != provider.FaultIsolation) {
+			t.Errorf("%s: %v, want the code %q", name, err, tt.code)
+		}
+		if obs.Phase != tt.phase || obs.Owner != owner || obs.Ref.ID != id {
+			t.Errorf("%s: %+v", name, obs) // without the owner nobody could delete it
+		}
+		if q := c.Requests("GET", "/network"); len(q) != 1 || q[0].Query.Get("include") != "inboundAllow,httpsAllow" {
+			t.Errorf("%s: %+v", name, q)
+		}
+	}
+}
+
+// TestAnOddCutoffHidesNoOwner: without the owner, a sandbox with one bad field could never be deleted.
+func TestAnOddCutoffHidesNoOwner(t *testing.T) {
+	for _, template := range []string{"", providertest.Template} {
+		for _, at := range []string{`"soon"`, `7`, `""`, `{}`, `"2026-12-31"`} {
+			c := providertest.NewBoat(t)
+			owner := spec(t, time.Hour).Owner
+			body := boxed(t, owner, "ready", `,"holdsCreatorLogins":false,"wipePendingUntilRestart":false,"variables":[],"archiveAfter":`+at)
+			c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+				if strings.HasSuffix(r.URL.Path, "/sandboxes") {
+					w.Write([]byte(`{"ok":true,"type":"sandbox.list","sandboxes":[` + body + `],"pageInfo":{"hasMore":false,"nextCursor":null}}`))
+				} else {
+					w.Write([]byte(`{"ok":true,"type":"sandbox.info","sandbox":` + body + `}`))
+				}
+				return true
+			}
+			a := adapter(t, c, func(c *Config) { c.ForkOf = template })
+			obs, err := a.Inspect(t.Context(), provider.Ref{ID: "bx_aaaaaaaa"})
+			if f := provider.AsFault(err); f == nil || f.Kind != provider.FaultIsolation || f.Effect != provider.EffectAccepted || f.Code != "no_cutoff" || obs.Phase != provider.PhaseUnknown || obs.Owner != owner {
+				t.Errorf("%s: %+v %v", at, obs, err)
+			}
+			if sb, found, err := provider.Find(t.Context(), a, owner.Pool, owner.Lease); err != nil || !found || sb.Owner != owner {
+				t.Errorf("%s in a list: %+v %v %v", at, sb, found, err)
+			}
+		}
 	}
 }
 
@@ -776,6 +887,71 @@ func TestACreateReplyProvesNoNetworkRules(t *testing.T) {
 		}
 		if obs.Phase != tt.phase || code != tt.code || obs.Ref.ID != id || obs.Owner != owner || len(c.Requests("", "")) != 1 {
 			t.Errorf("%s: %+v %v", name, obs, err)
+		}
+		obs, err = adapter(t, c, func(c *Config) { c.ProtectedIDs = []string{"bx_aaaaaaaa"} }).Create(t.Context(), s)
+		if f := provider.AsFault(err); f == nil || f.Effect != provider.EffectUncertain || obs != (provider.Observation{}) {
+			t.Errorf("%s, and protected: %+v %v", name, obs, err)
+		}
+	}
+}
+
+// TestABrokenCreateReplyNamesNoProtectedSandbox: the ID of a broken reply helps to delete the new
+// sandbox, but a protected one could never be deleted.
+func TestABrokenCreateReplyNamesNoProtectedSandbox(t *testing.T) {
+	const id = "bx_aaaaaaaa"
+	for _, broken := range []string{`"createdAt":"soon"`, `"createdAt":7`, `"labels":7`, `"state":{}`} {
+		for _, protected := range []bool{false, true} {
+			c := providertest.NewBoat(t)
+			c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+				w.WriteHeader(http.StatusAccepted)
+				w.Write([]byte(`{"ok":true,"type":"sandbox.created","sandbox":{"id":"` + id + `",` + broken + `}}`))
+				return true
+			}
+			want := provider.Observation{Ref: provider.Ref{ID: id}}
+			a := adapter(t, c, func(c *Config) {
+				if protected {
+					c.ProtectedIDs, want = []string{id}, provider.Observation{}
+				}
+			})
+			obs, err := a.Create(t.Context(), spec(t, time.Hour))
+			if f := provider.AsFault(err); f == nil || f.Effect != provider.EffectUncertain || f.Code != "bad_reply" || obs != want {
+				t.Errorf("%s, protected %v: %+v %v", broken, protected, obs, err)
+			}
+		}
+	}
+}
+
+// TestAWrongIDGetsNoSecondRequest: a reply about another sandbox must not send burst to that one.
+func TestAWrongIDGetsNoSecondRequest(t *testing.T) {
+	const id, protected = "bx_aaaaaaaa", "bx_zzzzzzzz"
+	for _, template := range []string{"", providertest.Template} {
+		for _, tt := range []struct{ asked, named, code string }{
+			{id, protected, provider.CodeWrongSandbox},
+			{id, "bx_bbbbbbbb", provider.CodeWrongSandbox},
+			{id, "", provider.CodeWrongSandbox},
+			{protected, protected, provider.CodeProtected},
+		} {
+			c := providertest.NewBoat(t)
+			s := spec(t, time.Hour)
+			more, _ := json.Marshal(s.Owner.Expires.Add(ttlMargin))
+			body := boxed(t, s.Owner, "ready", `,"holdsCreatorLogins":false,"wipePendingUntilRestart":false,"variables":[],"archiveAfter":`+string(more)+
+				`,"network":{"mode":"deny","allow":[],"inbound":"open","status":"enforced","updatedAt":null}`)
+			c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+				if strings.HasSuffix(r.URL.Path, "/network") {
+					rulesReply(w, tt.named, `{"mode":"deny","allow":[],"httpsAllow":[],"inboundAllow":[],"inbound":"open","status":"enforced","updatedAt":null}`)
+				} else {
+					w.Write([]byte(`{"ok":true,"type":"sandbox.info","sandbox":` + strings.Replace(body, id, tt.named, 1) + `}`))
+				}
+				return true
+			}
+			a := adapter(t, c, func(c *Config) { c.ForkOf, c.DenyEgress, c.ProtectedIDs = template, true, []string{protected} })
+			obs, err := a.Inspect(t.Context(), provider.Ref{ID: tt.asked})
+			if f := provider.AsFault(err); f == nil || f.Code != tt.code || obs.Phase != provider.PhaseUnknown || obs.Ref.ID != tt.named {
+				t.Errorf("%+v, template %q: %+v %v", tt, template, obs, err)
+			}
+			if n := len(c.Requests("GET", "/network")); n != 0 || len(c.Requests("", "")) != 1 {
+				t.Errorf("%+v, template %q: %d looks at the network rules of %q", tt, template, n, tt.named)
+			}
 		}
 	}
 }

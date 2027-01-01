@@ -433,15 +433,15 @@ func TestCacheDiesWithAKeyRotation(t *testing.T) {
 }
 
 // TestCacheDiesWithTheRuleset: an older burst has called this file clean, because it didn't
-// know the keys of boxd.
+// know each form of the token of a Boat sandbox.
 func TestCacheDiesWithTheRuleset(t *testing.T) {
 	r := newRepo(t)
-	r.write("a.txt", "bxd_"+strings.Repeat("Ab", 16))
+	r.write("a.txt", portToken+`"/abC123synthetic+xy="`+"\n")
 	r.commit()
 	o := options(t, r)
 	o.CacheDir = filepath.Join(t.TempDir(), "scan")
 	old := loadCache(t.Context(), o.CacheDir, newScanner(nil, nil))
-	old.salt = []byte("2||")
+	old.salt = []byte("4||")
 	old.add(r.git("rev-parse", "HEAD:a.txt"))
 	old.save(t.Context())
 	if info, err := os.Stat(filepath.Join(o.CacheDir, "clean.bin")); err != nil || info.Size() != 32 {
@@ -449,6 +449,37 @@ func TestCacheDiesWithTheRuleset(t *testing.T) {
 	}
 	if _, err := Export(t.Context(), o); err == nil {
 		t.Error("the old cache hides a key")
+	}
+}
+
+// TestAPortTokenIsFound: code and documents may name the variable, and only a value is a secret.
+func TestAPortTokenIsFound(t *testing.T) {
+	const token = "boat_tok_synthetic_123456"
+	for text, want := range map[string]bool{
+		"@" + token: true, "+export @" + token + "\n": true, "export @\"" + token + "\"": true,
+		"@'" + token + "'": true, "@$'" + token + "'": true, `"x":"a\n@\"` + token + `\""`: true,
+		"declare -x @\"" + token + "\"": true, "@x": true, "@/+a=": true, "@-_a": true,
+		`@"/abC123synthetic+xy="`: true, `+export @'/abC123synthetic+xy='`: true, "@/abC123synthetic+xy=": true, `"x":"@\"/abC123synthetic+xy=\""`: true,
+		`@"+abC123synthetic/xy="`: true, `@$'+abC='`: true, "@+abC=": true, `@"=abC"`: true, "@=abC": true, `@"/abC`: true,
+		`@"+` + strings.Repeat("aB3/", 90) + `"`: true, `@old;@"/abC="`: true,
+
+		"unset BASH_ENV ENV ASCII_TOKEN": false, "@": false, "@\nA=b": false, "@\"\"": false, "@'' x": false,
+		"@$ASCII_TOKEN": false, "@\"${T}\"": false, "@[redacted]": false, "@<value>": false,
+		`"@" + token`: false, `'@'+token`: false, `f("@"+token, "x")`: false, `"@"+"x"`: false, `"@\n"`: false, "NON_@3": false,
+	} {
+		text = strings.ReplaceAll(text, "@", "ASCII_TOKEN=") // burst has to export this file
+		rule, hit := HoldsToken(text, nil)
+		if hit != want || hit && rule != "ascii_token" {
+			t.Errorf("text %q: %q %v", text, rule, hit)
+		}
+		file := filepath.Join(t.TempDir(), "p.patch")
+		os.WriteFile(file, []byte(strings.Repeat("x", windowSize-5)+" "+text), 0o600) // across the end of a window
+		if rule, hit, err := FileHoldsToken(t.Context(), file); hit != want || hit && rule != "ascii_token" || err != nil {
+			t.Errorf("file %q: %q %v %v", text, rule, hit, err)
+		}
+		if rule, hit, err := FileHoldsPortToken(t.Context(), file); hit != want || hit && rule != "ascii_token" || err != nil {
+			t.Errorf("file %q, only the port token: %q %v %v", text, rule, hit, err)
+		}
 	}
 }
 

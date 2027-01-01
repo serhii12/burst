@@ -41,6 +41,7 @@ type Cloud struct {
 	HoldsLogins   bool
 	LoginsUnknown bool
 	NetPolls      int
+	WipePolls     int
 	DeleteStatus  string
 	FailCreates   int
 	Limits        map[string]any
@@ -52,6 +53,8 @@ type Cloud struct {
 	AutoTopUp     any
 	NoMountPath   bool
 	Drift         func(view map[string]any)
+	Retention     map[string]any
+	ForkID        string
 
 	api  *Spec
 	name string
@@ -74,6 +77,8 @@ type simVM struct {
 	guest  *ShellGuest
 	polls  int
 	looks  int
+	wipes  int
+	fork   bool
 	state  string
 	born   time.Time
 }
@@ -112,6 +117,15 @@ func (c *Cloud) SetState(id, state string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.vms[id].state = state
+}
+
+func (c *Cloud) Relabel(id string, labels map[string]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.vms[id].labels = node{}
+	for k, v := range labels {
+		c.vms[id].labels[k] = v
+	}
 }
 
 func newCloud(t testing.TB, name, base string, api bool) *Cloud {
@@ -194,7 +208,8 @@ func bearer(h http.Header) string {
 	return ""
 }
 
-func (c *Cloud) create(key string, id func(n int) string, labelField, alias string, body []byte) *simVM {
+// dress runs before anybody else can see the sandbox, and never for a replay.
+func (c *Cloud) create(key string, id func(n int) string, labelField, alias string, body []byte, dress func(*simVM)) *simVM {
 	var b node
 	json.Unmarshal(body, &b)
 	c.mu.Lock()
@@ -209,6 +224,9 @@ func (c *Cloud) create(key string, id func(n int) string, labelField, alias stri
 		if s, ok := vm.labels[k].(string); !ok || s == "" {
 			c.T.Errorf("%s: the create request has no label %s", c.name, k)
 		}
+	}
+	if dress != nil {
+		dress(vm)
 	}
 	c.vms[vm.id], c.keys[key] = vm, vm.id
 	return vm
@@ -234,6 +252,15 @@ func (c *Cloud) settling(vm *simVM) bool {
 	defer c.mu.Unlock()
 	vm.looks++
 	return vm.looks <= c.NetPolls
+}
+
+func (c *Cloud) wiping(vm *simVM, look bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if look {
+		vm.wipes++
+	}
+	return vm.fork && vm.wipes <= c.WipePolls
 }
 
 func (c *Cloud) booted(vm *simVM) bool {
@@ -342,7 +369,7 @@ func NewHeaven(t testing.TB) *Cloud {
 	})
 	mux.HandleFunc("POST /v2/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		vm := c.create(r.Header.Get("Idempotency-Key"), func(n int) string { return fmt.Sprintf("sb-%04d", n) }, "labels", "/work/burst", body)
+		vm := c.create(r.Header.Get("Idempotency-Key"), func(n int) string { return fmt.Sprintf("sb-%04d", n) }, "labels", "/work/burst", body, nil)
 		c.reply(w, r, 202, show(vm, false))
 	})
 	mux.HandleFunc("GET /v2/sandboxes", func(w http.ResponseWriter, r *http.Request) {
@@ -591,7 +618,7 @@ func NewInstabox(t testing.TB) *Cloud {
 			fail(w, r, 400, "spec_not_allowed")
 			return
 		}
-		vm := c.create(r.Header.Get("Idempotency-Key"), id, "metadata", "/data/home/burst", body)
+		vm := c.create(r.Header.Get("Idempotency-Key"), id, "metadata", "/data/home/burst", body, nil)
 		c.reply(w, r, 202, node{"id": c.operation("create", vm.id), "machineId": vm.id, "type": "create", "state": "queued", "error": nil})
 	})
 	mux.HandleFunc("GET /v1/operations/{id}", func(w http.ResponseWriter, r *http.Request) {

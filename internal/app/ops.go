@@ -302,12 +302,11 @@ func (a *app) apply(ctx context.Context, args []string) (int, error) {
 	}
 	pol := c.patchPolicy()
 	pol.AllowPath = allow
-	if l.Posture != provider.PostureStrict { // a new policy reviews the patch again, and knows nothing of tokens
-		if rule, hit, err := source.FileHoldsToken(ctx, s.Path(l.ID, l.PatchSHA+".patch")); err != nil {
-			return 0, err
-		} else if hit {
-			return engine.ExitJobFailed, fmt.Errorf("the patch holds a secret (%s): %w", rule, patch.ErrRefused)
-		}
+	// A new policy reviews the patch again, and knows nothing of tokens.
+	if rule, hit, err := engine.PatchHoldsToken(ctx, l.Posture, s.Path(l.ID, l.PatchSHA+".patch")); err != nil {
+		return 0, err
+	} else if hit {
+		return engine.ExitJobFailed, fmt.Errorf("the patch holds a secret (%s): %w", rule, patch.ErrRefused)
 	}
 	verdict, err = patch.Apply(ctx, patch.ApplyOptions{
 		Repo: dir, File: s.Path(l.ID, l.PatchSHA+".patch"), Verdict: verdict, Policy: pol, Skipped: l.Skipped,

@@ -528,17 +528,20 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 	if l.RunUntil.IsZero() { // an older version didn't write it down
 		hang = l.Expires
 	}
-	log, offset, err := r.e.store.Disk().Append(r.e.store.Path(l.ID, "out.log"))
+	log, err := openLog(r.e.store.Disk(), r.e.store.Path(l.ID, "out.log"))
 	if err != nil {
 		return fmt.Errorf("open job log: %w", err)
 	}
-	defer log.Close()
+	defer log.file.Close()
 	began, noted, pause := time.Now(), time.Now(), time.Second
 	var busy, blind, last bool // what the last look found, whether it failed, and whether it counts as one after hang
 	r.enter(stageFollowing)
 	defer func() {
+		if rest, err := log.flush(); err == nil {
+			r.logLines(rest)
+		}
 		r.logLines(nil)
-		_ = r.held.Logged(offset) // the file is the truth
+		_ = r.held.Logged(log.read) // the file is the truth
 	}()
 	for {
 		w := watch{halted: r.halted(ctx) != nil, left: time.Until(l.Expires), quiet: time.Until(r.quiet)}
@@ -564,7 +567,7 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 		}
 		last = !time.Now().Before(hang)
 		short, cancel := context.WithDeadline(ctx, until)
-		res, err := r.guest.Poll(short, offset)
+		res, err := r.guest.Poll(short, log.read)
 		cancel()
 		if blind = err != nil; blind {
 			f := provider.AsFault(err)
@@ -579,12 +582,12 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 			}
 			return err
 		}
-		if _, err := log.Write(res.Output); err != nil {
+		text, err := log.write(res.Output)
+		if err != nil {
 			return fmt.Errorf("write job log: %w", err)
 		}
-		offset += int64(len(res.Output))
-		r.logLines(res.Output)
-		next, work := heard(res, offset)
+		r.logLines(text)
+		next, work := heard(res, log.read)
 		switch next {
 		case followLost:
 			return &provider.Fault{Kind: provider.FaultTerminal, Op: "exec", Code: "wrapper_lost", Err: errors.New("the job wrapper died, maybe the sandbox ran out of memory")}
@@ -616,10 +619,73 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 		}
 		if time.Since(noted) > 5*time.Second {
 			noted = time.Now()
-			_ = r.held.Logged(offset)
+			_ = r.held.Logged(log.read)
 		}
 		_ = r.nap(ctx, min(pause, time.Until(hang)))
 	}
+}
+
+// jobLog keeps a token out of the file, so the file can be shorter than what was read of the sandbox.
+type jobLog struct {
+	file   *fsx.File
+	redact source.Redactor
+	read   int64
+	skip   int64 // what the file already has of the text that comes again
+}
+
+// An untouched file is as long as what was read. After a redaction only the whole log tells where the
+// file ends, so it is read again.
+func openLog(disk fsx.Disk, path string) (*jobLog, error) {
+	file, size, err := disk.Append(path)
+	if err != nil {
+		return nil, err
+	}
+	j := &jobLog{file: file, read: size}
+	if size == 0 {
+		return j, nil
+	}
+	old, err := disk.Open(path)
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	defer old.Close()
+	var seen source.Redactor
+	in, piece := io.NewSectionReader(old, 0, size), make([]byte, 64<<10)
+	for {
+		n, err := in.Read(piece)
+		seen.Push(piece[:n])
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+	}
+	if !seen.Untouched() {
+		j.read, j.skip = 0, size
+	}
+	return j, nil
+}
+
+func (j *jobLog) write(b []byte) ([]byte, error) {
+	text, err := j.save(j.redact.Push(b))
+	if err == nil {
+		j.read += int64(len(b))
+	}
+	return text, err
+}
+
+func (j *jobLog) flush() ([]byte, error) { return j.save(j.redact.Flush()) }
+
+func (j *jobLog) save(text []byte) ([]byte, error) {
+	known := min(j.skip, int64(len(text)))
+	j.skip -= known
+	text = text[known:]
+	if _, err := j.file.Write(text); err != nil {
+		j.redact = source.Redactor{} // nothing may follow a gap
+		return nil, err
+	}
+	return text, nil
 }
 
 // Only whole lines go out, so that a UTF-8 character is never cut in two.
@@ -846,19 +912,24 @@ func (r *run) review(ctx context.Context) {
 }
 
 func (r *run) inspect(ctx context.Context, l lease.Lease, file string) (patch.Verdict, error) {
-	if l.Posture != provider.PostureStrict { // first, because a broken review must not hide a token
-		rule, hit, err := source.FileHoldsToken(ctx, file)
-		if err != nil {
-			return patch.Verdict{}, err
-		}
-		if hit {
-			return patch.Verdict{
-				Version: 1, SHA256: l.PatchSHA, Bytes: l.PatchBytes, PolicyHash: r.e.policy.Hash(), Level: patch.Reject,
-				Files: []patch.File{}, Findings: []patch.Finding{{Level: patch.Reject, Rule: "secret:" + rule}},
-			}, nil
-		}
+	rule, hit, err := PatchHoldsToken(ctx, l.Posture, file) // first, because a broken review must not hide a token
+	if err != nil {
+		return patch.Verdict{}, err
+	}
+	if hit {
+		return patch.Verdict{
+			Version: 1, SHA256: l.PatchSHA, Bytes: l.PatchBytes, PolicyHash: r.e.policy.Hash(), Level: patch.Reject,
+			Files: []patch.File{}, Findings: []patch.Finding{{Level: patch.Reject, Rule: "secret:" + rule}},
+		}, nil
 	}
 	return patch.Inspect(ctx, file, r.src.base(), r.e.policy, l.Skipped)
+}
+
+func PatchHoldsToken(ctx context.Context, p provider.Posture, file string) (string, bool, error) {
+	if p == provider.PostureStrict {
+		return source.FileHoldsPortToken(ctx, file)
+	}
+	return source.FileHoldsToken(ctx, file)
 }
 
 func copyPatch(ctx context.Context, file, dir, id string, rejected bool) error {
