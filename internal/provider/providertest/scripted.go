@@ -27,6 +27,7 @@ type ScriptedGuest struct {
 	Skipped  string
 	Taint    string
 	Login    string
+	Report   int64
 	Steps    func(step string) error
 
 	mu      sync.Mutex
@@ -107,7 +108,7 @@ func (g *ScriptedGuest) Exec(ctx context.Context, c provider.Command) (provider.
 		if g.Skipped != "" {
 			skipped = base64.StdEncoding.EncodeToString([]byte(g.Skipped))
 		}
-		return reply("E1 %s %d 0 0 %s\n", sha, size, skipped)
+		return reply("E1 %s %d 0 %d %s\n", sha, size, g.Report, skipped)
 	}
 	return provider.ExecResult{Completed: true, Exit: 127}, nil
 }

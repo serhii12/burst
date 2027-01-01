@@ -174,7 +174,7 @@ func (e *Engine) Collect(ctx context.Context, abort <-chan struct{}, id string, 
 		}
 	case !r.state.started:
 	case r.p.posture() != l.Posture:
-		r.end(lease.OutcomeInfraFailed, "the posture of profile %s has changed since the sandbox was made, so nothing runs there", l.Profile)
+		r.state = r.state.distrusted(verdictOn(lease.OutcomeInfraFailed, "the posture of profile %s has changed since the sandbox was made, so nothing runs there", l.Profile))
 	case seen.usable():
 		r.resume(ctx, l)
 	case seen.lost():
@@ -201,7 +201,7 @@ func (r *run) resume(ctx context.Context, l lease.Lease) {
 	case r.state.stage == stageStarting:
 		// The start is never sent again, because nobody can tell whether the first one still arrives.
 		r.state = r.state.repeated()
-		if err := r.follow(ctx); err != nil {
+		if err := r.follow(ctx, true); err != nil {
 			r.fail(ctx, err)
 		}
 	case r.state.work.Outcome != lease.OutcomeNone:

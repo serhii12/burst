@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -73,7 +74,7 @@ func TestGateCooldownsAndDeadLanes(t *testing.T) {
 		}
 		// Another process sees the cooldown, because it is on disk.
 		g.report(t.Context(), a1, &provider.Fault{Kind: provider.FaultCapacity, RetryAt: time.Now().Add(time.Minute)})
-		other := newGate(l.store)
+		other := newGate(l.store, func(lease.Lease, time.Time) {})
 		h, _, _ := other.place(t.Context(), []Profile{a2}, lease.Lease{Pool: l.pool}, time.Hour)
 		if d := time.Until(h.Lease().Created.Add(-59 * time.Second)); d < -time.Minute {
 			t.Errorf("the other process waited less than the cooldown")
@@ -442,4 +443,45 @@ func countAfter(at []time.Time, end time.Time) (n int) {
 		}
 	}
 	return n
+}
+
+// TestAFullWindowIsAnEvent: a wave that stands still says why, once for each job. A wait for a sandbox
+// of the wave itself needs no word.
+func TestAFullWindowIsAnEvent(t *testing.T) {
+	for name, tt := range map[string]struct {
+		account Account
+		starts  provider.StartLimits
+		want    []string
+	}{
+		"the limit of the config": {Account{PerMinute: 1}, provider.StartLimits{}, []string{"t1", "t2"}},
+		"the limit of the cloud":  {Account{}, provider.StartLimits{PerMinute: 1, UsedMinute: 1}, []string{"t0", "t1", "t2"}},
+		"only the slots are full": {Account{MaxLive: 1}, provider.StartLimits{}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := providertest.NewFake("a")
+				f.Info.Starts = tt.starts
+				start := time.Now()
+				f.OnCall = func(op string, _ provider.Ref) {
+					if op == "preflight" && time.Since(start) > time.Second {
+						f.Info.Starts.UsedMinute = 0 // the window has moved on
+					}
+				}
+				p := profile("one", f)
+				p.Account = tt.account
+				l := newLab(t, p)
+				res := l.wave(t.Context(), 3, func(w *WaveSpec) { w.Parallel = 1 })
+				var got []string
+				for _, e := range l.log("waiting") {
+					got = append(got, e.Task)
+					if _, at, _ := strings.Cut(e.Text, "free at "); at <= e.Time.Format(time.RFC3339) || e.Lease != "" {
+						t.Errorf("%+v", e)
+					}
+				}
+				if slices.Sort(got); ExitCode(res, false) != ExitOK || !slices.Equal(got, tt.want) {
+					t.Errorf("exit %d, %v waited", ExitCode(res, false), got)
+				}
+			})
+		})
+	}
 }

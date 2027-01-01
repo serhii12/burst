@@ -260,6 +260,8 @@ func FileHoldsToken(ctx context.Context, name string) (string, bool, error) {
 	}
 	defer f.Close()
 	s := newScanner(nil, nil)
+	// Only here: a tree may name a placeholder, but what an agent sends home must not.
+	s.rules = append(s.rules, rule{id: "proxy_placeholder", prefix: "bxds_", min: 8, extra: "_-"})
 	if _, err := s.scan(name, fsx.Stoppable(ctx, f)); err != nil || len(s.found) == 0 {
 		return "", false, err
 	}

@@ -108,6 +108,8 @@ done
 [ ! -s /var/lib/tailscale/tailscaled.state ] || taint tailscaled.state
 ! env | grep -Eq "(^|[^A-Za-z0-9])($cloud)" || taint cloud_token_in_env
 [ "$MODE" != agent_proxy ] || ! env | grep -Eq "(^|[^A-Za-z0-9])($model)" || taint raw_agent_secret
+# No raw key is no proof of a login. Only the placeholder of the proxy shows that the agent can work.
+[ "$MODE" != agent_proxy ] || env | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=bxds_[A-Za-z0-9]' || { printf 'P0 agent_auth_missing\n'; exit 0; }
 printf 'A1 ok\n'
 `
 

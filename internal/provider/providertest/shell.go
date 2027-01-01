@@ -31,6 +31,7 @@ type ShellGuest struct {
 	Alias string
 	Shell []string
 	Bin   string
+	Env   []string
 
 	mu   sync.Mutex
 	runs int
@@ -111,6 +112,7 @@ func (g *ShellGuest) Exec(ctx context.Context, c provider.Command) (provider.Exe
 	cmd := exec.CommandContext(ctx, shell[0], append(shell[1:len(shell):len(shell)], g.in(c.Script))...)
 	cmd.Dir = g.home()
 	cmd.Env = []string{"PATH=" + g.Bin + ":" + os.Getenv("PATH"), "HOME=" + g.home(), "TMPDIR=" + filepath.Join(g.Root, "tmp"), "LANG=C"}
+	cmd.Env = append(cmd.Env, g.Env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

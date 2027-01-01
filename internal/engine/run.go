@@ -21,6 +21,7 @@ import (
 
 const (
 	defaultReport = 64 << 20
+	MaxReport     = 256 << 20
 	execTries     = 4
 	fileTries     = 3
 	wrapperGrace  = 90 * time.Second
@@ -119,8 +120,12 @@ func (r *run) saveOnce(ctx context.Context, free chan struct{}, limit time.Durat
 
 func (r *run) enter(to runStage) { r.state = r.state.enter(to) }
 
+func verdictOn(o lease.Outcome, format string, args ...any) lease.Work {
+	return lease.Work{Outcome: o, Detail: clip(Printable(fmt.Sprintf(format, args...)))}
+}
+
 func (r *run) end(o lease.Outcome, format string, args ...any) {
-	r.state = r.state.ended(lease.Work{Outcome: o, Detail: clip(Printable(fmt.Sprintf(format, args...)))})
+	r.state = r.state.ended(verdictOn(o, format, args...))
 }
 
 func clip(s string) string {
@@ -288,7 +293,7 @@ func (r *run) launch(ctx context.Context, t Task) error {
 	}
 	r.confirm()
 	r.e.emit("started", r.held.Lease(), "")
-	return r.follow(ctx)
+	return r.follow(ctx, false)
 }
 
 // Without the note a later collect only looks for the wrapper itself, so a disk error stops no job.
@@ -512,9 +517,14 @@ func (r *run) get(ctx context.Context, name string, w io.Writer, size int64) (in
 	return r.p.Provider.Get(r.guarded(ctx), l.Ref(), l.WorkDir+"/"+name, w, size)
 }
 
-func (r *run) follow(ctx context.Context) error {
+// A cold collect doesn't know whether the start ever arrived, and nobody waits for it, so it gives
+// the wrapper no time beyond the deadline and the start only a short grace.
+func (r *run) follow(ctx context.Context, cold bool) error {
 	l := r.held.Lease()
-	hang := l.RunUntil.Add(wrapperGrace)
+	hang, grace, proven := l.RunUntil.Add(wrapperGrace), wrapperGrace, true
+	if cold {
+		hang, grace, proven = l.RunUntil, startGrace, l.StartAck
+	}
 	if l.RunUntil.IsZero() { // an older version didn't write it down
 		hang = l.Expires
 	}
@@ -523,14 +533,17 @@ func (r *run) follow(ctx context.Context) error {
 		return fmt.Errorf("open job log: %w", err)
 	}
 	defer log.Close()
-	began, noted, pause, busy := time.Now(), time.Now(), time.Second, false
+	began, noted, pause := time.Now(), time.Now(), time.Second
+	var busy, blind, last bool // what the last look found, whether it failed, and whether it came after hang
 	r.enter(stageFollowing)
 	defer func() {
 		r.logLines(nil)
 		_ = r.held.Logged(offset) // the file is the truth
 	}()
 	for {
-		w := watch{halted: r.halted(ctx) != nil, left: time.Until(l.Expires), overdue: busy && time.Now().After(hang), quiet: time.Until(r.quiet)}
+		w := watch{halted: r.halted(ctx) != nil, left: time.Until(l.Expires), quiet: time.Until(r.quiet)}
+		w.unproven = !proven && time.Since(began) >= startGrace
+		w.overdue = !time.Now().Before(hang) && (last || w.quiet > 0) && (busy || blind && time.Since(began) >= grace)
 		switch next, work := w.next(); next {
 		case followStop:
 			r.stop(ctx, work)
@@ -538,9 +551,22 @@ func (r *run) follow(ctx context.Context) error {
 		case followWait:
 			_ = sleep(ctx, min(w.quiet, time.Second))
 			continue
+		case followUnproven:
+			r.state = r.state.barren()
+			return &provider.Fault{Kind: provider.FaultTerminal, Op: "exec", Code: "start_unconfirmed", Err: errors.New("the controller died before the start of the job was confirmed")}
 		}
-		res, err := r.guest.Poll(ctx, offset)
-		if err != nil {
+		until := l.Expires
+		switch now := time.Now(); {
+		case !proven:
+			until = began.Add(startGrace)
+		case cold:
+			until = now.Add(max(hang.Sub(now), 0) + startGrace)
+		}
+		last = !time.Now().Before(hang)
+		short, cancel := context.WithDeadline(ctx, until)
+		res, err := r.guest.Poll(short, offset)
+		cancel()
+		if blind = err != nil; blind {
 			f := provider.AsFault(err)
 			switch {
 			case ctx.Err() != nil || errors.Is(err, errCanceled) || errors.Is(err, errLate):
@@ -549,7 +575,6 @@ func (r *run) follow(ctx context.Context) error {
 				// The network or the cloud is away. The job isn't. Keep asking
 				// until the time is up.
 				r.heed(ctx, f, 5*time.Second)
-				busy = busy || time.Since(began) > wrapperGrace
 				continue
 			}
 			return err
@@ -559,21 +584,15 @@ func (r *run) follow(ctx context.Context) error {
 		}
 		offset += int64(len(res.Output))
 		r.logLines(res.Output)
-		switch next, work := heard(res, offset); next {
+		next, work := heard(res, offset)
+		switch next {
 		case followLost:
 			return &provider.Fault{Kind: provider.FaultTerminal, Op: "exec", Code: "wrapper_lost", Err: errors.New("the job wrapper died, maybe the sandbox ran out of memory")}
 		case followAbsent:
-			if l.StartAck {
+			if proven {
 				return &provider.Fault{Kind: provider.FaultTerminal, Op: "exec", Code: "wrapper_lost", Err: errors.New("the job wrapper left no trace")}
 			}
-			if time.Since(began) > startGrace {
-				r.state = r.state.barren()
-				return &provider.Fault{Kind: provider.FaultTerminal, Op: "exec", Code: "start_unconfirmed", Err: errors.New("the controller died before the start of the job was confirmed")}
-			}
 			_ = r.nap(ctx, time.Second)
-			continue
-		case followMore:
-			busy = false
 			continue
 		case followEnded:
 			r.state = r.state.ended(work)
@@ -582,9 +601,12 @@ func (r *run) follow(ctx context.Context) error {
 			r.stop(ctx, work)
 			return nil
 		}
-		if busy = true; !l.StartAck {
+		if busy, proven = !res.Done, true; !l.StartAck {
 			r.confirm()
 			l.StartAck = true
+		}
+		if next == followMore {
+			continue
 		}
 		if len(res.Output) > 0 {
 			pause = time.Second
@@ -595,7 +617,7 @@ func (r *run) follow(ctx context.Context) error {
 			noted = time.Now()
 			_ = r.held.Logged(offset)
 		}
-		_ = r.nap(ctx, pause)
+		_ = r.nap(ctx, min(pause, time.Until(hang)))
 	}
 }
 
@@ -705,11 +727,12 @@ func (r *run) export(ctx context.Context, l lease.Lease) error {
 	return problem
 }
 
-func reportLimit(l lease.Lease) int64 { return cmp.Or(l.MaxReport, defaultReport) }
+func reportLimit(l lease.Lease) int64 { return min(cmp.Or(l.MaxReport, defaultReport), MaxReport) }
 
 func (r *run) report(ctx context.Context, l lease.Lease, size int64) error {
-	if size < 0 {
-		return fmt.Errorf("larger than %d bytes", reportLimit(l))
+	limit := reportLimit(l)
+	if size < 0 || size > limit { // the guest names the size, and a hostile one names any
+		return fmt.Errorf("larger than %d bytes", limit)
 	}
 	tmp, err := os.CreateTemp(r.e.store.Path(l.ID), ".report-*")
 	if err != nil {
@@ -721,7 +744,7 @@ func (r *run) report(ctx context.Context, l lease.Lease, size int64) error {
 		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		n, err := r.get(ctx, guest.ReportFile, tmp, size)
+		n, err := r.get(ctx, guest.ReportFile, tmp, min(size, limit))
 		if err == nil && n != size {
 			err = &provider.Fault{Kind: provider.FaultRetryable, Op: "get", Code: "short_read"}
 		}
@@ -742,7 +765,7 @@ func (r *run) report(ctx context.Context, l lease.Lease, size int64) error {
 		return err
 	}
 	defer root.Close()
-	if _, err := fsx.ExtractTar(root, tmp, fsx.ExtractLimits{MaxFiles: 5000, MaxFileBytes: reportLimit(l), MaxTotalBytes: reportLimit(l)}); err != nil {
+	if _, err := fsx.ExtractTar(root, tmp, fsx.ExtractLimits{MaxFiles: 5000, MaxFileBytes: limit, MaxTotalBytes: limit}); err != nil {
 		return err
 	}
 	return r.held.Reported()
@@ -822,16 +845,19 @@ func (r *run) review(ctx context.Context) {
 }
 
 func (r *run) inspect(ctx context.Context, l lease.Lease, file string) (patch.Verdict, error) {
-	v, err := patch.Inspect(ctx, file, r.src.base(), r.e.policy, l.Skipped)
-	if err != nil || l.Posture == provider.PostureStrict {
-		return v, err
+	if l.Posture != provider.PostureStrict { // first, because a broken review must not hide a token
+		rule, hit, err := source.FileHoldsToken(ctx, file)
+		if err != nil {
+			return patch.Verdict{}, err
+		}
+		if hit {
+			return patch.Verdict{
+				Version: 1, SHA256: l.PatchSHA, Bytes: l.PatchBytes, PolicyHash: r.e.policy.Hash(), Level: patch.Reject,
+				Files: []patch.File{}, Findings: []patch.Finding{{Level: patch.Reject, Rule: "secret:" + rule}},
+			}, nil
+		}
 	}
-	rule, hit, err := source.FileHoldsToken(ctx, file)
-	if hit {
-		v.Level = patch.Reject
-		v.Findings = append(v.Findings, patch.Finding{Level: patch.Reject, Rule: "secret:" + rule})
-	}
-	return v, err
+	return patch.Inspect(ctx, file, r.src.base(), r.e.policy, l.Skipped)
 }
 
 func copyPatch(ctx context.Context, file, dir, id string, rejected bool) error {

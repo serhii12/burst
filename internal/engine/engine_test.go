@@ -144,6 +144,18 @@ func shellFake(t *testing.T) *providertest.Fake {
 	return f
 }
 
+// agentFake is a cloud whose sandboxes have the placeholder of a proxy for a login.
+func agentFake(t *testing.T) *providertest.Fake {
+	f := providertest.NewFake("acct")
+	f.T.Posture = provider.PostureAgentProxy
+	f.NewGuest = func(string) providertest.Guest {
+		g := providertest.NewShellGuest(t)
+		g.Env = []string{"ANTHROPIC_API_KEY=bxds_" + strings.Repeat("aB3x", 6)}
+		return g
+	}
+	return f
+}
+
 func scripted(change func(id string, g *providertest.ScriptedGuest)) func(string) providertest.Guest {
 	return func(id string) providertest.Guest {
 		g := &providertest.ScriptedGuest{}
@@ -1134,7 +1146,7 @@ func TestAPatchOfAnAgentMayHoldNoToken(t *testing.T) {
 	for posture, want := range map[provider.Posture]lease.Outcome{provider.PostureStrict: lease.OutcomeOK, provider.PostureAgentProxy: lease.OutcomePatchRejected} {
 		t.Run(string(want), func(t *testing.T) {
 			t.Parallel()
-			f := shellFake(t)
+			f := agentFake(t)
 			f.T.Posture = posture
 			l := newDiskLab(t, profile("one", f))
 			l.realSource()
@@ -1150,6 +1162,63 @@ func TestAPatchOfAnAgentMayHoldNoToken(t *testing.T) {
 			v, err := patch.LoadVerdict(t.Context(), l.store.Path(ls.ID, "verdict.json"))
 			if raw := fmt.Sprintf("%+v", v); err != nil || strings.Contains(raw, "secret:") != (posture != provider.PostureStrict) || strings.Contains(raw, token) {
 				t.Errorf("%+v %v", v, err)
+			}
+		})
+	}
+}
+
+// TestABrokenReviewHidesNoToken: the placeholder of the proxy counts like a key, and the verdict needs
+// no review that works.
+func TestABrokenReviewHidesNoToken(t *testing.T) {
+	placeholder := "bxds_" + strings.Repeat("aB3x", 6)
+	for _, broken := range []bool{false, true} {
+		t.Run(fmt.Sprintf("broken=%v", broken), func(t *testing.T) {
+			t.Parallel()
+			f := agentFake(t)
+			l := newDiskLab(t, profile("one", f))
+			l.realSource()
+			l.engine.patchDir = filepath.Join(t.TempDir(), "patches")
+			f.OnCall = func(op string, _ provider.Ref) {
+				if op == "delete" && broken { // after the work, before the review
+					os.Rename(source.ObjectsPath(l.src.Dir), source.ObjectsPath(l.src.Dir)+".away")
+				}
+			}
+			ls := l.wave(t.Context(), 0, func(w *WaveSpec) {
+				w.Tasks, w.Profiles = []Task{task(`echo "$ANTHROPIC_API_KEY" >> a.txt`)}, []string{"one"}
+			})[0].Lease
+			if _, err := os.Stat(filepath.Join(l.engine.patchDir, ls.ID+".rejected.quarantine")); err != nil || ls.Outcome != lease.OutcomePatchRejected || ls.Verdict != patch.Reject || ls.Unreviewed {
+				t.Errorf("%+v %v", ls, err)
+			}
+			v, err := patch.LoadVerdict(t.Context(), l.store.Path(ls.ID, "verdict.json"))
+			if raw := fmt.Sprintf("%+v", v); err != nil || !strings.Contains(raw, "secret:proxy_placeholder") || strings.Contains(raw, placeholder) || v.SHA256 != ls.PatchSHA || v.Bytes != ls.PatchBytes {
+				t.Errorf("%+v %v", v, err)
+			}
+		})
+	}
+}
+
+// TestAGuestNamesNoLimitOfItsOwn: the sandbox says how large its report is, and that number must not
+// become the limit of the download.
+func TestAGuestNamesNoLimitOfItsOwn(t *testing.T) {
+	for _, tt := range []struct {
+		says, limit int64
+		gets        int
+	}{{1 << 20, 1 << 20, 1}, {1<<20 + 1, 1 << 20, 0}, {1 << 40, 0, 0}, {1 << 40, 1 << 50, 0}, {-1, 1 << 20, 0}} {
+		t.Run(fmt.Sprintf("%d of %d", tt.says, tt.limit), func(t *testing.T) {
+			t.Parallel()
+			f := providertest.NewFake("a")
+			f.NewGuest = scripted(func(_ string, g *providertest.ScriptedGuest) { g.Report = tt.says })
+			f.Fail = func(op string, _ int) error {
+				if op == "get" {
+					return fault(provider.FaultTerminal, provider.EffectRejected)
+				}
+				return nil
+			}
+			l := newDiskLab(t, profile("one", f))
+			ls := l.wave(t.Context(), 1, func(w *WaveSpec) { w.Tasks[0].Reports, w.Tasks[0].MaxReport = []string{"out"}, tt.limit })[0].Lease
+			said := l.log("warning")
+			if f.Calls("get") != tt.gets || ls.Report || ls.Phase != lease.Deleted || len(said) != 1 || strings.Contains(said[0].Text, "larger than") != (tt.gets == 0) {
+				t.Errorf("%+v: %d downloads, %+v, %+v", tt, f.Calls("get"), said, ls)
 			}
 		})
 	}

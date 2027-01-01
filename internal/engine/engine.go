@@ -102,10 +102,14 @@ func New(o Options) *Engine {
 			o.Profiles[i].BootTimeout = 180 * time.Second
 		}
 	}
-	return &Engine{
+	e := &Engine{
 		store: o.Store, keys: o.Keys, pool: o.Pool, profiles: o.Profiles, policy: o.Policy,
-		patchDir: o.PatchDir, events: o.Events, gate: newGate(o.Store),
+		patchDir: o.PatchDir, events: o.Events,
 	}
+	e.gate = newGate(o.Store, func(l lease.Lease, until time.Time) {
+		e.emit("waiting", l, "every start of this time window is used, the next one is free at %s", until.UTC().Format(time.RFC3339))
+	})
+	return e
 }
 
 func (e *Engine) emit(kind string, l lease.Lease, format string, args ...any) {

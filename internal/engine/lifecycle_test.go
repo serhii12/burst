@@ -87,6 +87,16 @@ func TestTheFirstFailureStays(t *testing.T) {
 	}
 }
 
+func TestAPostureThatChangedLeavesNoOldOutcome(t *testing.T) {
+	one := 1
+	for _, o := range []lease.Outcome{"", lease.OutcomeOK, lease.OutcomeJobFailed, lease.OutcomePatchRejected} {
+		s := runState{stage: stageCollecting, started: true, work: lease.Work{Outcome: o, Exit: &one, Detail: "before", Unreviewed: true}}
+		if s = s.distrusted(lease.Work{Outcome: lease.OutcomeInfraFailed, Detail: "now"}); s.work != (lease.Work{Outcome: lease.OutcomeInfraFailed, Detail: "now"}) {
+			t.Errorf("%q: %+v", o, s.work)
+		}
+	}
+}
+
 func TestOnlyAReviewTurnsGoodWorkBack(t *testing.T) {
 	const ok, rejected, canceled = lease.OutcomeOK, lease.OutcomePatchRejected, lease.OutcomeCanceled
 	for _, tt := range []struct {
@@ -147,6 +157,8 @@ func TestWhatToDoAboutARunningJob(t *testing.T) {
 		"no time left":           {watch{left: workMargin - 1, overdue: true}, followStop, lease.OutcomeExpired},
 		"just enough time left":  {watch{left: workMargin}, followPoll, ""},
 		"overdue":                {watch{left: time.Hour, overdue: true, quiet: time.Hour}, followStop, lease.OutcomeInfraFailed},
+		"no sign of a start":     {watch{left: time.Hour, unproven: true, overdue: true, quiet: time.Hour}, followUnproven, ""},
+		"canceled, no start":     {watch{halted: true, left: time.Hour, unproven: true}, followStop, lease.OutcomeCanceled},
 		"the cloud wants a rest": {watch{left: time.Hour, quiet: 1}, followWait, ""},
 	} {
 		if next, work := tt.w.next(); next != tt.want || work.Outcome != tt.end {

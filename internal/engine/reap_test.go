@@ -849,14 +849,16 @@ func TestAColdCollectNeverStartsTheJob(t *testing.T) {
 func TestAColdCollectKeepsTheDeadlineOfTheJob(t *testing.T) {
 	for name, tt := range map[string]struct {
 		takes, asleep, took time.Duration
-		log                 int
+		log, read           int
 		outcome             lease.Outcome
 	}{
-		"a wrapper that hangs":         {5 * time.Hour, 0, 12 * time.Minute, 0, lease.OutcomeInfraFailed},
-		"ended in time, asked in time": {time.Minute, 0, 2 * time.Minute, 0, lease.OutcomeOK},
-		"ended in time, asked late":    {time.Minute, 20 * time.Minute, time.Minute, 0, lease.OutcomeOK},
-		"asked late, with a long log":  {time.Minute, 20 * time.Minute, time.Minute, 5 << 20, lease.OutcomeOK},
-		"hangs, and asked late":        {5 * time.Hour, 20 * time.Minute, time.Minute, 0, lease.OutcomeInfraFailed},
+		"a wrapper that hangs":         {5 * time.Hour, 0, 10*time.Minute + 5*time.Second, 0, 0, lease.OutcomeInfraFailed},
+		"ended in the last seconds":    {10*time.Minute - 2*time.Second, 0, 10*time.Minute + 5*time.Second, 0, 0, lease.OutcomeOK},
+		"ended in time, asked in time": {time.Minute, 0, 2 * time.Minute, 0, 0, lease.OutcomeOK},
+		"ended in time, asked late":    {time.Minute, 20 * time.Minute, time.Minute, 0, 0, lease.OutcomeOK},
+		"asked late, with a long log":  {time.Minute, 20 * time.Minute, time.Minute, 5 << 20, 5 << 20, lease.OutcomeOK},
+		"hangs, and asked late":        {5 * time.Hour, 20 * time.Minute, 5 * time.Second, 0, 0, lease.OutcomeInfraFailed},
+		"hangs, and writes a lot":      {5 * time.Hour, 20 * time.Minute, 5 * time.Second, 5 << 20, guest.PollChunk, lease.OutcomeInfraFailed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -870,11 +872,73 @@ func TestAColdCollectKeepsTheDeadlineOfTheJob(t *testing.T) {
 				time.Sleep(tt.asleep)
 				start := time.Now()
 				res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
-				if err != nil || res.Lease.Outcome != tt.outcome || res.Lease.Phase != lease.Deleted || time.Since(start) > tt.took || res.Lease.LogOffset != int64(tt.log) {
+				if err != nil || res.Lease.Outcome != tt.outcome || res.Lease.Phase != lease.Deleted || time.Since(start) > tt.took || res.Lease.LogOffset != int64(tt.read) {
 					t.Errorf("after %s: %+v %v", time.Since(start), res.Lease, err)
 				}
 			})
 		})
+	}
+}
+
+// deafPolls is a cloud that never answers a poll.
+type deafPolls struct{ *providertest.Fake }
+
+func (d *deafPolls) Exec(ctx context.Context, ref provider.Ref, c provider.Command) (provider.ExecResult, error) {
+	if strings.HasPrefix(c.Script, "# burst:poll\n") {
+		<-ctx.Done()
+		return provider.ExecResult{}, provider.AsFault(ctx.Err())
+	}
+	return d.Fake.Exec(ctx, ref, c)
+}
+
+// TestAnOutageGivesAColdCollectNoMoreTime: no poll gets an answer. That must not extend the grace of a
+// start that nobody confirmed, or the deadline of the job.
+func TestAnOutageGivesAColdCollectNoMoreTime(t *testing.T) {
+	for name, tt := range map[string]struct {
+		ack     bool
+		left    time.Duration // until the deadline of the job
+		took    time.Duration // at most
+		detail  string
+		exports int
+	}{
+		"nobody confirmed the start":    {false, 10 * time.Minute, 15 * time.Second, "start_unconfirmed", 0},
+		"nobody did, and it is overdue": {false, -time.Minute, 15 * time.Second, "start_unconfirmed", 0},
+		"the deadline comes":            {true, 2 * time.Minute, 2*time.Minute + 20*time.Second, "its own timeout", 1},
+		"the deadline is over":          {true, -time.Minute, 25 * time.Second, "its own timeout", 1},
+	} {
+		for _, hangs := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/hangs=%v", name, hangs), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := providertest.NewFake("a")
+					exports := 0
+					f.NewGuest = scripted(func(_ string, g *providertest.ScriptedGuest) {
+						g.Duration = 5 * time.Hour
+						g.Steps = func(step string) error {
+							if step == "export" {
+								exports++
+							}
+							if step == "poll" {
+								return &provider.Fault{Kind: provider.FaultRetryable, Op: "exec", Status: 503}
+							}
+							return nil
+						}
+					})
+					l := newLab(t, profile("one", f))
+					dead := l.halt(lease.Running)
+					l.rewrite(dead.ID, func(ls *lease.Lease) {
+						ls.StartAck, ls.RunUntil, ls.Reports = tt.ack, time.Now().Add(tt.left), []string{"out"}
+					})
+					if hangs {
+						l.restart(profile("one", &deafPolls{f}))
+					}
+					start := time.Now()
+					res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+					if ls := res.Lease; err != nil || ls.Outcome != lease.OutcomeInfraFailed || !strings.Contains(ls.Detail, tt.detail) || ls.Phase != lease.Deleted || len(f.IDs()) != 0 || exports != tt.exports || time.Since(start) > tt.took {
+						t.Errorf("after %s, %d exports: %+v %v", time.Since(start), exports, ls, err)
+					}
+				})
+			})
+		}
 	}
 }
 
@@ -901,8 +965,12 @@ func TestCollectNeverCrossesPostures(t *testing.T) {
 						if err != nil || res.Lease.Phase != lease.Deleted || len(f.IDs()) != 0 || (sent == 0) != (now != then) {
 							t.Errorf("%d commands, left %v, %+v %v", sent, f.IDs(), res.Lease, err)
 						}
-						if at == lease.Running && (res.Lease.Outcome == lease.OutcomeOK) != (now == then) {
-							t.Errorf("%+v", res.Lease)
+						want := map[lease.Phase]lease.Outcome{lease.Running: lease.OutcomeOK, lease.Collecting: lease.OutcomeJobFailed}[at]
+						if now != then {
+							want = lease.OutcomeInfraFailed // whatever the lease said before
+						}
+						if ls := res.Lease; ls.Outcome != want || now != then && (ls.Exit != nil || !strings.Contains(ls.Detail, "posture")) {
+							t.Errorf("%+v", ls)
 						}
 					})
 				})

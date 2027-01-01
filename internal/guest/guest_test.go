@@ -556,11 +556,13 @@ func TestTheProbeStaysAsItIs(t *testing.T) {
 func TestAgentScan(t *testing.T) {
 	const proxy, login = provider.PostureAgentProxy, provider.PostureAgentLogin
 	long := strings.Repeat("a1", 12)
+	placeholder := "ANTHROPIC_API_KEY=bxds_" + long
 	for name, tt := range map[string]struct {
 		file, text   string
 		proxy, login bool // whether it is a taint
 	}{
 		"nothing":               {"", "", false, false},
+		"another placeholder":   {"env", "OPENAI_API_KEY=bxds_" + long, false, false},
 		"a GitHub login":        {".config/gh/hosts.yml", "github.com:\n", true, true},
 		"an npm token":          {".npmrc", "//registry.npmjs.org/:_authToken=x\n", true, true},
 		"an npm registry":       {".npmrc", "registry=https://r.example\n", false, false},
@@ -581,6 +583,7 @@ func TestAgentScan(t *testing.T) {
 					t.Parallel()
 					vm := providertest.NewShellGuest(t)
 					vm.Shell = argv
+					vm.Env = []string{placeholder}
 					exec := execOn(vm)
 					if tt.file == "env" {
 						exec = func(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
@@ -597,6 +600,42 @@ func TestAgentScan(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// TestAnAgentNeedsAProvenLogin: a clean sandbox isn't enough for the proxy. Without a placeholder the
+// agent has no login, and what only resembles one is no proof.
+func TestAnAgentNeedsAProvenLogin(t *testing.T) {
+	long := strings.Repeat("a1", 12)
+	for name, tt := range map[string]struct {
+		env  []string
+		want string
+	}{
+		"nothing":                      {nil, "agent_auth_missing"},
+		"an empty key":                 {[]string{"ANTHROPIC_API_KEY="}, "agent_auth_missing"},
+		"only the prefix":              {[]string{"ANTHROPIC_API_KEY=bxds_"}, "agent_auth_missing"},
+		"a placeholder inside a value": {[]string{"NOTE=see bxds_" + long}, "agent_auth_missing"},
+		"a placeholder":                {[]string{"ANTHROPIC_API_KEY=bxds_" + long}, ""},
+		"a placeholder and a raw key":  {[]string{"ANTHROPIC_API_KEY=bxds_" + long, "OTHER=sk-ant-" + "api03-x"}, "raw_agent_secret"},
+	} {
+		for shell, argv := range shells() {
+			t.Run(name+"/"+shell, func(t *testing.T) {
+				t.Parallel()
+				vm := providertest.NewShellGuest(t)
+				vm.Shell, vm.Env = argv, tt.env
+				g := New(execOn(vm), vm.WorkDir(), "")
+				err := g.AgentScan(t.Context(), provider.PostureAgentProxy)
+				if (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("%v, want %q", err, tt.want)
+				}
+				if missing := tt.want == "agent_auth_missing"; missing && err != nil && provider.AsFault(err).Kind != provider.FaultConfig {
+					t.Errorf("%+v", err)
+				}
+				if err := g.AgentScan(t.Context(), provider.PostureAgentLogin); err != nil {
+					t.Errorf("a login of its own needs no placeholder: %v", err)
+				}
+			})
 		}
 	}
 }

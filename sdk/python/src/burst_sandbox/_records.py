@@ -6,6 +6,7 @@ from typing import Final, Literal, NotRequired, TypedDict
 EventKind = Literal[
     "exported",
     "left_out",
+    "waiting",
     "creating",
     "uploading",
     "started",
@@ -442,7 +443,7 @@ FORMS: Final[dict[str, object]] = {
     "ReapAccount": { "account": "string", "seen": "count", "kept": "count", "deleted": "count", "pending": "count", "failed": "count", "alerts": "count", "debt?": "count", "list_ok": "boolean", "errors?": "string[]", "items?": "ReapItem[]" },
     "ReapItem": { "action": "ReapAction", "reason": "string", "id?": "string", "lease?": "string" },
     "ExitCode": [0, 1, 2, 3, 4, 130],
-    "EventKind": ["exported", "left_out", "creating", "uploading", "started", "log", "collecting", "deleting", "finished", "retry", "warning", "alert", "cleanup_failed"],
+    "EventKind": ["exported", "left_out", "waiting", "creating", "uploading", "started", "log", "collecting", "deleting", "finished", "retry", "warning", "alert", "cleanup_failed"],
     "Outcome": ["", "ok", "job_failed", "infra_failed", "canceled", "expired", "lost", "log_overflow", "patch_rejected"],
     "Cleanup": ["none", "pending", "removing", "confirmed", "blocked"],
     "Phase": ["reserved", "creating", "ready", "running", "collecting", "deleting", "deleted", "abandoned"],

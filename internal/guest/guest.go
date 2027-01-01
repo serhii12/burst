@@ -94,7 +94,7 @@ func (g *Guest) Probe(ctx context.Context, o ProbeOptions) (ProbeResult, error) 
 }
 
 // AgentScan looks for logins that no posture allows. With the proxy posture a real model key counts too,
-// because only a placeholder may be there.
+// because only a placeholder may be there, and one has to be.
 func (g *Guest) AgentScan(ctx context.Context, p provider.Posture) error {
 	out, err := g.run(ctx, "agent-scan", 30*time.Second, vars{"U": g.user, "MODE": p.String()}, agentScript)
 	if err != nil {
@@ -103,6 +103,9 @@ func (g *Guest) AgentScan(ctx context.Context, p provider.Posture) error {
 	line := firstLine(out)
 	if code, ok := strings.CutPrefix(line, "TAINT "); ok {
 		return fault(provider.FaultIsolation, "agent_scan", "credentials in the sandbox: %s", provider.SafeCode(strings.ReplaceAll(code, "/", "_")))
+	}
+	if reason, ok := strings.CutPrefix(line, "P0 "); ok {
+		return fault(provider.FaultConfig, "agent_scan", "%s", printable(reason))
 	}
 	if line != "A1 ok" {
 		return badReply("agent_scan")

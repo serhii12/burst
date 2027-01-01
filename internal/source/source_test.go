@@ -488,3 +488,21 @@ func TestCommandCheckNeedsNoReadBuffer(t *testing.T) {
 		t.Errorf("%d bytes for one command", each)
 	}
 }
+
+// TestOnlyAPatchMayNameNoPlaceholder: in a tree the placeholder of a proxy is no secret, but one in the
+// patch of an agent came out of its sandbox.
+func TestOnlyAPatchMayNameNoPlaceholder(t *testing.T) {
+	for text, want := range map[string]string{
+		"+key = bxds_" + strings.Repeat("aB3x", 5) + "\n": "proxy_placeholder", "+bxds_abcdefgh": "proxy_placeholder",
+		"+ghp_" + strings.Repeat("aB3x", 9): "github_token", "+the prefix bxds_ alone\n": "", "+a_bxds_abcdefgh": "",
+	} {
+		file := filepath.Join(t.TempDir(), "p.patch")
+		os.WriteFile(file, []byte(text), 0o600)
+		if rule, hit, err := FileHoldsToken(t.Context(), file); rule != want || hit != (want != "") || err != nil {
+			t.Errorf("%q: %q %v", text, rule, err)
+		}
+	}
+	if rule, hit := HoldsToken("bxds_"+strings.Repeat("aB3x", 5), nil); hit {
+		t.Errorf("a command line: %s", rule)
+	}
+}

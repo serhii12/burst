@@ -2452,7 +2452,11 @@ func withAgents(t *testing.T) *host {
 	h := newHost(t, "fake")
 	h.agent = providertest.NewFake("acct-agent")
 	h.agent.T.Posture = provider.PostureAgentProxy
-	h.agent.NewGuest = func(string) providertest.Guest { return providertest.NewShellGuest(t) }
+	h.agent.NewGuest = func(string) providertest.Guest {
+		g := providertest.NewShellGuest(t)
+		g.Env = []string{"ANTHROPIC_API_KEY=bxds_" + strings.Repeat("aB3x", 6)}
+		return g
+	}
 	h.edit(func(c map[string]any) {
 		object(t, c, "accounts")["agents"] = map[string]any{"provider": "fake", "account_id": "acct-agent", "key_file": "secrets/fake.key", "max_live": 50}
 		object(t, c, "profiles")["agent"] = map[string]any{"account": "agents", "options": map[string]any{"posture": "agent_proxy"}}
