@@ -41,6 +41,7 @@ type Cloud struct {
 	HoldsLogins   bool
 	LoginsUnknown bool
 	NetPolls      int
+	WipePolls     int
 	DeleteStatus  string
 	FailCreates   int
 	Limits        map[string]any
@@ -74,6 +75,8 @@ type simVM struct {
 	guest  *ShellGuest
 	polls  int
 	looks  int
+	wipes  int
+	fork   bool
 	state  string
 	born   time.Time
 }
@@ -112,6 +115,15 @@ func (c *Cloud) SetState(id, state string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.vms[id].state = state
+}
+
+func (c *Cloud) Relabel(id string, labels map[string]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.vms[id].labels = node{}
+	for k, v := range labels {
+		c.vms[id].labels[k] = v
+	}
 }
 
 func newCloud(t testing.TB, name, base string, api bool) *Cloud {
@@ -234,6 +246,15 @@ func (c *Cloud) settling(vm *simVM) bool {
 	defer c.mu.Unlock()
 	vm.looks++
 	return vm.looks <= c.NetPolls
+}
+
+func (c *Cloud) wiping(vm *simVM, look bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if look {
+		vm.wipes++
+	}
+	return vm.fork && vm.wipes <= c.WipePolls
 }
 
 func (c *Cloud) booted(vm *simVM) bool {

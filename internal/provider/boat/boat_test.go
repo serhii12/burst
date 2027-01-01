@@ -40,7 +40,7 @@ func spec(t *testing.T, ttl time.Duration) provider.Spec {
 }
 
 func TestConformance(t *testing.T) {
-	for _, mode := range []string{"signed links", "inbound closed", "links disabled"} {
+	for _, mode := range []string{"signed links", "inbound closed", "links disabled", "fork"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			c := providertest.NewBoat(t)
@@ -50,17 +50,26 @@ func TestConformance(t *testing.T) {
 				if c.DisablePresigned = mode == "links disabled"; c.DisablePresigned { // and the whole way with network rules
 					c.Egress, c.InboundClosed = []string{"registry.npmjs.org", "github.com"}, true
 				}
+				if mode == "fork" {
+					c.ForkOf = providertest.Template
+				}
 			})
+			p := provider.Provider(a)
+			if mode == "fork" {
+				c.AddTemplate()
+				c.WipePolls = 2
+				p = provider.Protect(a, []string{providertest.Template})
+			}
 			sizes := []int{0, 1, directMax, directMax + 1, 9 << 20}
 			if mode == "signed links" {
 				sizes[4] = 20 << 20 // the other two share the way in pieces
 			}
 			wire := providertest.Refusing(t, func(*http.Request) string { return "Authorization" })
 			refused := adapter(t, c, func(c *Config) { c.Key, c.Transport = func() string { return providertest.BadKey }, wire })
-			providertest.Conformance(t, providertest.Harness{Provider: a, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes, Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
+			providertest.Conformance(t, providertest.Harness{Provider: p, Keys: providertest.TestKeyring(t), Pool: provider.NewPoolID(), Sizes: sizes, Rejected: refused, Sent: wire.Sent, Secret: providertest.BadKey})
 			links, signed := len(c.Requests("POST", "-url")), len(c.Requests("", "/signed/"))
 			switch mode {
-			case "signed links":
+			case "signed links", "fork":
 				if links != 4 || signed != 4 {
 					t.Errorf("%d links, %d signed calls for two large files", links, signed)
 				}
@@ -71,6 +80,11 @@ func TestConformance(t *testing.T) {
 			case "links disabled":
 				if links != 0 || signed != 0 {
 					t.Errorf("%d links, %d signed calls", links, signed)
+				}
+			}
+			if mode == "fork" {
+				if left := c.Alive(); len(left) != 1 || left[0] != providertest.Template || len(c.Requests("POST", "/fork")) != 2 {
+					t.Errorf("left %v after %d forks", left, len(c.Requests("POST", "/fork")))
 				}
 			}
 			for _, r := range c.Requests("", "/api/v1/") {
@@ -344,6 +358,9 @@ func TestSignedUploadFailureIsNotHidden(t *testing.T) {
 func TestConfigRules(t *testing.T) {
 	good := Config{Account: provider.AccountKey{Provider: "boat", AccountID: "w"}, Key: func() string { return "k" }}
 	for i, change := range []func(*Config){func(c *Config) { c.From = "bsh_x" }, func(c *Config) { c.DenyEgress, c.Egress = true, []string{"a"} }, func(c *Config) { c.Key = nil },
+		func(c *Config) { c.ForkOf, c.From = "bx_abcdef23", "node22" }, func(c *Config) { c.ForkOf = "bx_abcdef2" }, func(c *Config) { c.ForkOf = "bx_abcdef234" },
+		func(c *Config) { c.ForkOf = "bx_abcdef2/" }, func(c *Config) { c.ForkOf = "bx_abc/ef23" }, func(c *Config) { c.ForkOf = "bx_abc?ef23" }, func(c *Config) { c.ForkOf = "bx_abc ef23" },
+		func(c *Config) { c.ForkOf = "bx_abcdef23\n" }, func(c *Config) { c.ForkOf = "../abcdef23" }, func(c *Config) { c.ForkOf = "BX_ABCDEF23" }, func(c *Config) { c.ForkOf = "bx_abcdel10" }, func(c *Config) { c.ForkOf = "abcdef23" },
 		func(c *Config) { c.Egress = []string{"a", ""} }, func(c *Config) { c.Egress = []string{"a", "b", "a"} }} {
 		c := good
 		change(&c)
@@ -541,14 +558,17 @@ func TestDownloadInPieces(t *testing.T) {
 // TestAnUnclearErrorProvesNothing: a 409 says "not ready" and "deleted" at once. Both
 // readings are possible, so the sandbox may still exist.
 func TestAnUnclearErrorProvesNothing(t *testing.T) {
-	c := providertest.NewBoat(t)
-	providertest.ProvesNothing(t, adapter(t, c, nil), provider.Ref{ID: "bx_aaaaaaaa"}, "sandbox_not_ready", "sandbox_deleted", func(status int, body string) {
-		c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
-			w.WriteHeader(status)
-			w.Write([]byte(body))
-			return true
-		}
-	})
+	for _, template := range []string{"", providertest.Template} {
+		c := providertest.NewBoat(t)
+		a := adapter(t, c, func(c *Config) { c.ForkOf = template })
+		providertest.ProvesNothing(t, a, provider.Ref{ID: "bx_aaaaaaaa"}, "sandbox_not_ready", "sandbox_deleted", func(status int, body string) {
+			c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+				w.WriteHeader(status)
+				w.Write([]byte(body))
+				return true
+			}
+		})
+	}
 }
 
 // TestAnswersNameTheirSandbox: the caller compares the ID, so the Adapter must hand on

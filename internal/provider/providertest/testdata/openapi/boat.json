@@ -2131,6 +2131,69 @@
     ],
     "type": "object"
    },
+   "SandboxActionResponse": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/SuccessBase"
+     },
+     {
+      "properties": {
+       "conversationId": {
+        "type": "string"
+       },
+       "forced": {
+        "type": "boolean"
+       },
+       "freshMachine": {
+        "type": "boolean"
+       },
+       "giftLimitNotice": {
+        "type": "string"
+       },
+       "id": {
+        "type": "string"
+       },
+       "operation": {
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/StopOperation"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "sandbox": {
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/Sandbox"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "status": {
+        "type": "string"
+       },
+       "statusUrl": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "type": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "status"
+      ],
+      "type": "object"
+     }
+    ]
+   },
    "SandboxInfoResponse": {
     "allOf": [
      {
@@ -3026,6 +3089,127 @@
      },
      "409": {
       "$ref": "#/components/responses/Conflict"
+     }
+    }
+   }
+  },
+  "/sandboxes/{sandboxId}/fork": {
+   "post": {
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/SandboxId"
+     },
+     {
+      "$ref": "#/components/parameters/IdempotencyKey"
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "properties": {
+         "env": {
+          "additionalProperties": {
+           "type": "string"
+          },
+          "type": "object"
+         },
+         "environment": {
+          "type": "string"
+         },
+         "failFast": {
+          "default": false,
+          "type": "boolean"
+         },
+         "keepFiles": {
+          "default": false,
+          "type": "boolean"
+         },
+         "labels": {
+          "additionalProperties": {
+           "type": "string"
+          },
+          "type": "object"
+         },
+         "monitoring": {
+          "type": "boolean"
+         },
+         "network": {
+          "$ref": "#/components/schemas/NetworkPolicyRequest"
+         },
+         "noEnv": {
+          "type": "boolean"
+         },
+         "requireDiskRetention": {
+          "type": "boolean"
+         },
+         "ttlSeconds": {
+          "default": 3600,
+          "oneOf": [
+           {
+            "maximum": 2592000,
+            "minimum": 1,
+            "type": "integer"
+           },
+           {
+            "type": "null"
+           }
+          ]
+         },
+         "type": {
+          "enum": [
+           "small",
+           "default",
+           "large",
+           "xlarge"
+          ],
+          "type": "string"
+         }
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": false
+    },
+    "responses": {
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SandboxActionResponse"
+        }
+       }
+      },
+      "headers": {
+       "RateLimit": {
+        "$ref": "#/components/headers/RateLimit"
+       },
+       "RateLimit-Policy": {
+        "$ref": "#/components/headers/RateLimitPolicy"
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "402": {
+      "$ref": "#/components/responses/PaymentRequired"
+     },
+     "403": {
+      "$ref": "#/components/responses/EnvironmentForbidden"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/Conflict"
+     },
+     "429": {
+      "$ref": "#/components/responses/RateLimited"
+     },
+     "503": {
+      "$ref": "#/components/responses/NoReadyMachine"
      }
     }
    }

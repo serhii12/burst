@@ -8,12 +8,26 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/serhii12/burst/internal/provider"
 )
+
+// Each Boat sandbox holds such a token, a strict fork too.
+const AsciiToken = "opens-the-ports-of-a-fake"
+
+const Template = "bx_tmpabcde"
+
+// AddTemplate puts a stopped sandbox into the account that holds what no fork may get.
+func (c *Cloud) AddTemplate() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.vms[Template] = &simVM{id: Template, state: "archived", labels: node{"probe.role": "template"}, body: node{"name": "golden", "env": node{"TEMPLATE_VAR": "x"}},
+		guest: NewShellGuest(c.T), born: time.Now().UTC().Truncate(time.Second)}
+}
 
 func NewBoat(t testing.TB) *Cloud {
 	c := newCloud(t, "boat", "/api/v1", true)
@@ -35,12 +49,19 @@ func NewBoat(t testing.TB) *Cloud {
 		if c.LoginsUnknown {
 			delete(out, "holdsCreatorLogins")
 		}
-		rules := node{"mode": "open", "allow": []string{}, "status": "none", "updatedAt": nil, "source": "default"}
+		rules := node{"mode": "open", "allow": []string{}, "inbound": "open", "status": "none", "updatedAt": nil, "source": "default"}
 		if asked := obj(vm.body["network"]); asked != nil {
-			rules = node{"mode": "open", "allow": []string{}, "httpsAllow": []string{}, "inboundAllow": []string{}, "status": "enforced", "updatedAt": stamp(vm.born), "source": "sandbox"}
+			rules = node{"mode": "open", "allow": []string{}, "httpsAllow": []string{}, "inboundAllow": []string{}, "inbound": "open", "status": "enforced", "updatedAt": stamp(vm.born), "source": "sandbox"}
 			maps.Copy(rules, asked)
 		}
 		out["network"] = rules
+		off := vm.body["snapshots"] == false
+		out["snapshots"], out["snapshotAvailable"], out["desktopAvailable"] = !off, state == "archived" && !off, false
+		out["wipePendingUntilRestart"] = false
+		if vm.fork {
+			secs, _ := vm.body["ttlSeconds"].(float64)
+			out["archiveAfter"], out["wipePendingUntilRestart"] = stamp(vm.born.Add(time.Duration(secs)*time.Second)), c.wiping(vm, false)
+		}
 		return out
 	}
 	drift := func(view node) node {
@@ -70,7 +91,28 @@ func NewBoat(t testing.TB) *Cloud {
 	mux.HandleFunc("POST /api/v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		vm := c.create(r.Header.Get("Idempotency-Key"), id, "labels", "/home/user/burst", body)
+		c.holdToken(vm)
 		c.reply(w, r, 202, node{"ok": true, "type": "sandbox.created", "status": "provisioning", "ttlSeconds": 1, "sandbox": drift(show(vm, false))})
+	})
+	mux.HandleFunc("POST /api/v1/sandboxes/{id}/fork", func(w http.ResponseWriter, r *http.Request) {
+		src := c.vm(r.PathValue("id"))
+		if src == nil {
+			fail(w, r, 404, "not_found")
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		vm := c.create(r.Header.Get("Idempotency-Key"), id, "labels", "/home/user/burst", body)
+		c.holdToken(vm)
+		c.mu.Lock()
+		vm.fork = true
+		for _, k := range []string{"env", "network"} { // what a request leaves out comes from the source
+			if _, sent := vm.body[k]; !sent && src.body[k] != nil {
+				vm.body[k] = src.body[k]
+			}
+		}
+		vm.body["name"] = fmt.Sprint(src.body["name"], " fork")
+		c.mu.Unlock()
+		c.reply(w, r, 202, node{"ok": true, "type": "sandbox.forking", "id": vm.id, "status": "forking", "sandbox": drift(show(vm, false))})
 	})
 	mux.HandleFunc("GET /api/v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -91,6 +133,12 @@ func NewBoat(t testing.TB) *Cloud {
 		view := show(vm, up)
 		if rules := obj(view["network"]); up && rules["status"] == "enforced" && c.settling(vm) {
 			rules["status"] = "pending"
+		}
+		if up {
+			view["wipePendingUntilRestart"] = c.wiping(vm, true)
+		}
+		if include := strings.Split(r.URL.Query().Get("include"), ","); slices.Contains(include, "variables") {
+			view["variables"] = slices.AppendSeq([]string{}, maps.Keys(obj(vm.body["env"])))
 		}
 		c.reply(w, r, 200, node{"ok": true, "type": "sandbox.info", "sandbox": drift(view)})
 	})
@@ -128,6 +176,10 @@ func NewBoat(t testing.TB) *Cloud {
 		vm := c.vm(r.PathValue("id"))
 		if vm == nil {
 			fail(w, r, 404, "not_found")
+			return
+		}
+		if c.wiping(vm, false) {
+			fail(w, r, 409, "box_securing")
 			return
 		}
 		var q struct {
@@ -208,6 +260,12 @@ func NewBoat(t testing.TB) *Cloud {
 	})
 	c.URL = c.serve(mux, true, bearer) + "/api/v1"
 	return c
+}
+
+func (c *Cloud) holdToken(vm *simVM) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	vm.guest.Env = []string{"ASCII_TOKEN=" + AsciiToken}
 }
 
 func BoatError(status int, code string) map[string]any {
