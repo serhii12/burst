@@ -102,6 +102,7 @@ type scanner struct {
 	own     [][]byte
 	allow   []allowRule
 	overlap int
+	loose   bool // also finds a token right after a color code or an escaped line break
 	buf     []byte
 	hits    []hit
 	found   []Finding
@@ -214,7 +215,7 @@ func (s *scanner) window(win []byte, judge int, prev byte, text bool) {
 	}, "private_key")
 	for _, ru := range s.rules {
 		each([]byte(ru.prefix), func(at int) bool {
-			return !wordByte(before(at)) && ru.match(win[at+len(ru.prefix):])
+			return (s.loose && !ru.mixed || !wordByte(before(at))) && ru.match(win[at+len(ru.prefix):])
 		}, ru.id)
 	}
 }
@@ -262,10 +263,30 @@ func (s *scanner) result() error {
 }
 
 func FileHoldsToken(ctx context.Context, name string) (string, bool, error) {
+	return agentScanner().file(ctx, name)
+}
+
+func agentScanner() *scanner {
 	s := newScanner(nil, nil)
 	// Only here: a tree may name a placeholder, but what an agent sends home must not.
 	s.rules = append(s.rules, rule{id: "proxy_placeholder", prefix: "bxds_", min: 8, extra: "_-"})
-	return s.file(ctx, name)
+	return s
+}
+
+// FileHoldsLogin also knows the tokens of a subscription, which look like nothing else. A token in a test of
+// some tree can have the first form too, but hardly this long.
+func FileHoldsLogin(ctx context.Context, name string) (string, bool, error) {
+	return loginScanner().file(ctx, name)
+}
+
+func loginScanner() *scanner {
+	s := agentScanner()
+	s.rules = append(s.rules,
+		rule{id: "agent_login", prefix: "eyJhbGciOi", min: 200, extra: "_-."},
+		rule{id: "agent_login", prefix: "rt_", min: 40, extra: "_-.", mixed: true},
+		rule{id: "github_token", prefix: "ghu_", min: 36},
+		rule{id: "github_token", prefix: "ghr_", min: 36})
+	return s
 }
 
 // FileHoldsPortToken looks for the one token that a sandbox without any login still has.

@@ -310,7 +310,7 @@ func (a *app) event(e engine.Event) {
 		return
 	}
 	e.Task = a.hide(e.Task)
-	if e.Kind != "log" { // no key was ever in the sandbox of a job, and the engine hides the one token that is
+	if e.Kind != "log" { // no key of burst was ever in the sandbox of a job, and the engine hides each token that is
 		e.Text = a.hide(e.Text)
 	}
 	if a.json {

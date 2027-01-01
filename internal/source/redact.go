@@ -2,6 +2,7 @@ package source
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -139,6 +140,60 @@ func begun(text []byte) int {
 func separator(c byte) bool { return strings.IndexByte(" \t\v\f,;&|<>()", c) >= 0 }
 
 func quoteByte(c byte) bool { return c == '"' || c == '\'' || c == '`' }
+
+const longestLine = 64 << 10
+
+// LineRedactor replaces each line that holds a token. Like Redactor, it gives the same bytes however the
+// text is cut, so it cuts a longer line only at fixed places.
+type LineRedactor struct {
+	scan *scanner
+	held []byte
+	hit  bool // the rest of this line goes too
+}
+
+func (r *LineRedactor) Push(b []byte) []byte {
+	var out []byte
+	for len(b) > 0 {
+		n, ends := min(len(b), longestLine-len(r.held)), false
+		if i := bytes.IndexByte(b[:n], '\n'); i >= 0 {
+			n, ends = i+1, true
+		}
+		r.held, b = append(r.held, b[:n]...), b[n:]
+		if ends || len(r.held) == longestLine {
+			out = append(out, r.judge(ends)...)
+		}
+	}
+	return out
+}
+
+func (r *LineRedactor) Flush() []byte { return r.judge(true) }
+
+func (r *LineRedactor) judge(ends bool) []byte {
+	if r.scan == nil {
+		r.scan = loginScanner()
+		r.scan.loose = true
+	}
+	line, was := r.held, r.hit
+	r.scan.window(line, len(line), '\n', true)
+	r.hit = was || len(r.scan.hits) > 0
+	keep := 0
+	if !ends {
+		keep = minOverlap // the start of a token may be there
+	}
+	out := slices.Clone(line[:len(line)-keep])
+	if r.hit {
+		out = nil
+		if !was {
+			out = fmt.Appendf(nil, "[redacted: %s]", r.scan.hits[0].id)
+		}
+		if bytes.HasSuffix(line, []byte{'\n'}) {
+			out = append(out, '\n')
+		}
+	}
+	r.held = append(r.held[:0], line[len(line)-keep:]...)
+	r.hit = r.hit && !ends
+	return out
+}
 
 // A reference such as $ASCII_TOKEN, or code that only builds the text, gives no token away.
 func assigned(rest []byte) bool {
