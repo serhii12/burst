@@ -37,6 +37,7 @@ go install github.com/serhii12/burst/cmd/burst@latest
 ```sh
 burst doctor                       # free: checks the machine and every account
 burst run --json -- go test ./...  # paid: ask the user first
+burst watch --plain                # free: one line for each change of the newest wave, for people
 ```
 
 ## Package Map
@@ -46,7 +47,8 @@ burst run --json -- go test ./...  # paid: ask the user first
 - `internal/app/`: CLI dispatch, config loading, optional `/etc/burst/policy.json` guard, setup helpers, the `--json` records (`wire.go`), `burst demo` (offline, $0), `burst upgrade`, and `burst version --check`
 - `internal/release/`: release lookup, checked download, strict archive reader, and the upgrade state machine
 - `internal/engine/`: wave orchestration, run/recovery lifecycle, admission gate, deletion settlement, and reaper reconciliation
-- `internal/lease/`: durable atomic JSON + OS `flock` leases, account quota tracking, and deletion receipts
+- `internal/lease/`: durable atomic JSON + OS `flock` leases, the job list of each wave (`waves/<wave>/jobs.json`), account quota tracking, and deletion receipts
+- `internal/view/`: read-only snapshot of a wave from `jobs.json`, leases and `out.log`, drawn by `burst watch` and served on loopback only by `burst ui` (GET and HEAD, bearer token)
 - `internal/provider/`: 9-method `Provider` Seam, HMAC owner-proof keyring, typed faults, 4 cloud Adapters (`boat`, `heaven`, `instabox`, `agent37`) and two experimental ones (`boxd`, `e2b`, only with `-tags experimental_adapters`) + `fake` + `providertest`
 - `internal/guest/`: POSIX detached-job scripts, byte-offset log polling, and patch export
 - `internal/source/`: isolated Git index export and streaming secret scanner

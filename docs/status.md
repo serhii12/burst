@@ -29,6 +29,7 @@ No row in this table proves that a real account works.
 | Check each returned patch in a temporary Git index, and refuse a hostile one | [patch_test.go](../internal/patch/patch_test.go) |
 | Fork a golden template on [Boat](providers/boat.md#fork-a-golden-template) with `fork_of`, and never delete the template | [fork_test.go](../internal/provider/boat/fork_test.go), [app_test.go](../internal/app/app_test.go) |
 | Delete expired sandboxes, and leave a sandbox without a valid signature alone | [reap_test.go](../internal/engine/reap_test.go) |
+| Follow a wave with `burst watch` or `burst ui`, and change nothing. No test used a real browser | [view_test.go](../internal/app/view_test.go), [serve_test.go](../internal/view/serve_test.go) |
 | Finish and delete every sandbox of a wave while nobody reads the output | [wire_test.go](../internal/app/wire_test.go) |
 | Finish a job after a crash without starting it a second time | [reap_test.go](../internal/engine/reap_test.go) |
 | Call `burst` from TypeScript on Node 22 or newer | [blackbox.test.ts](../sdk/typescript/test/blackbox.test.ts) |
@@ -52,7 +53,7 @@ Seven state machines control the work. Each one is in one file, and CI tests all
 | What `burst` does not do | What to do |
 |---|---|
 | Run as a daemon | Schedule `burst reap` with cron, launchd or systemd. `burst print cron` shows a file |
-| Open a port on your machine | Nothing. `burst` only makes outgoing HTTPS calls |
+| Open a port on your machine | Nothing. `burst` never opens a port except loopback `127.0.0.1` (or `::1`) when you run `burst ui`. That page only reads, needs the token of its link, and ends with the command |
 | Join a sandbox to your tailnet | Run jobs that need a private network on your own machine |
 | Send your logins or provider keys to a sandbox | Use `--env-file` with values made for that one job |
 | Apply, commit or push a patch after a job | Read the review with `burst apply LEASE --check`, then run `burst apply LEASE`. Commit and push it yourself |

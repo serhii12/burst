@@ -25,7 +25,7 @@ Boat and boxd passed live tests on real accounts on 2026-12-31. The other provid
 
 ### What it is not
 
-`burst` is not a CI service, a development server or a hosted platform. It has no daemon and opens no port. It never commits or pushes your code, and it cannot cap your cloud bill.
+`burst` is not a CI service, a development server or a hosted platform. It has no daemon. It opens no port, except on `127.0.0.1` or `::1` while you run `burst ui`. It never commits or pushes your code, and it cannot cap your cloud bill.
 
 ## What you get
 
@@ -112,6 +112,8 @@ burst run --no-patch --setup "pnpm i" -- pnpm lint       # one job without a pat
 burst wave --shards 20 --no-patch -- ./shard.sh {i} {n}  # 20 sandboxes, {i} is 1 to 20
 burst wave --jobs jobs.jsonl --parallel 10               # a list of jobs, 10 at once
 burst status                                             # active and recent leases
+burst watch                                              # follow a wave in the terminal
+burst ui                                                 # follow a wave in a browser
 burst collect LEASE                                      # finish a job after a crash
 burst cancel LEASE                                       # stop one job
 burst reap                                               # delete expired sandboxes
@@ -119,6 +121,16 @@ burst prune --older 14d                                  # remove old finished l
 ```
 
 A lease is the local record of one job. `burst status` shows its ID.
+
+### Follow a wave
+
+`burst watch` and `burst ui` show each job of one wave, also the jobs that still wait for a sandbox. They only read local files. They never stop a job and never call a provider. Without an ID they show the wave that runs now, or the newest one. If more than one wave runs, give the ID: `burst watch WAVE` or `burst ui --wave WAVE`.
+
+- `burst watch` draws a table once a second. In a pipe, or with `--plain`, it prints one line for each change. It exits with `0` when every job has an end, and with `1` when the process of the wave died or the wave was removed.
+- `burst ui` prints one link such as `http://127.0.0.1:PORT/#TOKEN`. Open it in a browser or in the preview of your editor. Only `127.0.0.1` and `::1` are possible. Do not share the link, because its token opens the logs. The page ends with Ctrl-C, or after 30 minutes without a reader.
+- Both hide the keys of your config and each line that looks like it holds a token. This check can miss a secret of another form.
+
+### Describe the jobs
 
 Each line of `jobs.jsonl` is one job:
 
@@ -259,6 +271,7 @@ npx skills add serhii12/burst
 | `internal/source/` | Git export and secret scan |
 | `internal/patch/` | Patch checks and `burst apply` |
 | `internal/lease/` | Leases, quotas and deletion receipts |
+| `internal/view/` | The read-only views of `burst watch` and `burst ui` |
 | `internal/guest/` | Scripts that run in the sandbox |
 | `internal/release/` | Release lookup and `burst upgrade` |
 | `internal/archtest/` | Tests for the architecture rules |

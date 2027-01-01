@@ -8,7 +8,7 @@ These are the properties we never compromise on.
 
 ### 1. Zero dependencies, one static binary
 
-No daemon, no open port, no vendor CLI, and zero third-party Go modules (`go list -m all` has one module). Anyone on macOS or Linux can run `go install` or drop in a single static binary.
+No daemon, no open port except the foreground loopback one of `burst ui` (`127.0.0.1` or `::1`, read only), no vendor CLI, and zero third-party Go modules (`go list -m all` has one module). Anyone on macOS or Linux can run `go install` or drop in a single static binary.
 
 ### 2. Performance without compromise
 

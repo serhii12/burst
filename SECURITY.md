@@ -36,6 +36,14 @@ What that does not cover:
 
 Release tags match `v*`. A ruleset (`.github/rulesets/tags.json`) keeps them from being moved or deleted once the maintainer has imported it. In the release workflow, the job that runs code from this repo can't publish, and the job that publishes runs no code from this repo.
 
+## The page of `burst ui`
+
+`burst ui` is the only command that opens a port. It binds `127.0.0.1` or `::1`, runs in the foreground, and ends after 30 minutes without a reader.
+
+- **It only reads.** Each route takes `GET` and `HEAD` and nothing else. So another page, such as the preview of an editor, may frame it.
+- **The token is in the link.** It is new for each run. Whoever has the link and can reach your machine can read the logs of that wave.
+- **Redaction is a net, not a proof.** The page hides the keys of your config and each line with a known form of token. A job can print a secret of another form.
+
 ## What the checks hold
 
 `AGENTS.md` lists the architectural and security invariants of this repository. Mechanical checks in `internal/archtest` and CI enforce:
