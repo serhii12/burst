@@ -462,3 +462,32 @@ func TestALateApprovalCountsForNothing(t *testing.T) {
 		t.Error("a late check takes back a newer one")
 	}
 }
+
+// TestALostApprovalIsNoDrift: another check can fail right after this one has approved the environment.
+func TestALostApprovalIsNoDrift(t *testing.T) {
+	_, a := loggedIn(t, false, nil)
+	latest, err := a.vetEnvironment(t.Context(), "inspect")
+	if err != nil || !a.approved.fits(latest) {
+		t.Fatalf("%+v %v", latest, err)
+	}
+	ready := provider.Observation{Phase: provider.PhaseReady}
+	if obs, err := a.matches(ready, latest, latest); err != nil || obs.Phase != provider.PhaseReady {
+		t.Errorf("an approved version: %+v %v", obs, err)
+	}
+	cleared := make(chan struct{})
+	go func() {
+		defer close(cleared)
+		a.approved.clear()
+	}()
+	<-cleared
+	older := environmentPin{latest.id, latest.version - 1}
+	for pin, want := range map[environmentPin]provider.Fault{
+		latest: {Kind: provider.FaultRetryable, Code: "approval_revoked"},
+		older:  {Kind: provider.FaultIsolation, Code: "environment_drift"},
+	} {
+		obs, err := a.matches(ready, pin, latest)
+		if f := provider.AsFault(err); f == nil || f.Kind != want.Kind || f.Code != want.Code || obs.Phase != provider.PhaseUnknown {
+			t.Errorf("version %d: %+v %v, want %s", pin.version, obs, err, want.Code)
+		}
+	}
+}

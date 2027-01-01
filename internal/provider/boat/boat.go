@@ -348,7 +348,7 @@ func (a *Adapter) Preflight(ctx context.Context) (info provider.AccountInfo, err
 		return info, err
 	}
 	if a.login() {
-		if err := a.vetEnvironment(ctx, "preflight"); err != nil {
+		if _, err := a.vetEnvironment(ctx, "preflight"); err != nil {
 			return info, err
 		}
 		info.Warnings = a.loginWarnings()
@@ -816,7 +816,7 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	ttl := provider.CeilSeconds(s.TTL+ttlMargin, 1, 2592000)
 	key := http.Header{"Idempotency-Key": {fmt.Sprintf("%s-%d", s.Owner.Lease, s.Attempt)}}
 	if a.login() { // an edit since the preflight counts for this sandbox
-		if err := a.vetEnvironment(ctx, "create"); err != nil {
+		if _, err := a.vetEnvironment(ctx, "create"); err != nil {
 			f := *provider.AsFault(err)
 			f.Effect = provider.EffectRejected
 			return provider.Observation{}, &f

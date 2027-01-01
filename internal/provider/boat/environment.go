@@ -128,7 +128,7 @@ func hasNone(raw json.RawMessage) bool {
 }
 
 // The reply can hold secrets of the environment, so no fault quotes anything of it.
-func (a *Adapter) vetEnvironment(ctx context.Context, op string) (err error) {
+func (a *Adapter) vetEnvironment(ctx context.Context, op string) (pin environmentPin, err error) {
 	round, late := a.approved.now(), false
 	defer func() {
 		if err != nil && !late { // a late check says nothing against a newer one
@@ -143,12 +143,12 @@ func (a *Adapter) vetEnvironment(ctx context.Context, op string) (err error) {
 		Environments []map[string]json.RawMessage `json:"environments"`
 	}](ctx, a, op, httpx.Req{Method: http.MethodGet, Path: "/environments", Query: q, Replay: true, Strict: true}, "environments.list")
 	if err != nil {
-		return err
+		return pin, err
 	}
-	refuse := func(code, why string) error {
+	refuse := func(code, why string) (environmentPin, error) {
 		f := provider.Reject(provider.FaultConfig, name, op, "the Boat environment %q %s", a.c.Environment, why)
 		f.Code = code
-		return f
+		return environmentPin{}, f
 	}
 	var env map[string]json.RawMessage
 	for _, e := range out.Environments {
@@ -195,9 +195,9 @@ func (a *Adapter) vetEnvironment(ctx context.Context, op string) (err error) {
 		return refuse("environment_unproven", "has no version")
 	}
 	if late = !a.approved.add(round, pin); late {
-		return revoked(op)
+		return environmentPin{}, revoked(op)
 	}
-	return nil
+	return pin, nil
 }
 
 func (a *Adapter) loginWarnings() []string {
@@ -230,7 +230,8 @@ func (a *Adapter) prove(ctx context.Context, obs provider.Observation, pin envir
 	if a.approved.fits(pin) {
 		return obs, nil
 	}
-	if err := a.vetEnvironment(ctx, "inspect"); err != nil {
+	latest, err := a.vetEnvironment(ctx, "inspect")
+	if err != nil {
 		f := *provider.AsFault(err)
 		if f.Effect = provider.EffectAccepted; f.Kind == provider.FaultConfig {
 			f.Kind = provider.FaultIsolation
@@ -238,10 +239,19 @@ func (a *Adapter) prove(ctx context.Context, obs provider.Observation, pin envir
 		obs.Phase = provider.PhaseUnknown
 		return obs, &f
 	}
-	if !a.approved.fits(pin) {
+	return a.matches(obs, pin, latest)
+}
+
+// matches asks for the approval again, because another check can fail and take it back at any time.
+func (a *Adapter) matches(obs provider.Observation, pin, latest environmentPin) (provider.Observation, error) {
+	switch {
+	case a.approved.fits(pin):
+		return obs, nil
+	case latest != pin:
 		return refuse(obs, drift, driftWhy)
 	}
-	return obs, nil
+	obs.Phase = provider.PhaseUnknown
+	return obs, revoked("inspect")
 }
 
 // cleared lets a call into a sandbox only after an Inspect has proven it.
