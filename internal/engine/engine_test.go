@@ -1167,6 +1167,32 @@ func TestAPatchOfAnAgentMayHoldNoToken(t *testing.T) {
 	}
 }
 
+// TestThePortTokenStaysInTheSandbox: each Boat sandbox has one, a strict one too, and a job can find it.
+func TestThePortTokenStaysInTheSandbox(t *testing.T) {
+	const token = "boat_tok_synthetic_123456"
+	t.Parallel()
+	f := shellFake(t)
+	l := newDiskLab(t, profile("one", f))
+	l.realSource()
+	l.engine.patchDir = filepath.Join(t.TempDir(), "patches")
+	ls := l.wave(t.Context(), 0, func(w *WaveSpec) {
+		w.Tasks = []Task{task(`printf 'a\nexport %s="boat_tok_' ASCII_TOKEN; sleep 2; printf 'synthetic_123456"\nb'; echo 'ASCII_TOKEN=` + token + `' >> a.txt`)}
+	})[0].Lease
+	const want = "a\nexport ASCII_TOKEN=\"[redacted]\"\nb"
+	log, _ := os.ReadFile(l.store.Path(ls.ID, "out.log"))
+	live := ""
+	for _, e := range l.log("log") {
+		live += e.Text
+	}
+	if string(log) != want || live != want {
+		t.Errorf("log %q, live %q", log, live)
+	}
+	v, err := patch.LoadVerdict(t.Context(), l.store.Path(ls.ID, "verdict.json"))
+	if raw := fmt.Sprintf("%+v", v); ls.Outcome != lease.OutcomePatchRejected || err != nil || !strings.Contains(raw, "secret:ascii_token") || strings.Contains(raw, token) {
+		t.Errorf("%+v %v %v", ls, v, err)
+	}
+}
+
 // TestABrokenReviewHidesNoToken: the placeholder of the proxy counts like a key, and the verdict needs
 // no review that works.
 func TestABrokenReviewHidesNoToken(t *testing.T) {

@@ -452,6 +452,29 @@ func TestAGoldenTemplateEndToEnd(t *testing.T) {
 	}
 }
 
+// TestNoOutputNamesThePortToken: the job finds the token in a file, because its environment has none.
+func TestNoOutputNamesThePortToken(t *testing.T) {
+	t.Parallel()
+	const token = "boat_tok_synthetic_123456"
+	h := newHost(t, "boat")
+	h.template()
+	code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "bash", "-c", `T=ASCII_TOKEN; echo "export $T=boat_tok_synthetic_123456" > ~/rc; cat ~/rc; cat ~/rc >> a.txt`)
+	if len(h.leases()) != 1 {
+		t.Fatalf("exit %d\n%s%s", code, out, errs)
+	}
+	log, err := os.ReadFile(h.store().Path(h.leases()[0].ID, "out.log"))
+	if code != 1 || err != nil || string(log) != "export ASCII_TOKEN=[redacted]\n" || !strings.Contains(out, "export ASCII_TOKEN=[redacted]\n") || strings.Contains(out+errs, token) {
+		t.Errorf("exit %d, log %q %v\n%s%s", code, log, err, out, errs)
+	}
+	if code, _, errs := h.run("apply", "--force", h.leases()[0].ID); code != 1 || !strings.Contains(errs, "ascii_token") {
+		t.Errorf("apply: exit %d %s", code, errs)
+	}
+	before := len(h.clouds["boat"].Requests("POST", ""))
+	if code, _, errs := h.run("run", "--repo", h.repo, "--", "env", "ASCII_TOKEN="+token, "true"); code == 0 || !strings.Contains(errs, "ascii_token") || len(h.clouds["boat"].Requests("POST", "")) != before {
+		t.Errorf("a command line: exit %d %s", code, errs)
+	}
+}
+
 func TestABadTemplateMakesNoSandbox(t *testing.T) {
 	t.Parallel()
 	for name, tt := range map[string]struct {

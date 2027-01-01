@@ -101,6 +101,6 @@ Do not use the `ci` preset. It has `sandbox.delete-own`, which deletes only the 
 - `from` starts a sandbox from a saved snapshot. It needs the $100 plan and the key action `snapshot.read`.
 - `--size l` needs the $100 plan.
 - `egress`, `deny_egress` and `inbound` need the $500 plan and the key action `network.write`.
-- Each sandbox has an `ASCII_TOKEN` from Boat that can open its own ports. `burst` removes it from the environment of a job. A job can still read it in `~/.bashrc`. `"inbound": "boat-only"` stops its use.
+- Each sandbox has an `ASCII_TOKEN` from Boat that can open its own ports. `burst` removes it from the environment of a job. A job can still read it in `~/.bashrc`, so `burst` replaces the value of each `ASCII_TOKEN=...` in the output with `[redacted]`, and rejects a patch that has one. It doesn't find a token that a job prints in another form. `"inbound": "boat-only"` stops its use.
 - Boat limits starts per minute, hour and day. `burst` reads these limits and waits.
 - A deletion can take hours. `burst reap` shows it as `pending` and exits with `3` until it is done.
