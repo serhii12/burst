@@ -34,19 +34,19 @@ func InterruptNotice(args []string) string {
 	return "burst: stopping, sandboxes are being deleted. Press Ctrl-C again to give up\n"
 }
 
-// choice tells --wave= from no --wave at all, or a script with an empty variable gets some other wave.
-type choice struct {
+// waveFlag tells --wave= from no --wave at all, or a script with an empty variable gets some other wave.
+type waveFlag struct {
 	id  string
 	set bool
 }
 
-func (c *choice) String() string { return c.id }
+func (c *waveFlag) String() string { return c.id }
 
-func (c *choice) Set(text string) error {
+func (c *waveFlag) Set(text string) error {
 	if c.set {
 		return errors.New("name the wave once")
 	}
-	*c = choice{text, true}
+	*c = waveFlag{text, true}
 	return nil
 }
 
@@ -55,7 +55,7 @@ func (a *app) watch(ctx context.Context, args []string) (int, error) {
 	f := a.flags("watch")
 	plain := f.Bool("plain", false, "print one line for each change, as in a pipe")
 	f.Var(&every, "interval", "time between two looks, 200ms to 1m")
-	var wave choice
+	var wave waveFlag
 	f.Var(&wave, "wave", "this wave `ID`, by default the one that runs or the newest")
 	pos, tail, err := a.parse(ctx, f, args)
 	if err != nil {
@@ -68,7 +68,7 @@ func (a *app) watch(ctx context.Context, args []string) (int, error) {
 		if wave.set {
 			return 0, badUsage("name the wave once: burst watch WAVE, or burst watch --wave ID")
 		}
-		wave = choice{pos[0], true}
+		wave = waveFlag{pos[0], true}
 	}
 	r, id, err := a.viewer(ctx, wave)
 	if err != nil {
@@ -159,7 +159,7 @@ func (a *app) draw(text string) error {
 	return err
 }
 
-func (a *app) viewer(ctx context.Context, chosen choice) (*view.Reader, string, error) {
+func (a *app) viewer(ctx context.Context, chosen waveFlag) (*view.Reader, string, error) {
 	if a.json {
 		next := "burst status --json"
 		if lease.ValidWave(chosen.id) {

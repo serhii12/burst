@@ -113,7 +113,7 @@ func TestTheScreenIsGivenBack(t *testing.T) {
 	out := &output{}
 	a := &app{Env: h.env(nil, out, io.Discard), stdout: newOutlet(out, ctx.Done(), nil)}
 	a.Stdout, a.config = a.stdout, h.path("config.json")
-	r, wave, err := a.viewer(ctx, choice{id, true})
+	r, wave, err := a.viewer(ctx, waveFlag{id, true})
 	if err != nil {
 		t.Fatal(err)
 	}

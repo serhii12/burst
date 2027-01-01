@@ -187,8 +187,8 @@ func parse(f *flag.FlagSet, args []string) (pos, tail []string, err error) {
 func refusal(f *flag.FlagSet, args []string, from int) error {
 	what := "a flag is wrong"
 	f.Visit(func(given *flag.Flag) {
-		if wave, ok := given.Value.(*choice); ok {
-			*wave = choice{} // the loop below sets each flag again
+		if wave, ok := given.Value.(*waveFlag); ok {
+			*wave = waveFlag{} // the loop below sets each flag again
 		}
 	})
 	for i := 0; i < len(args); i++ {
