@@ -57,11 +57,12 @@ func allowed() map[string][]string {
 		"internal/patch":             {"internal/fsx", "internal/gitx"},
 		"internal/engine":            {"internal/provider", "internal/lease", "internal/guest", "internal/source", "internal/patch", "internal/fsx"},
 		"internal/release":           {"internal/httpx", "internal/fsx"},
+		"internal/view":              {"internal/lease", "internal/patch", "internal/provider"},
 		"internal/archtest":          {},
 		"internal/app": { // the composition root, and the only place that knows a cloud
 			"internal/engine", "internal/provider/heaven", "internal/provider/boat", "internal/provider/instabox",
 			"internal/provider/agent37", "internal/provider/boxd", "internal/provider/e2b", "internal/fsx", "internal/httpx", "internal/gitx", "internal/provider",
-			"internal/lease", "internal/guest", "internal/source", "internal/patch", "internal/release",
+			"internal/lease", "internal/guest", "internal/source", "internal/patch", "internal/release", "internal/view",
 		},
 	}
 }

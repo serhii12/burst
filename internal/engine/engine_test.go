@@ -1354,3 +1354,64 @@ func TestAReviewWaitsForItsTurn(t *testing.T) {
 		t.Errorf("%d slots taken, %+v", len(r.turns.review), ls)
 	}
 }
+
+func TestEveryJobIsListedBeforeTheFirstCreate(t *testing.T) {
+	t.Parallel()
+	f := providertest.NewFake("acct")
+	f.NewGuest = scripted(func(string, *providertest.ScriptedGuest) {})
+	l := newDiskLab(t, profile("one", f))
+	var once sync.Once
+	f.OnCall = func(op string, _ provider.Ref) {
+		if op != "create" {
+			return
+		}
+		once.Do(func() {
+			r, err := l.store.Jobs("w1")
+			if err != nil || len(r.Jobs) != 50 || r.Jobs[49] != (lease.Job{Index: 49, Name: "t49 [31m x", TimeoutNS: int64(10 * time.Minute)}) || r.Parallel != 10 || !slices.Equal(r.Profiles, []string{"one"}) {
+				t.Errorf("at the first create: %+v %v", r, err)
+			}
+		})
+	}
+	l.wave(t.Context(), 50, func(w *WaveSpec) {
+		w.Parallel = 10
+		w.Tasks[49].Name = "t49 \x1b[31m\n x"
+		for i := range w.Tasks {
+			w.Tasks[i].Job.Command = "canary-command"
+			w.Tasks[i].Job.Env = []guest.EnvVar{{Key: "CANARY", Value: "canary-value"}}
+		}
+	})
+	raw, err := os.ReadFile(filepath.Join(l.src.Dir, "jobs.json"))
+	if err != nil || strings.Contains(strings.ToLower(string(raw)), "canary") {
+		t.Errorf("the list tells more than names: %v\n%s", err, raw)
+	}
+	leases, err := l.store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[int]bool{}
+	for _, x := range leases {
+		if x.Index == nil || seen[*x.Index] || *x.Index != 49 && x.Name != fmt.Sprintf("t%d", *x.Index) {
+			t.Fatalf("%+v", x)
+		}
+		seen[*x.Index] = true
+	}
+	if len(seen) != 50 {
+		t.Errorf("%d jobs have a lease", len(seen))
+	}
+}
+
+func TestAWaveGoesOnWithoutItsList(t *testing.T) {
+	t.Parallel()
+	f := providertest.NewFake("acct")
+	f.NewGuest = scripted(func(string, *providertest.ScriptedGuest) {})
+	l := newLab(t, profile("one", f))
+	l.store.Disk().Spoil(l.src.Dir, errors.New("the disk is full"))
+	for _, r := range l.wave(t.Context(), 2, nil) {
+		if r.Lease.Outcome != lease.OutcomeOK {
+			t.Errorf("%+v", r)
+		}
+	}
+	if got := l.log("warning"); len(got) != 1 || !strings.Contains(got[0].Text, "queued jobs") {
+		t.Errorf("%+v", got)
+	}
+}

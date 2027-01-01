@@ -20,7 +20,8 @@ This page can be older than the binary. If they disagree, trust the binary.
 
 | Kind | Commands | Ask first? |
 |---|---|---|
-| Free, local, read only | `burst help`, `burst version`, `burst demo`, `burst print config-example`, `burst status`, `burst apply LEASE --check` | No |
+| Free, local, read only | `burst help`, `burst version`, `burst demo`, `burst print config-example`, `burst status`, `burst watch --plain`, `burst watch --wave WAVE --plain`, `burst apply LEASE --check` | No |
+| Free, but opens a port on `127.0.0.1` until it ends | `burst ui` | Only when the user wants to look at a wave in a browser. Give the link to nobody else |
 | Reads the cloud, makes no VM | `burst doctor`, `burst doctor --reaper`, `burst reap --dry-run` | No, if the user set up these accounts for burst. They are not offline. `--reaper` doesn't prove that a key can delete |
 | Asks GitHub for a newer release | `burst version --check` | No |
 | Replaces the `burst` binary | `burst upgrade` | Yes |

@@ -21,6 +21,7 @@ type Lease struct {
 	ID      string              `json:"id"`
 	Wave    string              `json:"wave,omitempty"`
 	Name    string              `json:"name,omitempty"`
+	Index   *int                `json:"index,omitempty"`
 	Pool    string              `json:"pool"`
 	Account provider.AccountKey `json:"account"`
 	Profile string              `json:"profile"`
