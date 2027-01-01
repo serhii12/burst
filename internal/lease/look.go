@@ -1,13 +1,16 @@
 package lease
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -68,30 +71,37 @@ func (s *Store) Index(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("list leases: %w", err)
 	}
 	defer d.Close()
+	ids, err := leaseIDs(ctx, d.ReadDir)
+	if err != nil {
+		return nil, err
+	}
+	s.listed.ids, s.listed.changed, s.listed.read = ids, info.ModTime(), now
+	return ids, nil
+}
+
+func leaseIDs(ctx context.Context, next func(int) ([]fs.DirEntry, error)) ([]string, error) {
 	var ids []string
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		batch, err := d.ReadDir(listBatch)
+		batch, err := next(listBatch)
 		for _, e := range batch {
 			if e.IsDir() && provider.ValidLease(e.Name()) {
 				ids = append(ids, e.Name())
 			}
 		}
-		if len(batch) == 0 {
-			break
+		if len(ids) > maxListed {
+			return nil, fmt.Errorf("more than %d leases, run: burst prune", maxListed)
+		}
+		if errors.Is(err, io.EOF) {
+			slices.Sort(ids)
+			return ids, nil
 		}
 		if err != nil {
 			return nil, fmt.Errorf("list leases: %w", err)
 		}
-		if len(ids) > maxListed {
-			return nil, fmt.Errorf("more than %d leases, run: burst prune", maxListed)
-		}
 	}
-	slices.Sort(ids)
-	s.listed.ids, s.listed.changed, s.listed.read = ids, info.ModTime(), now
-	return ids, nil
 }
 
 // Changed moves with each write of the lease, but not with its log.
@@ -107,9 +117,11 @@ func (s *Store) Changed(ctx context.Context, id string) (time.Time, error) {
 }
 
 type Wave struct {
-	ID   string
-	Born time.Time
-	Live bool
+	ID        string
+	Born      time.Time
+	Live      bool
+	Published bool      // its list of jobs is there
+	Created   time.Time // of that list, or without any list of the newest lease
 }
 
 // Wave never makes the lock file, and a shared lock can't pass for the owner of the wave.
@@ -152,7 +164,8 @@ func (s *Store) Wave(ctx context.Context, id string) (Wave, error) {
 	return w, nil
 }
 
-// Waves returns the newest first.
+// Waves returns the newest first. The time of a lock file proves little, so it only orders waves that
+// have neither a list of jobs nor a lease.
 func (s *Store) Waves(ctx context.Context) ([]Wave, error) {
 	entries, err := s.disk.Entries(filepath.Join(s.dir, "waves"))
 	if err != nil {
@@ -170,18 +183,39 @@ func (s *Store) Waves(ctx context.Context) ([]Wave, error) {
 		if err != nil {
 			return nil, err
 		}
+		if r, err := s.Jobs(w.ID); err == nil {
+			w.Published, w.Created = true, r.Created
+		}
 		out = append(out, w)
 	}
-	slices.SortFunc(out, func(a, b Wave) int {
-		if c := b.Born.Compare(a.Born); c != 0 {
-			return c
+	if len(out) > 1 && !slices.ContainsFunc(out, func(w Wave) bool { return w.Published }) {
+		s.dateByLeases(out)
+	}
+	slices.SortFunc(out, newestFirst)
+	return out, ctx.Err()
+}
+
+func (s *Store) dateByLeases(waves []Wave) {
+	leases, _ := s.List() // a damaged lease may not hide the waves of the others
+	newest := map[string]time.Time{}
+	for _, l := range leases {
+		if l.Created.After(newest[l.Wave]) {
+			newest[l.Wave] = l.Created
 		}
-		if a.ID < b.ID {
+	}
+	for i := range waves {
+		waves[i].Created = newest[waves[i].ID]
+	}
+}
+
+func newestFirst(a, b Wave) int {
+	if a.Published != b.Published {
+		if a.Published {
 			return -1
 		}
 		return 1
-	})
-	return out, nil
+	}
+	return cmp.Or(b.Created.Compare(a.Created), b.Born.Compare(a.Born), strings.Compare(a.ID, b.ID))
 }
 
 // OpenLog opens only a plain private file. A link or a pipe in its place could show another file or

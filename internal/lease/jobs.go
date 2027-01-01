@@ -1,10 +1,12 @@
 package lease
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -44,6 +46,9 @@ func ValidWave(id string) bool {
 }
 
 func (s *Store) PostJobs(r Roster) error {
+	if !validWave(r.Wave) {
+		return errNoWave()
+	}
 	path := filepath.Join(s.WaveDir(r.Wave), rosterFile)
 	if s.disk.Exists(path) {
 		return fmt.Errorf("list the jobs: %w", fs.ErrExist)
@@ -70,6 +75,28 @@ func (s *Store) PostJobs(r Roster) error {
 	return s.disk.WriteAtomic(path, []byte(raw.String()), 0o600, false)
 }
 
+func errNoWave() error { return fmt.Errorf("%w: that is no wave ID", ErrNotFound) }
+
+// Stamp tells two versions of a file apart without reading it.
+type Stamp struct {
+	Changed time.Time
+	Size    int64
+}
+
+func (s *Store) JobsStamp(ctx context.Context, wave string) (Stamp, error) {
+	if err := ctx.Err(); err != nil {
+		return Stamp{}, err
+	}
+	if !validWave(wave) {
+		return Stamp{}, errNoWave()
+	}
+	info, err := os.Lstat(filepath.Join(s.WaveDir(wave), rosterFile))
+	if err != nil {
+		return Stamp{}, err
+	}
+	return Stamp{info.ModTime(), info.Size()}, nil
+}
+
 func (s *Store) Jobs(wave string) (Roster, error) {
 	if !validWave(wave) {
 		return Roster{}, ErrNotFound
@@ -94,6 +121,8 @@ func readRoster(raw []byte, wave string) (Roster, error) {
 
 func (r Roster) check(wave string) error {
 	switch {
+	case !validWave(r.Wave):
+		return errors.New("the list of jobs names no wave")
 	case r.Version != 1:
 		return fmt.Errorf("the list of jobs has version %d, this burst reads 1", r.Version)
 	case r.Wave != wave:

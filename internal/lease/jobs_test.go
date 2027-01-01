@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -109,6 +110,126 @@ func TestADamagedRosterIsNone(t *testing.T) {
 	for _, bad := range []string{"", "..", "../" + id, ".x"} {
 		if _, err := s.Jobs(bad); !errors.Is(err, ErrNotFound) {
 			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}
+
+func TestABadWaveIDTouchesNothing(t *testing.T) {
+	s := open(t)
+	for _, id := range []string{"", ".", "..", "../x", "/", "a/b", ".x"} {
+		if err := s.PostJobs(rosterFor(id, "a")); err == nil {
+			t.Errorf("%q passes", id)
+		}
+		r := rosterFor(id, "a")
+		if r.Version = 1; r.check(id) == nil {
+			t.Errorf("%q passes the check", id)
+		}
+		if _, err := s.JobsStamp(t.Context(), id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%q: %v", id, err)
+		}
+	}
+	filepath.WalkDir(filepath.Dir(s.dir), func(path string, e fs.DirEntry, _ error) error {
+		if e != nil && !e.IsDir() {
+			t.Errorf("wrote %s", path)
+		}
+		return nil
+	})
+}
+
+func TestTheNewestWaveIsTheOnePublishedLast(t *testing.T) {
+	s := open(t)
+	now := time.Now().UTC().Round(0)
+	add := func(created, locked time.Time) string {
+		t.Helper()
+		id := newWaveID()
+		beginWave(t, s, id).Unlock()
+		if !created.IsZero() {
+			r := rosterFor(id, "a")
+			r.Version, r.Created = 1, created
+			raw, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.WriteFile(filepath.Join(s.WaveDir(id), rosterFile), raw, 0o600)
+		}
+		os.Chtimes(filepath.Join(s.WaveDir(id), "lock"), locked, locked)
+		return id
+	}
+	order := func() (ids []string) {
+		t.Helper()
+		waves, err := s.Waves(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range waves {
+			ids = append(ids, w.ID)
+		}
+		return ids
+	}
+	empty, older := add(time.Time{}, now.Add(time.Hour)), add(time.Time{}, now.Add(-time.Hour))
+	legacy := add(time.Time{}, now.Add(-2*time.Hour))
+	l := newLease(provider.NewLeaseID())
+	l.Wave = legacy
+	h, _, err := s.Reserve(t.Context(), l, Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Release(t.Context())
+	if got := order(); !slices.Equal(got, []string{legacy, empty, older}) {
+		t.Errorf("without a list: %v", got)
+	}
+	first := add(now.Add(-time.Minute), now.Add(time.Minute))
+	twins := []string{add(now, now.Add(-time.Minute)), add(now, now.Add(-time.Minute))}
+	slices.Sort(twins)
+	if got := order(); !slices.Equal(got[:3], append(twins, first)) {
+		t.Errorf("%v, want %v and then %s", got, twins, first)
+	}
+}
+
+func TestTheOrderOfWavesIsStrict(t *testing.T) {
+	now := time.Now()
+	waves := []Wave{{ID: "a"}, {ID: "b"}, {ID: "b", Born: now}, {ID: "a", Created: now}, {ID: "a", Published: true}, {ID: "b", Published: true, Created: now}}
+	for i, a := range waves {
+		for j, b := range waves {
+			if c := newestFirst(a, b); (c == 0) != (i == j) || c != -newestFirst(b, a) {
+				t.Errorf("%+v and %+v gave %d", a, b, c)
+			}
+		}
+	}
+}
+
+func TestAListingIsWholeOrFails(t *testing.T) {
+	s := open(t)
+	var ids []string
+	for range 3 {
+		ids = append(ids, reserve(t, s).Lease().ID)
+	}
+	slices.Sort(ids)
+	all, err := os.ReadDir(filepath.Join(s.dir, "leases"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type step struct {
+		batch []fs.DirEntry
+		err   error
+	}
+	for name, tt := range map[string]struct {
+		steps []step
+		want  error
+	}{
+		"an end of its own":        {[]step{{all, nil}, {nil, io.EOF}}, nil},
+		"the end with the last":    {[]step{{all[:1], nil}, {all[1:], io.EOF}}, nil},
+		"an error without a batch": {[]step{{all[:2], nil}, {nil, syscall.EIO}}, syscall.EIO},
+		"an error with a batch":    {[]step{{all, syscall.EIO}}, syscall.EIO},
+	} {
+		next := func(int) ([]fs.DirEntry, error) {
+			now := tt.steps[0]
+			tt.steps = tt.steps[1:]
+			return now.batch, now.err
+		}
+		got, err := leaseIDs(t.Context(), next)
+		if !errors.Is(err, tt.want) || tt.want == nil && !slices.Equal(got, ids) || tt.want != nil && got != nil {
+			t.Errorf("%s: %v %v", name, got, err)
 		}
 	}
 }

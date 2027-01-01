@@ -61,7 +61,7 @@ func (s *Store) NewWave(ctx context.Context, wave string) (*fsx.FileLock, error)
 func (s *Store) waveMark(wave string) string { return filepath.Join(s.WaveDir(wave), "cancel") }
 
 func validWave(wave string) bool {
-	return wave != "" && filepath.Base(wave) == wave && !strings.HasPrefix(wave, ".")
+	return wave != "" && filepath.Base(wave) == wave && !strings.HasPrefix(wave, ".") && wave != "/"
 }
 
 func (s *Store) CancelWave(wave string) error {
