@@ -666,7 +666,9 @@ func TestAnAgentNeedsAProvenLogin(t *testing.T) {
 // a login the agent can't work at all.
 func TestASubscriptionIsProvenAndNeverReplaced(t *testing.T) {
 	long := strings.Repeat("a1", 12)
-	claude, codex, github := "sk-ant-"+"oat01-"+long, `{"OPENAI_API_KEY":null,"tokens":{"access_token":"x"}}`, []string{provider.SecretGitHub}
+	claude, jwt, refresh, github := "sk-ant-"+"oat01-"+long, "eyJ0eXAiOiJKV1QifQ."+long+"."+long, "rt_"+long, []string{provider.SecretGitHub}
+	codex := `{"OPENAI_API_KEY":null,"tokens":{"access_token":"` + jwt + `"}}`
+	claudeFile, codexFile, kimiFile := ".claude/.credentials.json", ".codex/auth.json", ".kimi-code/credentials/kimi.json"
 	type files map[string]string
 	for name, tt := range map[string]struct {
 		env     []string
@@ -674,13 +676,45 @@ func TestASubscriptionIsProvenAndNeverReplaced(t *testing.T) {
 		secrets []string
 		want    string
 	}{
-		"nothing":                      {want: "agent_auth_missing"},
-		"Claude Code":                  {files: files{".claude/.credentials.json": `{"claudeAiOauth": {"accessToken": "` + claude + `"}}`}},
-		"Claude Code, in lines":        {files: files{".claude/.credentials.json": "{\n  \"claudeAiOauth\": {\n    \"accessToken\": \"" + claude + "\"\n  }\n}\n"}},
-		"Claude Code, in env":          {env: []string{"CLAUDE_CODE_OAUTH_TOKEN=" + claude}},
-		"Codex":                        {files: files{".codex/auth.json": codex}},
-		"Kimi Code":                    {files: files{".kimi-code/credentials/kimi.json": `{"access_token":"x"}`}},
-		"Kimi Code, in env":            {env: []string{"KIMI_CODE_ACCESS_TOKEN=x"}},
+		"nothing":                {want: "agent_auth_missing"},
+		"Claude Code":            {files: files{".claude/.credentials.json": `{"claudeAiOauth": {"accessToken": "` + claude + `"}}`}},
+		"Claude Code, in lines":  {files: files{".claude/.credentials.json": "{\n  \"claudeAiOauth\": {\n    \"accessToken\": \"" + claude + "\"\n  }\n}\n"}},
+		"Claude Code, in env":    {env: []string{"CLAUDE_CODE_OAUTH_TOKEN=" + claude}},
+		"Codex":                  {files: files{".codex/auth.json": codex}},
+		"Kimi Code":              {files: files{".kimi-code/credentials/kimi.json": `{"access_token":"` + jwt + `","expires_at":1.5e9,"scope":"a\u0020b"}`}},
+		"Kimi Code, in env":      {env: []string{"KIMI_CODE_ACCESS_TOKEN=" + long}},
+		"Codex, only to refresh": {files: files{codexFile: `{"tokens":{"refresh_token":"` + refresh + `"}}`}},
+		"Codex, in lines":        {files: files{codexFile: "{\r\n\t\"tokens\" : {\n\"id_token\": [],\n\"access_token\": \"" + jwt + "\"}\n}\n"}},
+
+		"broken Codex":                     {files: files{codexFile: codex[:len(codex)-1]}, want: "agent_auth_missing"},
+		"Codex and more":                   {files: files{codexFile: codex + "x"}, want: "agent_auth_missing"},
+		"Codex with a comma too many":      {files: files{codexFile: `{"tokens":{"access_token":"` + jwt + `",}}`}, want: "agent_auth_missing"},
+		"Codex with a bad escape":          {files: files{codexFile: `{"a":"\q","tokens":{"access_token":"` + jwt + `"}}`}, want: "agent_auth_missing"},
+		"Codex with a short token":         {files: files{codexFile: `{"tokens":{"access_token":"x","refresh_token":"rt_x"}}`}, want: "agent_auth_missing"},
+		"a token of Codex elsewhere":       {files: files{codexFile: `{"access_token":"` + jwt + `"}`}, want: "agent_auth_missing"},
+		"a token of Codex in a text":       {files: files{codexFile: `{"note":"\"tokens\":{\"access_token\":\"` + jwt + `\"}"}`}, want: "agent_auth_missing"},
+		"a name that holds a path":         {files: files{codexFile: `{"tokens/access_token":"` + jwt + `"}`}, want: "agent_auth_missing"},
+		"another token in Claude Code":     {files: files{claudeFile: `{"mcpOAuth":{"x":{"accessToken":"y"}}}`}, want: "agent_auth_missing"},
+		"a long other token there":         {files: files{claudeFile: `{"mcpOAuth":{"x":{"accessToken":"` + claude + `"}}}`}, want: "agent_auth_missing"},
+		"Claude Code with a short token":   {files: files{claudeFile: `{"claudeAiOauth":{"accessToken":"sk-ant-` + `oat01-x"}}`}, want: "agent_auth_missing"},
+		"Claude Code with a foreign token": {files: files{claudeFile: `{"claudeAiOauth":{"accessToken":"` + long + `"}}`}, want: "agent_auth_missing"},
+		"Claude Code in env, too short":    {env: []string{"CLAUDE_CODE_OAUTH_TOKEN=sk-ant-" + "oat01-x"}, want: "agent_auth_missing"},
+		"Claude Code in env, two lines":    {env: []string{"CLAUDE_CODE_OAUTH_TOKEN=" + claude + "\nx"}, want: "agent_auth_missing"},
+		"Kimi Code in env, one character":  {env: []string{"KIMI_CODE_ACCESS_TOKEN=x"}, want: "agent_auth_missing"},
+		"Kimi Code, one character":         {files: files{kimiFile: `{"access_token":"x"}`}, want: "agent_auth_missing"},
+		"broken Kimi Code":                 {files: files{kimiFile: `{"access_token":"` + jwt + `"`}, want: "agent_auth_missing"},
+		"a paid key as Kimi Code":          {files: files{kimiFile: `{"access_token":"sk-` + long + `"}`}, want: "raw_api_key"},
+		"a short paid key as Kimi Code":    {files: files{kimiFile: `{"access_token":"sk-x"}`}, want: "raw_api_key"},
+		"a paid key next to Kimi Code":     {files: files{kimiFile: `{"access_token":"` + jwt + `","k":"sk-svcacct-` + long + `"}`}, want: "raw_api_key"},
+		"a paid key as Kimi Code in env":   {env: []string{"KIMI_CODE_ACCESS_TOKEN=sk-" + long}, want: "raw_api_key"},
+		"a short one in env":               {env: []string{"KIMI_CODE_ACCESS_TOKEN=sk-x"}, files: files{codexFile: codex}, want: "raw_api_key"},
+		"a paid key as Codex":              {files: files{codexFile: `{"tokens":{"access_token":"` + jwt + `","id_token":"sk-proj-` + long + `"}}`}, want: "raw_api_key"},
+		"a paid key as Claude Code":        {files: files{codexFile: codex, claudeFile: `{"claudeAiOauth":{"accessToken":"sk-ant-` + `api03-` + long + `"}}`}, want: "raw_api_key"},
+		"a paid key for Kimi":              {env: []string{"KIMI_API_KEY=x"}, files: files{codexFile: codex}, want: "raw_api_key"},
+		"a paid key for Codex":             {env: []string{"CODEX_API_KEY=x"}, files: files{codexFile: codex}, want: "raw_api_key"},
+		"a word that ends like a key":      {env: []string{"NOTE=task-" + long}, files: files{codexFile: codex}},
+		"a directory of Kimi Code":         {files: files{codexFile: codex, ".kimi-code/credentials/mcp/x.json": "{}"}},
+
 		"an empty login":               {env: []string{"CLAUDE_CODE_OAUTH_TOKEN="}, files: files{".claude/.credentials.json": `{"claudeAiOauth":{"accessToken":""}}`, ".codex/auth.json": `{"tokens":null}`}, want: "agent_auth_missing"},
 		"a login that is none":         {env: []string{"CLAUDE_CODE_OAUTH_TOKEN=x"}, want: "agent_auth_missing"},
 		"a login in another value":     {env: []string{"NOTE=x\nCLAUDE_CODE_OAUTH_TOKEN=" + claude}, want: "agent_auth_missing"},
