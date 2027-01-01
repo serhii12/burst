@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"debug/buildinfo"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -531,6 +532,48 @@ func TestASubscriptionEndToEnd(t *testing.T) {
 				if r.Method != "GET" {
 					t.Errorf("burst sent %s %s", r.Method, r.Path)
 				}
+			}
+		})
+	}
+}
+
+// TestEachFormOfALoginStaysInTheSandbox: the log, the output and both kinds of apply have to agree on what a
+// token is.
+func TestEachFormOfALoginStaysInTheSandbox(t *testing.T) {
+	t.Parallel()
+	b64 := base64.RawURLEncoding.EncodeToString
+	signature := strings.Repeat("aB3x", 11)
+	claude, refresh, port := "sk-ant-"+"oat01-"+signature, "rt_"+signature, "boat_tok_"+signature
+	for name, tt := range map[string]struct{ text, mark, rule string }{
+		"a JWT with its type first": {b64([]byte(`{"typ":"JWT","alg":"RS256"}`)) + "." + b64([]byte(`{"sub":"x"}`)) + "." + signature, "[redacted: agent_login]", "agent_login"},
+		"a token in color":          {"\x1b[32m" + refresh + "\x1b[0m", "[redacted: agent_login]", "agent_login"},
+		"a token after a line feed": {`{"out":"a\n` + claude + `\n"}`, "[redacted: anthropic_key]", "anthropic_key"},
+		"the port token in JSON":    {`{"ASCII_TOKEN": "` + port + `"}`, `{"ASCII_TOKEN": "[redacted]"}`, "ascii_token"},
+		"the port token in YAML":    {`ASCII_TOKEN: ` + port, `ASCII_TOKEN: [redacted]`, "ascii_token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, "boat")
+			sim := h.clouds["boat"]
+			sim.AddAgentEnvironment()
+			sim.AgentFiles = map[string]string{"leak": tt.text + "\n"}
+			h.boatOptions(`{"org":"acct-boat",` + logins + `}`)
+			code, out, errs := h.run("run", "--json", "--profile", "boat", "--repo", h.repo, "--size", "s", "--", "bash", "-c", `cat ~/leak; echo fine; cat ~/leak >> a.txt`)
+			ls := h.leases()
+			if len(ls) != 1 || ls[0].Outcome != lease.OutcomePatchRejected || code != 1 {
+				t.Errorf("exit %d\n%s%s", code, out, errs)
+			}
+			log, _ := os.ReadFile(h.store().Path(ls[0].ID, "out.log"))
+			if string(log) != tt.mark+"\nfine\n" || strings.Contains(out+errs, signature) || !strings.Contains(out, "redacted") {
+				t.Errorf("log %q\n%s%s", log, out, errs)
+			}
+			for _, flags := range [][]string{{"apply"}, {"apply", "--force"}} {
+				if code, _, errs := h.run(append(flags, ls[0].ID)...); code != 1 || !strings.Contains(errs, tt.rule) || strings.Contains(errs, signature) {
+					t.Errorf("%v: exit %d %s", flags, code, errs)
+				}
+			}
+			if text, _ := os.ReadFile(filepath.Join(h.repo, "a.txt")); strings.Contains(string(text), signature) {
+				t.Error("the token is in the repo")
 			}
 		})
 	}

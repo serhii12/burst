@@ -1,6 +1,7 @@
 package source
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,19 +103,18 @@ func TestALineGoesWithItsToken(t *testing.T) {
 		}
 	}
 	for in, want := range map[string]string{ // no line is kept for ever
-		long + "\nb\n": long + "\nb\n",
-		long + claude + " " + long + "\nb " + claude + "\nc\n":    "[redacted: anthropic_key]\n[redacted: anthropic_key]\nc\n",
-		long[:longestLine-10] + claude + long + long + "\nb\n":    "[redacted: anthropic_key]\nb\n",
-		long[:longestLine-256-3] + claude + long + long + "\nb\n": "[redacted: anthropic_key]\nb\n",
+		long + "\nb\n": oversized + "\nb\n",
+		"a\n" + long[:70000-len(claude)] + claude + "\nb\n": "a\n" + oversized + "\nb\n",
+		long[:70000]: oversized,
+		long + claude + " " + long + "\nb " + claude + "\nc\n":  oversized + "\n[redacted: anthropic_key]\nc\n",
+		long[:longestLine] + "\nb\n":                            oversized + "\nb\n",
+		long[:longestLine-1] + "\nb\n":                          long[:longestLine-1] + "\nb\n",
+		long[:longestLine-1-len(claude)] + claude + "\n" + long: "[redacted: anthropic_key]\n" + oversized,
 	} {
-		one := relined(in, len(in))
-		for _, size := range []int{100, 4096, longestLine - 1, longestLine, longestLine + 1} {
-			if got := relined(in, size); got != one {
-				t.Errorf("pieces of %d give another text", size)
+		for _, size := range []int{100, 4096, longestLine - 1, longestLine, longestLine + 1, len(in)} {
+			if got := relined(in, size); got != want {
+				t.Errorf("%d bytes in pieces of %d: %d bytes that end with %q", len(in), size, len(got), got[max(0, len(got)-60):])
 			}
-		}
-		if strings.Contains(one, claude[:20]) || !strings.HasSuffix(one, want) {
-			t.Errorf("%d bytes end with %q", len(one), one[max(0, len(one)-60):])
 		}
 	}
 }
@@ -144,5 +144,107 @@ func TestAPatchMayHoldNoLogin(t *testing.T) {
 		if rule, hit, _ := FileHoldsToken(t.Context(), file); hit {
 			t.Errorf("%.20q: %s for a posture without a login", text, rule)
 		}
+	}
+}
+
+// TestAStructuredPortTokenIsHidden: what the log hides, the scan of a patch has to find.
+func TestAStructuredPortTokenIsHidden(t *testing.T) {
+	const token = "boat_tok_synthetic_123456"
+	for in, want := range map[string]string{
+		`{"@": "` + token + `", "b": 1}` + "\n":       `{"@": "[redacted]", "b": 1}` + "\n",
+		`{"@":"` + token + `"}`:                       `{"@":"[redacted]"}`,
+		"+  \"@\"\t:\n+    \"" + token + "\"\n":       "+  \"@\"\t:\n+    \"[redacted]\"\n",
+		"\"@\" :\r\n  \"" + token + "\"\r\n":          "\"@\" :\r\n  \"[redacted]\"\r\n",
+		"{'@': '" + token + "'}":                      "{'@': '[redacted]'}",
+		`{"out":"{\"@\": \"` + token + `\"}"}` + "\n": `{"out":"{\"@\": \"[redacted]"}` + "\n",
+		"env:\n  @: " + token + "\n  B: c\n":          "env:\n  @: [redacted]\n  B: c\n",
+		"@:   \"" + token + "\" # x\n":                "@:   \"[redacted]\" # x\n",
+		"@ : '" + token + "'\n":                       "@ : '[redacted]'\n",
+		"@:" + token:                                  "@:[redacted]",
+		"{@: " + token + ", B: c}":                    "{@: [redacted], B: c}",
+		"\x1b[34;1m\"@\"\x1b[0m\x1b[1;39m:\x1b[0m \x1b[32m\"" + token + "\"\x1b[0m\n": "\x1b[34;1m\"@\"\x1b[0m\x1b[1;39m:\x1b[0m \x1b[32m\"[redacted]\"\x1b[0m\n",
+		"@=\x1b[32m" + token + "\x1b[0m\n":                                            "@=[redacted]\n",
+		"@@: " + token + "\n":                                                         "@@: [redacted]\n",
+
+		"@ is unset\n": "", "the @, which": "", "unset @; ls\n": "", "@:\nB: c\n": "", "@:\n": "", "\"@\", \"B\"": "", "@\\n: x": "", "@?: string": "",
+		"a @": "", "`@`: opens the ports": "", "@_FILE: x": "", "\"@\"": "", "@::x": "", "\x1b[1m@\x1b[0m is unset": "", "@\x1b": "",
+	} {
+		clean := want == ""
+		if clean {
+			want = in
+		}
+		in, want = strings.ReplaceAll(in, "@", portName), strings.ReplaceAll(want, "@", portName) // burst has to export this file
+		for size := 1; size <= len(in); size++ {
+			var r Redactor
+			var out strings.Builder
+			for rest := in; rest != ""; {
+				n := min(size, len(rest))
+				out.Write(r.Push([]byte(rest[:n])))
+				rest = rest[n:]
+			}
+			if out.Write(r.Flush()); out.String() != want {
+				t.Fatalf("%q in pieces of %d: %q, want %q", in, size, out.String(), want)
+			}
+			if !clean && r.Untouched() {
+				t.Errorf("%q: untouched", in)
+			}
+		}
+		file := filepath.Join(t.TempDir(), "p.patch")
+		os.WriteFile(file, []byte(strings.Repeat("x", windowSize-20)+" "+in), 0o600) // across the end of a window
+		_, text := HoldsToken(in, nil)
+		_, strict, err := FileHoldsPortToken(t.Context(), file)
+		_, proxy, err2 := FileHoldsToken(t.Context(), file)
+		_, login, err3 := FileHoldsLogin(t.Context(), file)
+		if text == clean || strict == clean || proxy == clean || login == clean || err != nil || err2 != nil || err3 != nil {
+			t.Errorf("%q: found %v %v %v %v, want %v", in, text, strict, proxy, login, !clean)
+		}
+	}
+	if _, hit := HoldsToken(portName+": the token that opens the ports", nil); hit {
+		t.Error("a sentence is no value")
+	}
+}
+
+func jwt(header string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(header)) + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"synthetic"}`)) + "." + strings.Repeat("aB3x", 11)
+}
+
+// TestALogAndAPatchAgree: both find the same tokens, whatever stands right before one.
+func TestALogAndAPatchAgree(t *testing.T) {
+	claude, refresh := "sk-ant-"+"oat01-"+strings.Repeat("aB3x", 6), "rt_"+strings.Repeat("aB3x", 12)
+	for text, want := range map[string]string{
+		jwt(`{"typ":"JWT","alg":"RS256"}`): "agent_login", jwt(`{"alg":"RS256","typ":"JWT"}`): "agent_login", jwt(`{"kid":"k","alg":"RS256"}`): "agent_login",
+		jwt("{\n \"typ\": \"JWT\"}"): "agent_login", jwt(`{ "typ":"JWT"}`): "agent_login", `{"t":"` + jwt(`{"typ":"JWT"}`) + `"}`: "agent_login",
+		jwt(`{"kid":"` + strings.Repeat("k", 600) + `","alg":"RS256"}`): "agent_login", "x" + jwt(`{"typ":"JWT"}`): "agent_login",
+		strings.Replace(jwt(`{"typ":"JWT"}`), ".", "."+strings.Repeat("aB3x", 1000), 1): "agent_login",
+		jwt(`{"kid":"k"}`): "", jwt(`{"typ":"JWT"`): "", jwt(`["alg"]`): "", jwt(`{"x":"alg"}`): "",
+		strings.TrimRight(jwt(`{"typ":"JWT"}`), "aB3x"): "", "eyJ.eyJ.eyJ key.new.eyes": "",
+
+		"\x1b[32m" + refresh + "\x1b[0m": "agent_login", "\x1b[38;2;255;200;100;48;2;1;2;3m" + refresh: "agent_login", "\x1b(B" + refresh: "agent_login",
+		`{"o":"\u001b[1;32m` + refresh + `"}`: "agent_login", `\x1b[32m` + refresh: "agent_login", `\033[32m` + refresh: "agent_login", `\e[32m` + refresh: "agent_login",
+		`{"o":"a\n` + refresh + `"}`: "agent_login", `a\r\n` + refresh: "agent_login", `a\t` + refresh: "agent_login", `a\"` + refresh: "agent_login", `a\u003d` + refresh: "agent_login",
+		"t%3D" + refresh: "agent_login", "start_" + refresh[3:]: "", "a[32m" + refresh: "", "start" + refresh: "", "u003d" + refresh: "",
+		`{"o":"a\n` + claude + `\n"}`: "anthropic_key", "\x1b[32m" + claude + "\x1b[0m": "anthropic_key", "x" + claude: "anthropic_key",
+	} {
+		marked := text + "\n"
+		if want != "" {
+			marked = "[redacted: " + want + "]\n"
+		}
+		for _, size := range []int{1, 7, len(text) + 1} {
+			if got := relined(text+"\n", size); got != marked {
+				t.Errorf("the log of %.60q in pieces of %d: %.60q", text, size, got)
+			}
+		}
+		for _, pad := range []int{0, windowSize - 30, windowSize, windowSize + 30} {
+			file := filepath.Join(t.TempDir(), "p.patch")
+			os.WriteFile(file, []byte(strings.Repeat("\n", pad)+"+"+text+"\n"), 0o600)
+			if rule, _, err := FileHoldsLogin(t.Context(), file); rule != want || err != nil {
+				t.Errorf("the patch with %.60q after %d bytes: %q %v", text, pad, rule, err)
+			}
+		}
+	}
+	file := filepath.Join(t.TempDir(), "p.patch") // the postures without a login know the same words
+	os.WriteFile(file, []byte(`+{"o":"a\n`+claude+`"}`+"\n"), 0o600)
+	if rule, _, err := FileHoldsToken(t.Context(), file); rule != "anthropic_key" || err != nil {
+		t.Errorf("%q %v", rule, err)
 	}
 }

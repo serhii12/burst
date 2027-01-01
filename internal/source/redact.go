@@ -8,7 +8,8 @@ import (
 )
 
 const (
-	portToken     = "ASCII_TOKEN="
+	portName      = "ASCII_TOKEN"
+	portToken     = portName + "="
 	portTokenRule = "ascii_token"
 	redacted      = "[redacted]"
 )
@@ -17,6 +18,7 @@ type redactState uint8
 
 const (
 	inText redactState = iota
+	afterName
 	beforeValue
 	inValue
 )
@@ -24,10 +26,11 @@ const (
 // Redactor works on a stream: however the text is cut into pieces, the same bytes come out.
 type Redactor struct {
 	state   redactState
+	lead    lead
 	quote   byte
 	escaped bool
 	ansi    uint8 // 1 after ESC, 2 inside CSI parameters (so ';' stays inside the sequence)
-	named   int   // how much of the name the value ends with
+	named   int   // how much of the name and its "=" the value ends with
 	seen    bool
 	held    []byte // a tail that may be the start of the name
 }
@@ -42,15 +45,15 @@ func (r *Redactor) Push(b []byte) []byte {
 			out, in = append(out, said...), in[used:]
 			continue
 		}
-		at := bytes.Index(in, []byte(portToken))
+		at := bytes.Index(in, []byte(portName))
 		if at < 0 {
 			cut := len(in) - begun(in)
 			r.held = slices.Clone(in[cut:])
 			return append(out, in[:cut]...)
 		}
-		at += len(portToken)
+		at += len(portName)
 		out, in = append(out, in[:at]...), in[at:]
-		r.state, r.quote, r.escaped, r.ansi, r.named, r.seen = beforeValue, 0, false, 0, 0, true
+		r.state, r.lead = afterName, lead{}
 	}
 	return out
 }
@@ -63,10 +66,82 @@ func (r *Redactor) Flush() []byte {
 }
 
 // Untouched reports that all input came out as it went in, and that no name is half done.
-func (r *Redactor) Untouched() bool { return !r.seen && len(r.held) == 0 }
+func (r *Redactor) Untouched() bool { return !r.seen && r.state == inText && len(r.held) == 0 }
+
+type leadStep uint8
+
+const (
+	leadGoes leadStep = iota
+	leadValue
+	leadNone
+)
+
+// lead reads what stands between the name and its value: "=", or a colon as in JSON and YAML.
+type lead struct {
+	quoted  bool
+	colon   bool
+	equals  bool
+	slashed bool // after the backslash of an escaped quote
+	moved   bool
+	newline bool
+	ansi    uint8
+}
+
+func (l *lead) next(c byte) leadStep {
+	switch {
+	case l.equals:
+		return leadValue
+	case l.ansi == 1 && c == '[':
+		l.ansi = 2
+		return leadGoes
+	case l.ansi == 2 && c >= 0x20 && c <= 0x3f:
+		return leadGoes
+	case l.ansi == 2 && c >= 0x40 && c <= 0x7e:
+		l.ansi = 0
+		return leadGoes
+	case l.ansi != 0:
+		return leadNone
+	case l.slashed && c != '\\' && c != '"' && c != '\'':
+		return leadNone
+	case c == '=' && !l.moved:
+		l.equals = true
+		return leadGoes
+	}
+	fresh := l.newline
+	l.moved, l.newline = true, c == '\n'
+	switch {
+	case c == 0x1b:
+		l.ansi = 1
+	case fresh && (c == '+' || c == '-'): // the line of a diff
+	case c == ' ' || c == '\t' || l.quoted && (c == '\n' || c == '\r'): // YAML has no value on the next line, but JSON can
+	case l.colon && (c == '\n' || c == '\r' || c == ':'):
+		return leadNone
+	case l.colon:
+		return leadValue
+	case c == ':':
+		l.colon = true
+	case c == '\\' && !l.quoted:
+		l.slashed = true
+	case (c == '"' || c == '\'') && !l.quoted:
+		l.quoted, l.slashed = true, false
+	default:
+		return leadNone
+	}
+	return leadGoes
+}
 
 // step returns what to write for c, and 0 if c belongs to the next state.
 func (r *Redactor) step(c byte) (said string, used int) {
+	if r.state == afterName {
+		switch r.lead.next(c) {
+		case leadGoes:
+			return string(c), 1
+		case leadNone:
+			r.state = inText
+			return "", 0
+		}
+		r.state, r.quote, r.escaped, r.ansi, r.named, r.seen = beforeValue, 0, false, 0, 0, true
+	}
 	if r.state == inValue && r.quote == 0 && r.ansi != 0 {
 		switch {
 		case r.ansi == 1 && c == '[':
@@ -121,7 +196,7 @@ func (r *Redactor) track(c byte) {
 	case r.named == len(portToken) && (c == '$' || c == '\\'):
 	case r.named < len(portToken) && c == portToken[r.named]:
 		r.named++
-	case c == portToken[0]:
+	case c == portName[0]:
 		r.named = 1
 	default:
 		r.named = 0
@@ -129,8 +204,8 @@ func (r *Redactor) track(c byte) {
 }
 
 func begun(text []byte) int {
-	for n := min(len(text), len(portToken)-1); n > 0; n-- {
-		if bytes.HasSuffix(text, []byte(portToken[:n])) {
+	for n := min(len(text), len(portName)-1); n > 0; n-- {
+		if bytes.HasSuffix(text, []byte(portName[:n])) {
 			return n
 		}
 	}
@@ -143,60 +218,104 @@ func quoteByte(c byte) bool { return c == '"' || c == '\'' || c == '`' }
 
 const longestLine = 64 << 10
 
-// LineRedactor replaces each line that holds a token. Like Redactor, it gives the same bytes however the
-// text is cut, so it cuts a longer line only at fixed places.
+const oversized = "[redacted: oversized line]"
+
+// LineRedactor replaces each line that holds a token, and each line that is too long to be searched as a
+// whole. Like Redactor, it gives the same bytes however the text is cut.
 type LineRedactor struct {
 	scan *scanner
 	held []byte
-	hit  bool // the rest of this line goes too
+	over bool // the line was too long, and its rest goes too
 }
 
 func (r *LineRedactor) Push(b []byte) []byte {
 	var out []byte
 	for len(b) > 0 {
-		n, ends := min(len(b), longestLine-len(r.held)), false
-		if i := bytes.IndexByte(b[:n], '\n'); i >= 0 {
+		n, ends := len(b), false
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
 			n, ends = i+1, true
 		}
-		r.held, b = append(r.held, b[:n]...), b[n:]
-		if ends || len(r.held) == longestLine {
-			out = append(out, r.judge(ends)...)
+		piece := b[:n]
+		b = b[n:]
+		if !r.over && (len(r.held)+n > longestLine || !ends && len(r.held)+n == longestLine) {
+			r.held, r.over = r.held[:0], true
+			out = append(out, oversized...)
+		}
+		if !r.over {
+			r.held = append(r.held, piece...)
+		}
+		switch {
+		case ends && r.over:
+			r.over = false
+			out = append(out, '\n')
+		case ends:
+			out = append(out, r.judge()...)
 		}
 	}
 	return out
 }
 
-func (r *LineRedactor) Flush() []byte { return r.judge(true) }
+func (r *LineRedactor) Flush() []byte {
+	r.over = false
+	return r.judge()
+}
 
-func (r *LineRedactor) judge(ends bool) []byte {
+func (r *LineRedactor) judge() []byte {
 	if r.scan == nil {
 		r.scan = loginScanner()
-		r.scan.loose = true
 	}
-	line, was := r.held, r.hit
-	r.scan.window(line, len(line), '\n', true)
-	r.hit = was || len(r.scan.hits) > 0
-	keep := 0
-	if !ends {
-		keep = minOverlap // the start of a token may be there
+	line := r.held
+	r.held = r.held[:0]
+	r.scan.window(line, 0, len(line), true)
+	if len(r.scan.hits) == 0 {
+		return slices.Clone(line)
 	}
-	out := slices.Clone(line[:len(line)-keep])
-	if r.hit {
-		out = nil
-		if !was {
-			out = fmt.Appendf(nil, "[redacted: %s]", r.scan.hits[0].id)
-		}
-		if bytes.HasSuffix(line, []byte{'\n'}) {
-			out = append(out, '\n')
-		}
+	out := fmt.Appendf(nil, "[redacted: %s]", r.scan.hits[0].id)
+	if bytes.HasSuffix(line, []byte{'\n'}) {
+		out = append(out, '\n')
 	}
-	r.held = append(r.held[:0], line[len(line)-keep:]...)
-	r.hit = r.hit && !ends
 	return out
 }
 
 // A reference such as $ASCII_TOKEN, or code that only builds the text, gives no token away.
 func assigned(rest []byte) bool {
+	var l lead
+	for i, c := range rest {
+		switch l.next(c) {
+		case leadNone:
+			return false
+		case leadValue:
+			rest = uncolored(rest[i:])
+			if l.colon {
+				rest = bytes.TrimLeft(rest, `\`)
+			}
+			return !(l.colon && prose(rest)) && given(rest)
+		}
+		if i >= minOverlap/2 { // the value is too far away to be seen
+			return l.colon
+		}
+	}
+	return false
+}
+
+func uncolored(text []byte) []byte {
+	for bytes.HasPrefix(text, []byte("\x1b[")) {
+		n := bytes.IndexFunc(text[2:], func(c rune) bool { return c >= 0x40 })
+		if n < 0 {
+			return nil
+		}
+		text = text[n+3:]
+	}
+	return text
+}
+
+// A sentence can go on after "ASCII_TOKEN:", but a token is one word and more than letters.
+func prose(rest []byte) bool {
+	n := bytes.IndexFunc(rest, func(c rune) bool { return (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') })
+	return n > 0 && n+1 < len(rest) && rest[n] == ' ' && (wordByte(rest[n+1]) || rest[n+1] == '`')
+}
+
+func given(rest []byte) bool {
 	if len(rest) > 1 && (rest[0] == '\\' || rest[0] == '$') && quoteByte(rest[1]) {
 		rest = rest[1:]
 	}
