@@ -367,7 +367,7 @@ func (m *execMachine) refused(f *provider.Fault) {
 const execSupervisor = `exec 3>&2 2>/dev/null
 export -n SHELLOPTS BASHOPTS
 set -m || exit 125
-/bin/sh -c "$1" </dev/null 2>&3 3>&- & p=$!
+/bin/sh -c -- "$1" </dev/null 2>&3 3>&- & p=$!
 exec 3>&-
 ( set +m; sleep "$2"; t=$?; trap '' TERM; kill -KILL -- "-$p" || exit 0; [ "$t" -eq 0 ] || exit 125; exit 124 ) </dev/null >/dev/null 2>&1 & w=$!
 set +m
