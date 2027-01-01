@@ -43,12 +43,12 @@ Boat and boxd passed live tests on real accounts on 2026-12-31. The other provid
 
 ## Quick start
 
-You need macOS or Linux, Git 2.40 or newer, and Go 1.27 or newer.
+You need macOS or Linux (`arm64` or `amd64`) and Git 2.40 or newer.
 
-1. Build and install `burst`. Go puts it in `~/go/bin` by default. Add that directory to your `PATH`.
+1. Install `burst` into `~/.local/bin`. The script checks `SHA256SUMS` and never calls `sudo`.
 
    ```bash
-   go install github.com/serhii12/burst/cmd/burst@latest
+   curl -fsSL https://raw.githubusercontent.com/serhii12/burst/main/install.sh | sh
    ```
 
 2. Try the demo. It costs $0 and needs no account, key or network. It simulates the sandbox and runs the real secret scan and patch review.
@@ -75,20 +75,18 @@ You need macOS or Linux, Git 2.40 or newer, and Go 1.27 or newer.
    burst run -- pnpm test
    ```
 
-### Install a release without Go
+### Pin a version or build from source
 
-No release is published yet. Until `v0.1.0` is on the [releases page](https://github.com/serhii12/burst/releases), `install.sh` stops with `no release is published yet` and installs nothing.
-
-After that, the script installs a binary for `arm64` or `amd64` in `~/.local/bin`. It checks the download and never calls `sudo`.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/serhii12/burst/main/install.sh | sh
-```
-
-To install one version, set `BURST_VERSION` to its release tag:
+To install one release from the [releases page](https://github.com/serhii12/burst/releases), set `BURST_VERSION`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/serhii12/burst/main/install.sh | BURST_VERSION=v1.2.3 sh
+```
+
+To build `burst` from source, install Go 1.27 or newer and run this command:
+
+```bash
+go install github.com/serhii12/burst/cmd/burst@latest
 ```
 
 ## Providers

@@ -2,7 +2,7 @@
 
 These tables show what `burst` can do, what it cannot do and how each part was tested. A live test uses a real account and costs money. A simulator is a local copy of a provider API.
 
-Nothing is published yet (2026-12-31). There is no GitHub release, and npm and PyPI do not have the SDK packages. The release workflow has not run.
+Release `v0.1.0` is live on [GitHub Releases](https://github.com/serhii12/burst/releases/tag/v0.1.0) with signed macOS and Linux binaries. The TypeScript and Python SDK packages are not on npm or PyPI yet.
 
 ## Verified live on real clouds
 

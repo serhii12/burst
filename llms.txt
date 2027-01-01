@@ -18,7 +18,13 @@ If you are a coding agent, read these in order:
 
 ## Install
 
-No release is published yet, so `install.sh` and `burst upgrade` have nothing to download. Build it with Go 1.27 or newer:
+Install the signed release binary on macOS or Linux without Go:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/serhii12/burst/main/install.sh | sh
+```
+
+Or build from source with Go 1.27 or newer:
 
 ```sh
 go install github.com/serhii12/burst/cmd/burst@latest
