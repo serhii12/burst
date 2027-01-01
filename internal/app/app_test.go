@@ -371,6 +371,13 @@ func TestAnUnprovenIsolationNeverRunsAJob(t *testing.T) {
 		"boat enforces nothing": {"boat", `{"org":"acct-boat","deny_egress":true}`, "network_not_enforced", func(view map[string]any) { object(t, view, "network")["status"] = "none" }},
 		"boat is open":          {"boat", `{"org":"acct-boat","egress":["a.com"]}`, "network_mismatch", func(view map[string]any) { object(t, view, "network")["mode"] = "open" }},
 		"boat lets others in":   {"boat", `{"org":"acct-boat","inbound":"boat-only"}`, "network_mismatch", func(view map[string]any) { object(t, view, "network")["inboundAllow"] = []string{"x"} }},
+		"a fork with logins":    {"boat", forks, "holds_creator_logins", func(view map[string]any) { view["holdsCreatorLogins"] = view["id"] != providertest.Template }},
+		"a fork with variables": {"boat", forks, "inherited_variables", func(view map[string]any) { view["variables"] = []string{"TEMPLATE_VAR"} }},
+		"a fork with rules": {"boat", forks, "network_inherited", func(view map[string]any) {
+			if view["id"] != providertest.Template {
+				object(t, view, "network")["mode"] = "deny"
+			}
+		}},
 		"instabox has a vault":  {"instabox", `{"template_id":"agent-browser","restricted":true}`, "vault_attached", func(view map[string]any) { view["vault"] = true }},
 		"a vault, open network": {"instabox", `{"template_id":"agent-browser"}`, "vault_attached", func(view map[string]any) { view["vault"] = true }},
 		"instabox is open":      {"instabox", `{"template_id":"agent-browser","restricted":true}`, "network_mismatch", func(view map[string]any) { view["networkPolicy"] = map[string]any{"outbound": "open"} }},
@@ -383,18 +390,153 @@ func TestAnUnprovenIsolationNeverRunsAJob(t *testing.T) {
 			})
 			sim := h.clouds[tt.cloud]
 			sim.Drift = tt.drift
+			var left []string
+			if tt.options == forks {
+				left = h.template()
+			}
 			if tt.cloud == "boat" {
 				sim.Tier = "500" // the plan that has network rules
 			}
 			code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "echo", "ran")
 			commands, creates := len(sim.Requests("POST", "/commands"))+len(sim.Requests("POST", "/exec")), 0
 			for _, r := range sim.Requests("POST", "") {
-				if strings.HasSuffix(r.Path, "/sandboxes") || strings.HasSuffix(r.Path, "/machines") {
+				if strings.HasSuffix(r.Path, "/sandboxes") || strings.HasSuffix(r.Path, "/fork") || strings.HasSuffix(r.Path, "/machines") {
 					creates++
 				}
 			}
-			if code != 2 || strings.Contains(out, "ran") || !strings.Contains(errs, tt.code) || commands != 0 || creates != 1 || len(sim.Requests("DELETE", "")) != 1 || len(sim.Alive()) != 0 {
+			if code != 2 || strings.Contains(out, "ran") || !strings.Contains(errs, tt.code) || commands != 0 || creates != 1 || len(sim.Requests("DELETE", "")) != 1 || !slices.Equal(sim.Alive(), left) {
 				t.Errorf("exit %d out %q, %d creates, %d commands, alive %v\n%s", code, out, creates, commands, sim.Alive(), errs)
+			}
+		})
+	}
+}
+
+const forks = `{"org":"acct-boat","fork_of":"` + providertest.Template + `"}`
+
+// template lets the boat profile fork a golden template, and returns what has to be left at the end.
+func (h *host) template() []string {
+	h.t.Helper()
+	h.clouds["boat"].AddTemplate()
+	h.edit(func(c map[string]any) {
+		object(h.t, c, "profiles", "boat")["options"] = json.RawMessage(forks)
+		object(h.t, c, "accounts", "boat-main")["protected_ids"] = []string{providertest.Template}
+	})
+	return []string{providertest.Template}
+}
+
+func TestAGoldenTemplateEndToEnd(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "boat")
+	sim, left := h.clouds["boat"], h.template()
+	sim.BootPolls, sim.WipePolls, sim.DeletePolls = 1, 2, 1
+	if code, out, errs := h.run("doctor"); !strings.Contains(out, "the template has variables, which no fork gets") {
+		t.Errorf("doctor: %d\n%s%s", code, out, errs)
+	}
+	code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "bash", "-c", "env; echo two >> a.txt")
+	if code != 0 || strings.Contains(out, "ASCII_TOKEN") || strings.Contains(out, providertest.AsciiToken) || !strings.Contains(out, "BURST=1") || !slices.Equal(sim.Alive(), left) {
+		t.Fatalf("exit %d alive %v\n%s%s", code, sim.Alive(), out, errs)
+	}
+	if code, _, errs = h.run("apply", h.leases()[0].ID); code != 0 {
+		t.Errorf("apply: %d %s", code, errs)
+	}
+	if code, _, errs = h.run("reap"); code != 0 {
+		t.Errorf("reap: %d %s", code, errs)
+	}
+	for _, r := range sim.Requests("", providertest.Template) {
+		if r.Method+" "+r.Path != "GET /api/v1/sandboxes/"+providertest.Template && r.Method+" "+r.Path != "POST /api/v1/sandboxes/"+providertest.Template+"/fork" {
+			t.Errorf("burst sent %s %s", r.Method, r.Path)
+		}
+	}
+	if n := len(sim.Requests("POST", "/fork")); n != 1 {
+		t.Errorf("%d forks", n)
+	}
+}
+
+func TestABadTemplateMakesNoSandbox(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		change func(h *host)
+		code   int
+		why    string
+		asks   bool // whether a request may leave
+	}{
+		"not protected": {func(h *host) {
+			h.edit(func(c map[string]any) { delete(object(t, c, "accounts", "boat-main"), "protected_ids") })
+		}, 4, "protected_ids", false},
+		"a path": {func(h *host) {
+			h.edit(func(c map[string]any) {
+				object(t, c, "profiles", "boat")["options"] = map[string]any{"fork_of": "../limits"}
+				object(t, c, "accounts", "boat-main")["protected_ids"] = []string{"../limits"}
+			})
+		}, 4, "no sandbox ID", false},
+		"snapshots off": {func(h *host) {
+			h.clouds["boat"].Drift = func(view map[string]any) { view["snapshots"] = false }
+		}, 2, "template_snapshots_off", true},
+		"missing": {func(h *host) {
+			h.clouds["boat"].Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+				gone := strings.Contains(r.URL.Path, providertest.Template)
+				if gone {
+					providertest.WriteJSON(w, 404, providertest.BoatError(404, "not_found"))
+				}
+				return gone
+			}
+		}, 2, "template_gone", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, "boat")
+			h.template()
+			tt.change(h)
+			code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "echo", "ran")
+			sim := h.clouds["boat"]
+			if code != tt.code || !strings.Contains(errs, tt.why) || len(sim.Requests("POST", "")) != 0 || len(sim.Requests("", "")) > 0 != tt.asks {
+				t.Errorf("exit %d, want %d, %d requests\n%s%s", code, tt.code, len(sim.Requests("", "")), out, errs)
+			}
+		})
+	}
+}
+
+// TestReapDeletesForksAndNeverTheirTemplate: the template even carries the valid labels of a lease.
+func TestReapDeletesForksAndNeverTheirTemplate(t *testing.T) {
+	t.Parallel()
+	for _, stateless := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stateless=%v", stateless), func(t *testing.T) {
+			t.Parallel()
+			h := newHost(t, "boat")
+			sim, left := h.clouds["boat"], h.template()
+			rd, err := (&app{Env: Env{getenv: func(string) string { return h.home }, build: h.build}, config: h.path("config.json")}).start(t.Context(), provider.SizeSmall, runsJobs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, ring, _, _ := rd.c.loadSecrets()
+			sign := func() provider.Owner {
+				o, err := ring.Sign(provider.Owner{Provider: "boat", AccountID: "acct-boat", Pool: rd.c.Pool, Lease: provider.NewLeaseID(), Expires: time.Now().Add(-time.Hour)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return o
+			}
+			for _, state := range []string{"", "archived"} { // one still runs, and one was stopped by its TTL
+				obs, err := rd.names[0].Provider.Create(t.Context(), provider.Spec{Owner: sign(), Attempt: 1, Size: provider.SizeSmall, TTL: time.Minute})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sim.SetState(obs.Ref.ID, state)
+			}
+			args := []string{"reap", "--json"}
+			if stateless {
+				h.edit(func(c map[string]any) { c["profiles"], c["order"] = map[string]any{}, []string{} })
+				args = append(args, "--stateless")
+			}
+			if code, out, errs := h.run(args...); code != 0 || !slices.Equal(sim.Alive(), left) || len(sim.Requests("DELETE", "")) != 2 {
+				t.Errorf("exit %d alive %v\n%s%s", code, sim.Alive(), out, errs)
+			}
+			sim.Relabel(providertest.Template, sign().Labels())
+			if code, out, _ := h.run(args...); code == 0 || !strings.Contains(out, `"action":"alert","reason":"unverified","id":"`+providertest.Template+`"`) {
+				t.Errorf("no alert: exit %d\n%s", code, out)
+			}
+			if !slices.Equal(sim.Alive(), left) || len(sim.Requests("DELETE", providertest.Template)) != 0 {
+				t.Errorf("the template is gone: %v", sim.Alive())
 			}
 		})
 	}
@@ -1663,6 +1805,7 @@ func TestConfigIsStrict(t *testing.T) {
 		return c
 	}
 	account := func(c map[string]any, name string) map[string]any { return object(t, c, "accounts", name) }
+	boat := func(c map[string]any) map[string]any { return object(t, c, "profiles", "boat") }
 	tests := map[string]func(map[string]any){
 		"unknown field":      func(c map[string]any) { c["colour"] = 1 },
 		"unknown nested":     func(c map[string]any) { account(c, "ibx-main")["max_lives"] = 1 },
@@ -1686,8 +1829,19 @@ func TestConfigIsStrict(t *testing.T) {
 		"no protected ID":      func(c map[string]any) { account(c, "boat-main")["protected_ids"] = []string{""} },
 		"a list as one ID":     func(c map[string]any) { account(c, "boat-main")["protected_ids"] = []string{"bx_a bx_b"} },
 		"a protected ID twice": func(c map[string]any) { account(c, "boat-main")["protected_ids"] = []string{"bx_a", "bx_a"} },
-		"too large a report":   func(c map[string]any) { object(t, c, "defaults")["max_report"] = 256<<20 + 1 },
-		"relative dir":         func(c map[string]any) { c["patch_dir"] = "x" },
+		"an open template":     func(c map[string]any) { boat(c)["options"] = map[string]any{"fork_of": "bx_abcdef23"} },
+		"another one is protected": func(c map[string]any) {
+			boat(c)["options"] = map[string]any{"fork_of": "bx_abcdef23"}
+			account(c, "boat-main")["protected_ids"] = []string{"bx_abcdef24"}
+		},
+		"protected in another account": func(c map[string]any) {
+			boat(c)["options"] = map[string]any{"fork_of": "bx_abcdef23"}
+			account(c, "ibx-main")["protected_ids"] = []string{"bx_abcdef23"}
+		},
+		"an open template in other case": func(c map[string]any) { boat(c)["options"] = map[string]any{"Fork_Of": "bx_abcdef23"} },
+		"fork_of is a number":            func(c map[string]any) { boat(c)["options"] = map[string]any{"fork_of": 7} },
+		"too large a report":             func(c map[string]any) { object(t, c, "defaults")["max_report"] = 256<<20 + 1 },
+		"relative dir":                   func(c map[string]any) { c["patch_dir"] = "x" },
 	}
 	dir := filepath.Join(t.TempDir(), "burst")
 	os.Mkdir(dir, 0o700)
@@ -1738,6 +1892,11 @@ func TestConfigIsStrict(t *testing.T) {
 		raw, _ := json.Marshal(c)
 		if write(raw) == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+	for _, opts := range []string{`{"fork_of":"bx_abcdef23","from":"x"}`, `{"fork_of":"bx_abcdef23/../x"}`, `{"fork_of":"bx_abcdef23","Fork_Of":"bx_abcdef24"}`, `{"deny_egress":true,"deny_egress":false}`} {
+		if _, _, err := buildProvider(part{account: provider.AccountKey{Provider: "boat", AccountID: "x"}, options: []byte(opts)}); err == nil {
+			t.Errorf("boat took %s", opts)
 		}
 	}
 	for name, opts := range map[string]string{"instabox": `{"template_id":"agent-browser","region":"eu"}`, "boat": `{"noEnv":false}`, "heaven": `{"env":{}}`, "agent37": `{"type":"vm","region":"eu","env":{}}`, "aws": `{}`} {

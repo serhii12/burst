@@ -208,8 +208,15 @@ func (c config) check(u use) error {
 	used := map[string]bool{}
 	seen := map[provider.AccountKey]string{}
 	for name, p := range c.Profiles {
-		_, ok := c.Accounts[p.Account]
+		a, ok := c.Accounts[p.Account]
 		want(ok, "profile %s: account %q doesn't exist", name, p.Account)
+		var template struct {
+			ForkOf string `json:"fork_of"`
+		}
+		if len(p.Options) > 0 {
+			want(json.Unmarshal(p.Options, &template) == nil, "profile %s: options are not valid", name)
+		}
+		want(template.ForkOf == "" || slices.Contains(a.ProtectedIDs, template.ForkOf), "profile %s: fork_of needs its template %q in protected_ids of account %q, so that nothing deletes it", name, template.ForkOf, p.Account)
 		used[p.Account] = true
 		want(p.MaxLive >= 0 && p.MaxSourceBytes >= 0, "profile %s: a limit is negative", name)
 		want(slices.Contains(c.Order, name), "profile %s is missing in order", name)
