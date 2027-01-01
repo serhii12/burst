@@ -546,6 +546,8 @@ func TestEachFormOfALoginStaysInTheSandbox(t *testing.T) {
 	claude, refresh, port := "sk-ant-"+"oat01-"+signature, "rt_"+signature, "boat_tok_"+signature
 	for name, tt := range map[string]struct{ text, mark, rule string }{
 		"a JWT with its type first": {b64([]byte(`{"typ":"JWT","alg":"RS256"}`)) + "." + b64([]byte(`{"sub":"x"}`)) + "." + signature, "[redacted: agent_login]", "agent_login"},
+		"a JWT with a key of 2 KiB": {b64([]byte(`{"kid":"`+strings.Repeat("k", 2100)+`","alg":"RS256"}`)) + "." + b64([]byte(`{"sub":"x"}`)) + "." + signature, "[redacted: agent_login]", "agent_login"},
+		"a JWT with its chain":      {b64([]byte(`{"x5c":["`+strings.Repeat("k", 8<<10)+`"],"typ":"JWT"}`)) + "." + b64([]byte(`{"sub":"x"}`)) + "." + signature, "[redacted: agent_login]", "agent_login"},
 		"a token in color":          {"\x1b[32m" + refresh + "\x1b[0m", "[redacted: agent_login]", "agent_login"},
 		"a token after a line feed": {`{"out":"a\n` + claude + `\n"}`, "[redacted: anthropic_key]", "anthropic_key"},
 		"the port token in JSON":    {`{"ASCII_TOKEN": "` + port + `"}`, `{"ASCII_TOKEN": "[redacted]"}`, "ascii_token"},

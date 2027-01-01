@@ -214,7 +214,8 @@ func TestALogAndAPatchAgree(t *testing.T) {
 	for text, want := range map[string]string{
 		jwt(`{"typ":"JWT","alg":"RS256"}`): "agent_login", jwt(`{"alg":"RS256","typ":"JWT"}`): "agent_login", jwt(`{"kid":"k","alg":"RS256"}`): "agent_login",
 		jwt("{\n \"typ\": \"JWT\"}"): "agent_login", jwt(`{ "typ":"JWT"}`): "agent_login", `{"t":"` + jwt(`{"typ":"JWT"}`) + `"}`: "agent_login",
-		jwt(`{"kid":"` + strings.Repeat("k", 600) + `","alg":"RS256"}`): "agent_login", "x" + jwt(`{"typ":"JWT"}`): "agent_login",
+		jwt(`{"kid":"` + strings.Repeat("k", 600) + `","alg":"RS256"}`): "agent_login", jwt(`{"kid":"` + strings.Repeat("k", 2100) + `","alg":"RS256"}`): "agent_login",
+		jwt(`{"x5c":["` + strings.Repeat("k", 8<<10) + `"],"typ":"JWT"}`): "agent_login", "x" + jwt(`{"jwk":{"n":"`+strings.Repeat(`}{\\\"`, 5<<10)+`"},"typ":"JWT"}`): "agent_login", "x" + jwt(`{"typ":"JWT"}`): "agent_login",
 		strings.Replace(jwt(`{"typ":"JWT"}`), ".", "."+strings.Repeat("aB3x", 1000), 1): "agent_login",
 		jwt(`{"kid":"k"}`): "", jwt(`{"typ":"JWT"`): "", jwt(`["alg"]`): "", jwt(`{"x":"alg"}`): "",
 		strings.TrimRight(jwt(`{"typ":"JWT"}`), "aB3x"): "", "eyJ.eyJ.eyJ key.new.eyes": "",
@@ -246,5 +247,26 @@ func TestALogAndAPatchAgree(t *testing.T) {
 	os.WriteFile(file, []byte(`+{"o":"a\n`+claude+`"}`+"\n"), 0o600)
 	if rule, _, err := FileHoldsToken(t.Context(), file); rule != "anthropic_key" || err != nil {
 		t.Errorf("%q %v", rule, err)
+	}
+}
+
+// TestALongHeaderHidesNoLogin: a window of the scan can end anywhere in a header of 64 KiB.
+func TestALongHeaderHidesNoLogin(t *testing.T) {
+	pad := len(`{"kid":"","typ":"JWT"}`)
+	for header, want := range map[string]string{
+		`{"kid":"` + strings.Repeat("k", 64<<10-pad) + `","typ":"JWT"}`:       "agent_login",
+		`{"kid":"k","not":"` + strings.Repeat("k", 64<<10-pad) + `"}`:         "",
+		strings.Repeat(`{"typ":`, 9<<10+1) + `"JWT"}`:                         "agent_login", // only the last brace has an end
+		strings.Repeat(`{"typ":`, 9<<10):                                      "",
+		strings.Repeat(`{"kid":`, 4<<10) + `"k"` + strings.Repeat("}", 4<<10): "",
+	} {
+		text := jwt(header)
+		for _, at := range []int{0, windowSize - len(text), windowSize - len(text)/2, windowSize - 1, windowSize, windowSize + maxJWTHeader, 2*windowSize - 1} {
+			file := filepath.Join(t.TempDir(), "p.patch")
+			os.WriteFile(file, []byte(strings.Repeat("\n", at)+"+"+text+"\n"), 0o600)
+			if rule, _, err := FileHoldsLogin(t.Context(), file); rule != want || err != nil {
+				t.Errorf("%.20s after %d bytes: %q %v, want %q", header, at, rule, err, want)
+			}
+		}
 	}
 }

@@ -26,7 +26,7 @@ const (
 	windowSize     = 1 << 20
 	minOverlap     = 256
 	lookBack       = 64
-	maxJWTHeader   = 1 << 10
+	maxJWTHeader   = longestLine*4/3 + 1 // base64 of 64 KiB
 	sniffBytes     = 8000
 	maxFindings    = 50
 	maxCacheBytes  = 32 << 20
@@ -218,8 +218,15 @@ func (s *scanner) window(win []byte, start, judge int, text bool) {
 	if !s.login {
 		return
 	}
-	for _, brace := range []string{"eyJ", "eyA", "ewo", "ew0", "ewk"} { // base64 of a brace and a quote or a space
-		each([]byte(brace), func(at int) bool { return signed(win[at:]) }, "agent_login")
+	for dot := start; ; dot++ {
+		i := bytes.IndexByte(win[dot:], '.')
+		if i < 0 {
+			return
+		}
+		dot += i
+		if at, ok := signed(win, dot); ok && at >= start && at < judge {
+			s.hits = append(s.hits, hit{at, "agent_login"})
+		}
 	}
 }
 
@@ -253,26 +260,60 @@ func begins(text []byte) bool {
 	return false
 }
 
-// signed finds a JWT by what its header says, because the keys in it can have any order.
-func signed(rest []byte) bool {
-	dot := bytes.IndexByte(rest[:min(len(rest), maxJWTHeader)], '.')
-	if dot < 0 {
-		return false
+// signed finds the JWT whose header ends at dot by what the header says, because the keys in it can have any
+// order. A job can write many long headers, so no byte of one may be read more than a few times.
+func signed(win []byte, dot int) (at int, ok bool) {
+	rest := win[dot+1:]
+	n := segment(rest) // the end of a payload can be far away
+	if n == 0 || n < minOverlap && (n == len(rest) || rest[n] != '.' || segment(rest[n+1:]) == 0) {
+		return 0, false
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(string(rest[:dot]))
-	if err != nil {
-		return false
+	from := dot
+	for from > 0 && dot-from < maxJWTHeader && (win[from-1] == '-' || wordByte(win[from-1])) {
+		from--
 	}
-	var header map[string]json.RawMessage
-	if json.Unmarshal(raw, &header) != nil || header["alg"] == nil && header["typ"] == nil {
-		return false
+	raw := make([]byte, base64.RawURLEncoding.DecodedLen(dot-from))
+	for at := from; at < min(from+4, dot); at++ { // a word can stand right before the token
+		n, err := base64.RawURLEncoding.Decode(raw, win[at:dot])
+		if err != nil {
+			continue
+		}
+		brace := opening(raw[:n])
+		if brace < 0 || brace%3 != 0 {
+			continue
+		}
+		var header map[string]json.RawMessage
+		if json.Unmarshal(raw[brace:n], &header) == nil && (header["alg"] != nil || header["typ"] != nil) {
+			return at + brace/3*4, true
+		}
 	}
-	rest = rest[dot+1:]
-	n := segment(rest)
-	if n == minOverlap { // the end of a payload can be far away
-		return true
+	return 0, false
+}
+
+// opening finds the brace that the last one closes. From the end there is only one, but from the start each
+// brace could be it.
+func opening(raw []byte) int {
+	raw = bytes.TrimRight(raw, " \t\r\n")
+	if !bytes.HasSuffix(raw, []byte{'}'}) {
+		return -1
 	}
-	return n > 0 && n < len(rest) && rest[n] == '.' && segment(rest[n+1:]) > 0
+	depth, quoted := 0, false
+	for i := len(raw) - 1; i >= 0; i-- {
+		switch c := raw[i]; {
+		case c == '"':
+			if escapes := i - len(bytes.TrimRight(raw[:i], `\`)); escapes%2 == 0 {
+				quoted = !quoted
+			}
+		case quoted:
+		case c == '}' || c == ']':
+			depth++
+		case c == '{' || c == '[':
+			if depth--; depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func segment(rest []byte) int {
