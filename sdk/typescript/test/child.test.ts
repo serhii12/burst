@@ -307,3 +307,66 @@ test("a failure elsewhere ends onResult at once", async (t) => {
     assert.deepEqual([err.debt, err.results.length, seen], [true, 3, [0]]);
   }
 });
+
+const SESSION = `const session = (more = {}) => print({ event: "session", lease: "l1", pool: "p", account: { provider: "fake", account_id: "a" }, profile: "fast", phase: "ready", created: "t", updated: "t", expires: "t", opened_at: "t", cleanup: "pending", managed: true, debt: false, ...more });
+const ended = (lease) => session({ lease, phase: "deleted", managed: false });
+const problem = async (exit) => { await print({ event: "error", exit, code: "infra", message: "m" }); process.exitCode = exit; };`;
+
+test("an up or a down that doesn't tell its whole end may cost money", async (t) => {
+  const SILENT = `process.removeAllListeners("SIGTERM"); process.kill(process.pid, "SIGTERM"); await new Promise(() => {});`;
+  for (const [body, names] of [
+    [`process.exit(2);`, 0], [`process.exit(1);`, 0], [`process.exit(130);`, 0], [`process.exit(77);`, 0], [`process.kill(process.pid, "SIGKILL");`, 0],
+    [`await ended("l1"); process.kill(process.pid, "SIGKILL");`, 1], [`await ended("l1"); await print('{"event":');`, 1], [`await ended("l1"); await print("panic\\n"); await signals(1);`, 1],
+    [`await ended("l1"); await problem(2); process.exitCode = 0;`, 1], [`await ended("l1"); process.exit(2);`, 1], [`await ended("l1"); await ended("l2"); await session(); process.exit(0);`, 3],
+  ] as const) {
+    const err = await failure(client(t, SESSION + body).down({ all: true }));
+    assert.deepEqual([err.debt, err.sessions.length], [true, names], body);
+  }
+  for (const body of [`process.exit(0);`, `await session(); process.exit(1);`, `await session(); process.kill(process.pid, "SIGKILL");`, `await session({ opened_at: undefined });`]) {
+    const err = await failure(client(t, SESSION + body).up({ profile: "fast" }));
+    assert.equal(err.debt, true, body);
+  }
+  // Without a session, "down --all" has nothing to say. A single one has to be named.
+  for (const target of [{ name: "dev" }, { lease: "l1" }]) assert.equal((await failure(client(t, SESSION).down(target))).debt, true);
+  const b = client(t, SESSION + SILENT);
+  for (const call of [b.up({ profile: "fast" }), b.down({ name: "dev" }), b.down({ all: true })]) {
+    const got = await call;
+    assert.deepEqual([got.exit, got.debt], [130, true]);
+  }
+  const listed = await client(t, SESSION + SILENT).ls();
+  assert.deepEqual([listed.exit, listed.debt], [130, false]);
+});
+
+test("a signal after the error record leaves it open what became of the sandbox", async (t) => {
+  const error = (exit: number): string => `await print({ event: "error", exit: ${exit}, code: "infra", message: "m" });`;
+  for (const [signal, exits] of [["SIGTERM", [1, 2, 4]], ["SIGKILL", [2]]] as const) {
+    const die = `process.removeAllListeners("SIGTERM"); process.kill(process.pid, "${signal}"); await new Promise((r) => setTimeout(r, 10_000));`;
+    for (const exit of exits) {
+      const b = client(t, SESSION + error(exit) + die);
+      for (const call of [b.up({ profile: "fast" }), b.down({ name: "dev" }), b.down({ all: true }), b.run(["x"]), b.wave({ shards: 1, command: ["x"] }), b.collect("l1"), b.reap()]) {
+        const got = await call;
+        assert.deepEqual([got.exit, got.debt, got.problem?.code, got.problem?.message], [exit, true, "infra", "m"]);
+      }
+    }
+    const listed = await client(t, SESSION + error(1) + die).ls();
+    assert.deepEqual([listed.exit, listed.debt], [1, false]);
+    const settled = await client(t, `${error(2)} await print({ event: "done", wave: "w", exit: 2 }); ${die}`).run(["x"]);
+    assert.deepEqual([settled.exit, settled.debt], [2, false]);
+  }
+});
+
+test("a whole end of up and down is an answer", async (t) => {
+  const open = await client(t, `${SESSION} await session();`).up({ profile: "fast" });
+  assert.deepEqual([open.exit, open.debt, open.session?.lease], [0, false, "l1"]);
+  for (const [exit, debt] of [[1, false], [2, false], [3, true], [4, false], [130, false]] as const) {
+    const got = await client(t, `${SESSION} await ended("l1"); await problem(${exit});`).up({ profile: "fast" });
+    assert.deepEqual([got.exit, got.debt, got.problem?.exit, got.session?.phase], [exit, debt, exit, "deleted"]);
+  }
+  const all = await client(t, `${SESSION} await ended("l1"); await session({ lease: "l2", phase: "deleting", managed: false, debt: true }); await problem(3);`).down({ all: true });
+  assert.deepEqual([all.exit, all.debt, all.sessions.map((s) => s.phase)], [3, true, ["deleted", "deleting"]]);
+  assert.deepEqual(await client(t, SESSION).down({ all: true }), { exit: 0, debt: false, sessions: [] });
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 300);
+  const late = await client(t, `${SESSION} await signals(1); await session();`).up({ profile: "fast", signal: stop.signal }); // it was open already
+  assert.deepEqual([late.exit, late.session?.managed], [0, true]);
+});

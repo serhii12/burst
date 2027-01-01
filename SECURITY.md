@@ -44,6 +44,16 @@ Release tags match `v*`. A ruleset (`.github/rulesets/tags.json`) keeps them fro
 - **The token is in the link.** It is new for each run. Whoever has the link and can reach your machine can read the logs of that wave.
 - **Redaction is a net, not a proof.** The page hides the keys of your config and each line with a known form of token. A job can print a secret of another form.
 
+## Sessions and hooks
+
+`burst up` leaves a sandbox running on purpose. That changes what you trust:
+
+- **It lives longer.** A job sandbox goes when its job ends. A session stays up to 24 hours, or 12 hours with agent logins. Somebody who gets into it has that much time.
+- **Its network is the one of the profile.** `burst` opens nothing in it. A hook can, and a server that it starts is as public as your provider makes it.
+- **A hook is code that you trust.** It comes only from the private config, never from the repo or the command line. It runs once, without root. Its output stays in the sandbox, because it could hold anything.
+- **The scan of a hook is a net, not a proof.** `burst` refuses its own keys, login tokens and known forms of secrets in the command and in `env_file`. It can miss a secret of another form. Whoever can use the sandbox can read both.
+- **The deletion rules stay the same.** `burst down` takes a lease or a name, never an ID of a cloud. It checks the signed labels, looks for a copy, and writes the deletion to the disk before it asks the cloud.
+
 ## What the checks hold
 
 `AGENTS.md` lists the architectural and security invariants of this repository. Mechanical checks in `internal/archtest` and CI enforce:

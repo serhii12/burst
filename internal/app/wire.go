@@ -23,7 +23,7 @@ import (
 )
 
 type record interface {
-	check | doneLine | resultLine | statusLine | errorLine | versionLine | demoLine | engine.Event | engine.ReapReport | patch.Verdict
+	check | doneLine | resultLine | statusLine | sessionLine | errorLine | versionLine | demoLine | engine.Event | engine.ReapReport | patch.Verdict
 }
 
 // line writes one NDJSON record. A reader that is gone must not stop the cleanup, so the
@@ -87,13 +87,18 @@ func resultOf(l lease.Lease) resultLine {
 	}
 }
 
-const nextReap = "burst reap"
+const (
+	nextReap = "burst reap"
+	nextLs   = "burst ls"
+)
 
 func resultNext(r engine.Result) string {
 	l := r.Lease
 	switch {
 	case r.Debt():
 		return nextReap
+	case r.Occupied():
+		return nextLs
 	case l.PatchBytes > 0 && l.Verdict != "" && l.Verdict != patch.Reject && provider.ValidLease(l.ID):
 		return "burst apply " + l.ID + " --check"
 	}
@@ -122,12 +127,14 @@ type statusLine struct {
 	Pool       string              `json:"pool"`
 	Account    provider.AccountKey `json:"account"`
 	Profile    string              `json:"profile"`
+	Kind       lease.Kind          `json:"kind,omitempty"`
 	Posture    provider.Posture    `json:"posture,omitempty"`
 	Phase      lease.Phase         `json:"phase"`
 	Attempt    int                 `json:"attempt"`
 	Created    time.Time           `json:"created"`
 	Updated    time.Time           `json:"updated"`
 	Expires    time.Time           `json:"expires"`
+	OpenedAt   time.Time           `json:"opened_at,omitzero"`
 	RemoteID   string              `json:"remote_id,omitempty"`
 	Repo       string              `json:"repo,omitempty"`
 	Outcome    lease.Outcome       `json:"outcome"`
@@ -145,10 +152,10 @@ type statusLine struct {
 
 func statusOf(l lease.Lease) statusLine {
 	return statusLine{
-		Event: "status", Lease: l.ID, Wave: l.Wave, Task: l.Name, Pool: l.Pool, Account: l.Account, Profile: l.Profile, Posture: l.Posture,
-		Phase: l.Phase, Attempt: l.Attempt, Created: l.Created, Updated: l.Updated, Expires: l.Expires, RemoteID: l.RemoteID, Repo: l.Repo,
+		Event: "status", Lease: l.ID, Wave: l.Wave, Task: l.Name, Pool: l.Pool, Account: l.Account, Profile: l.Profile, Kind: l.Kind, Posture: l.Posture,
+		Phase: l.Phase, Attempt: l.Attempt, Created: l.Created, Updated: l.Updated, Expires: l.Expires, OpenedAt: l.OpenedAt, RemoteID: l.RemoteID, Repo: l.Repo,
 		Outcome: l.Outcome, Exit: l.Exit, Cleanup: l.Cleanup, Evidence: l.Evidence, Detail: l.Detail,
-		Patch: l.PatchSHA, PatchBytes: l.PatchBytes, Verdict: l.Verdict, Report: reportDir(l), Skipped: l.Skipped, Debt: l.Debt(),
+		Patch: l.PatchSHA, PatchBytes: l.PatchBytes, Verdict: l.Verdict, Report: reportDir(l), Skipped: l.Skipped, Debt: l.CleanupDebt(time.Now()),
 	}
 }
 
@@ -392,10 +399,13 @@ func combineExit(base, extra int) int {
 
 // An open debt comes first, whatever else went wrong, because it costs money.
 func classifyError(name string, exit int, err error) (errorCode, string) {
+	c, coded := errors.AsType[*codedError](err)
 	if exit == engine.ExitDebt {
+		if coded && c.code == codeDebt { // reap keeps an open session
+			return c.code, c.next
+		}
 		return codeDebt, nextReap
 	}
-	c, coded := errors.AsType[*codedError](err)
 	if exit == engine.ExitInterrupted && (!coded || c.code != codeInterrupted) {
 		return codeInterrupted, "burst status"
 	}
@@ -455,14 +465,14 @@ func (a *app) problem(name string, exit int, err error) {
 
 func (a *app) conclude(ctx context.Context, name string, code int, err error) int {
 	if err != nil {
-		if name != "demo" {
+		if name != "demo" && name != "ls" {
 			a.recall()
 		}
 		_, usage := errors.AsType[*usageError](err)
 		switch {
 		case code == engine.ExitOK && errors.Is(err, context.Canceled):
 			code = engine.ExitInterrupted
-		case usage:
+		case usage && code != engine.ExitDebt:
 			code = engine.ExitUsage
 		default:
 			code = combineExit(code, engine.ExitJobFailed)

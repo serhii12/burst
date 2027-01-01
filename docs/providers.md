@@ -36,6 +36,24 @@ Two kinds of host need keys:
 - Use the exact ID of the cloud. For boxd that is the one with the region, such as `fra/vm_1`, and not the short form in a report.
 - When such a sandbox carries the labels of a lease, `burst reap` shows an alert and deletes nothing.
 
+## Sessions
+
+`burst up` needs a cloud that stops a sandbox by itself, because nobody waits for a session.
+
+| Cloud | Can hold a session? | What ends it without `burst` |
+|---|---|---|
+| InstaBox | Yes | The cloud deletes it |
+| Heaven | Yes | The cloud stops it. The reaper deletes it |
+| Boat | Yes | The cloud archives it. The reaper deletes it |
+| Agent37 | No | Nothing stops a busy machine |
+| boxd, E2B (experimental) | Yes | The cloud deletes it |
+
+- `burst up` reads the stop time from the sandbox twice: after the boot and right before the handoff. It must be 0 to 20 minutes after the expiry of the lease. Without it, `burst` deletes the sandbox and exits with `2`. No live test has checked this yet.
+- With `require_native_delete` in the policy, only a cloud that deletes by itself can hold a session.
+- An idle rule of the cloud still counts. Heaven pauses a machine after 10 idle minutes, and boxd can hibernate one after about 4 hours.
+- In Mode A, the reaper keeps an open session until its expiry plus `reap.skew`. In Mode B, it does the same by the signed labels. Both delete a broken one earlier.
+- When `burst up` dies before the handoff, a Mode A reaper deletes the sandbox at its next sweep. Mode B waits for the expiry.
+
 ## A create without an answer
 
 When a cloud doesn't answer a create, `burst` looks twice for the new sandbox. If the list doesn't show it, the lease stays open, `burst` exits with `3`, and the lease keeps its slot. `burst reap` deletes the sandbox when it shows up. After the expiry plus `reap.skew` and `reap.create_grace`, a complete list without it closes the lease.

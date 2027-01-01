@@ -23,13 +23,14 @@ from ._records import (
     ReapItem,
     ReapReportRecord,
     ResultRecord,
+    SessionRecord,
     StatusRecord,
     VerdictFile,
     VerdictFinding,
     VerdictLevel,
     VerdictRecord,
 )
-from ._session import ApplyOutcome, CallOutcome, CancelOutcome, DoctorOutcome, ReapOutcome, RunOutcome, StatusOutcome, WaveOutcome
+from ._session import ApplyOutcome, CallOutcome, CancelOutcome, DoctorOutcome, ReapOutcome, RunOutcome, SessionsOutcome, StatusOutcome, UpOutcome, WaveOutcome
 from ._sync import Burst, Stop
 
 __all__ = [
@@ -62,9 +63,12 @@ __all__ = [
     "ReapReportRecord",
     "ResultRecord",
     "RunOutcome",
+    "SessionRecord",
+    "SessionsOutcome",
     "StatusOutcome",
     "StatusRecord",
     "Stop",
+    "UpOutcome",
     "VerdictFile",
     "VerdictFinding",
     "VerdictLevel",

@@ -6,8 +6,8 @@ from typing import Final, cast
 
 from ._argv import Invocation
 from ._errors import BurstError
-from ._records import CheckRecord, ErrorRecord, EventRecord, ExitCode, ReapReportRecord, ResultRecord, StatusRecord, VerdictRecord
-from ._stream import EXITS, HOLDS, Lines, Seen, Tail
+from ._records import CheckRecord, ErrorRecord, EventRecord, ExitCode, ReapReportRecord, ResultRecord, SessionRecord, StatusRecord, VerdictRecord
+from ._stream import EXITS, HOLDS, SILENT, Lines, Seen, Tail
 
 #: How many events may wait for a slow on_event, and how many bytes. Slowing burst down is no
 #: way out: it would wait for the pipe and not for its sandboxes.
@@ -68,6 +68,17 @@ class DoctorOutcome(CallOutcome):
 
 
 @dataclass(frozen=True)
+class UpOutcome(CallOutcome):
+    #: With exit code 0 it is open, and it costs money until its ttl or down.
+    session: SessionRecord | None = None
+
+
+@dataclass(frozen=True)
+class SessionsOutcome(CallOutcome):
+    sessions: tuple[SessionRecord, ...] = ()
+
+
+@dataclass(frozen=True)
 class Ended:
     """The end of one call, for the outcome of each command."""
 
@@ -97,6 +108,12 @@ class Ended:
     def doctor(self) -> DoctorOutcome:
         return DoctorOutcome(self.exit, self.debt, tuple(self.seen.checks), problem=self.seen.problem)
 
+    def up(self) -> UpOutcome:
+        return UpOutcome(self.exit, self.debt, next(iter(self.seen.sessions), None), problem=self.seen.problem)
+
+    def sessions(self) -> SessionsOutcome:
+        return SessionsOutcome(self.exit, self.debt, tuple(self.seen.sessions), problem=self.seen.problem)
+
     def _wave(self) -> str | None:
         return self.seen.done["wave"] if self.seen.done is not None else None
 
@@ -106,7 +123,7 @@ class Session:
 
     def __init__(self, call: Invocation) -> None:
         self.command = call.args[0]
-        self.seen = Seen(self.command)
+        self.seen = Seen(self.command, "--all" in call.args)
         self.tail = Tail()
         self._lines = Lines()
         self._broken = False
@@ -154,14 +171,15 @@ class Session:
         exit = self._exit(returncode)
         if exit is None or self._failure is not None:
             message, cause = self._failure or ("burst ended without an exit code", None)
-            raise self._error(message, exit) from cause
-        return Ended(exit, self._debt(exit), self.seen)
+            raise self._error(message, returncode) from cause
+        return Ended(exit, self._debt(returncode), self.seen)
 
     def owed(self, returncode: int) -> BurstError | None:
         """What a canceled call has to raise in place of the cancel. A debt costs money, so it comes first."""
         self.seen.arrange()
-        exit = self._exit(returncode)
-        return self._error("the call was canceled, and a sandbox may still exist", exit) if self._debt(exit) else None
+        if self.command == "up" and returncode == 0:  # it opened just before the cancel, and nobody else gets its name
+            return self._error("the call was canceled, but the session is open", returncode, debt=True)
+        return self._error("the call was canceled, and a sandbox may still exist", returncode) if self._debt(returncode) else None
 
     def _exit(self, returncode: int) -> ExitCode | None:
         if returncode in EXITS:
@@ -171,8 +189,19 @@ class Session:
             return 130
         return self.seen.told() if returncode < 0 else None
 
-    def _debt(self, exit: ExitCode | None) -> bool:
-        return exit == 3 or self.seen.debt or self.command in HOLDS and not self.seen.settled and exit in (None, 2)
+    def _debt(self, returncode: int) -> bool:
+        exit = self._exit(returncode)
+        # An error record alone is no whole end: the signal may have come before the cleanup was over.
+        cut = returncode < 0 and self.seen.problem is not None and self.seen.done is None and self.seen.report is None
+        holds = self.command in HOLDS and (cut or not self.seen.settled and exit in (None, 2))
+        return exit == 3 or self.seen.debt or holds or self.command in SILENT and self._unsure(returncode)
 
-    def _error(self, message: str, exit: ExitCode | None) -> BurstError:
-        return BurstError(message, exit=exit, debt=self._debt(exit), results=tuple(self.seen.results), problem=self.seen.problem, stderr_tail=self.tail.text())
+    def _unsure(self, returncode: int) -> bool:
+        """Whether burst didn't tell its whole end."""
+        exit = self._exit(returncode)
+        if exit is None or self._broken or self._lines.rest > 0 or self.seen.contradiction(exit):
+            return True
+        return returncode < 0 or not self.seen.explains(exit)
+
+    def _error(self, message: str, returncode: int, debt: bool = False) -> BurstError:
+        return BurstError(message, exit=self._exit(returncode), debt=debt or self._debt(returncode), results=tuple(self.seen.results), sessions=tuple(self.seen.sessions), problem=self.seen.problem, stderr_tail=self.tail.text())

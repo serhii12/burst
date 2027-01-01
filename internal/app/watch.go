@@ -27,14 +27,15 @@ func InterruptNotice(args []string) string {
 		switch args[0] {
 		case "watch", "ui":
 			return "burst: stopped watching, the wave goes on\n"
-		case "status", "doctor", "print", "version", "help":
+		case "status", "ls", "doctor", "print", "version", "help":
 			return "burst: stopping\n"
 		}
 	}
 	return "burst: stopping, sandboxes are being deleted. Press Ctrl-C again to give up\n"
 }
 
-// waveFlag tells --wave= from no --wave at all, or a script with an empty variable gets some other wave.
+// waveFlag takes one value, and tells --wave= from no --wave at all, or a script with an empty variable gets some
+// other wave.
 type waveFlag struct {
 	id  string
 	set bool
@@ -44,7 +45,7 @@ func (c *waveFlag) String() string { return c.id }
 
 func (c *waveFlag) Set(text string) error {
 	if c.set {
-		return errors.New("name the wave once")
+		return errors.New("want it once")
 	}
 	*c = waveFlag{text, true}
 	return nil

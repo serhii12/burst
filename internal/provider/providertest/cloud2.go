@@ -111,7 +111,7 @@ func NewBoat(t testing.TB) *Cloud {
 				state = "provisioning"
 			}
 		}
-		out := node{"id": vm.id, "state": state, "labels": vm.labels, "createdAt": stamp(vm.born), "archiveAfter": nil, "environment": vm.env["name"], "environmentVersion": vm.env["latestVersionNumber"], "holdsCreatorLogins": c.HoldsLogins || !vm.closed, "health": "ok", "hydrated": false, "name": vm.body["name"]}
+		out := node{"id": vm.id, "state": state, "labels": vm.labels, "createdAt": stamp(vm.born), "archiveAfter": null(vm.ends("ttlSeconds")), "environment": vm.env["name"], "environmentVersion": vm.env["latestVersionNumber"], "holdsCreatorLogins": c.HoldsLogins || !vm.closed, "health": "ok", "hydrated": false, "name": vm.body["name"]}
 		if state == "degraded" {
 			out["state"], out["health"] = "ready", "degraded"
 		}

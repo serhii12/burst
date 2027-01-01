@@ -28,6 +28,7 @@ type ScriptedGuest struct {
 	Taint    string
 	Login    string
 	Report   int64
+	Hook     string // the answer to the hook, by default a good one
 	Steps    func(step string) error
 
 	mu      sync.Mutex
@@ -73,6 +74,11 @@ func (g *ScriptedGuest) Exec(ctx context.Context, c provider.Command) (provider.
 			return reply("TAINT %s\n", g.Login)
 		}
 		return reply("A1 ok\n")
+	case "hook":
+		if g.Hook != "" {
+			return reply("%s", g.Hook)
+		}
+		return reply("H1 ok\n")
 	case "unpack":
 		m := regexp.MustCompile(`BASE='\\''([0-9a-f]+)`).FindStringSubmatch(c.Script)
 		return reply("U1 %s\n", m[1])

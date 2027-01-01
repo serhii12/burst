@@ -197,12 +197,14 @@ func record(h *lease.Held, at deletionStep, op string, cause error, work lease.W
 	return h.Apply(lease.DeletionProven{Evidence: at.proof, Work: work})
 }
 
-// A local disk error never stops the delete, a missing claim does.
+// A local disk error never stops the delete of a job, a missing claim does.
 func (e *Engine) remove(ctx context.Context, h *lease.Held, p provider.Provider, c claim, work lease.Work) error {
 	if c == unproven {
 		return errForeign
 	}
-	_ = e.intend(h, work)
+	if err := e.intend(h, work); err != nil && h.Lease().Kind == lease.KindSession {
+		return err // its user can end it later, and the cloud stops it at the latest
+	}
 	if c == absent {
 		return record(h, delDue.after(evLookGone), "", nil, work)
 	}

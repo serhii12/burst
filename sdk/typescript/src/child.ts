@@ -8,7 +8,7 @@ import type { Invocation } from "./argv.js";
 import { START, step } from "./lifecycle.js";
 import type { Happening } from "./lifecycle.js";
 import type { EventRecord, ExitCode, ResultRecord } from "./records.gen.js";
-import { Lines, Seen, isExitCode } from "./stream.js";
+import { Lines, SILENT, Seen, isExitCode } from "./stream.js";
 
 export const MAX_STDERR = 64 * 1024;
 export const MAX_WAITING_EVENTS = 4096;
@@ -52,7 +52,7 @@ export interface Ended {
  */
 export async function launch(host: Host, call: Invocation, watch: CallOptions): Promise<Ended> {
   const command = call.args[0] ?? "";
-  const seen = new Seen(command);
+  const seen = new Seen(command, call.args.includes("--all"));
   if (watch.signal?.aborted || watch.abort?.aborted) return { exit: 130, debt: false, seen };
   const child = start(host, call);
   const tail = new Tail();
@@ -127,15 +127,18 @@ export async function launch(host: Host, call: Invocation, watch: CallOptions): 
   // A signal can only kill burst before it listens for one, or after its last record.
   if (killed !== null) exit = seen.done?.exit ?? seen.problem?.exit ?? (killed === "SIGTERM" && !seen.any ? 130 : undefined);
   const holds = command === "run" || command === "wave" || command === "collect" || command === "reap";
-  const debt = exit === 3 || seen.debt || (holds && !seen.settled && (exit === undefined || exit === 2));
   if (failure === undefined && !broken && lines.rest > 0) failure = { message: "the last record of burst was cut", cause: undefined };
   if (failure === undefined && exit === undefined) failure = { message: `burst was ended by ${killed ?? `exit code ${code}`}`, cause: undefined };
   if (failure === undefined && exit !== undefined) {
     const message = seen.contradiction(exit) ?? (killed === null && !seen.explains(exit) ? `burst ended with ${exit} and never said why` : undefined);
     if (message !== undefined) failure = { message, cause: undefined };
   }
+  const silent = SILENT.includes(command) && (failure !== undefined || killed !== null);
+  // An error record alone is no whole end: the signal may have come before the cleanup was over.
+  const cut = killed !== null && seen.problem !== undefined && seen.done === undefined && seen.report === undefined;
+  const debt = exit === 3 || seen.debt || silent || (holds && (cut || (!seen.settled && (exit === undefined || exit === 2))));
   if (failure !== undefined || exit === undefined) {
-    const known: Known = { debt, results: seen.results, stderrTail: tail.text(), ...(exit !== undefined && { exit }), ...(seen.problem && { problem: seen.problem }) };
+    const known: Known = { debt, results: seen.results, sessions: seen.sessions, stderrTail: tail.text(), ...(exit !== undefined && { exit }), ...(seen.problem && { problem: seen.problem }) };
     throw new BurstError(failure?.message ?? "burst ended without an exit code", known, failure?.cause);
   }
   return { exit, debt, seen };

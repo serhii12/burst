@@ -161,12 +161,16 @@ class StatusRecord(TypedDict):
     pool: str
     account: Account
     profile: str
+    # Only a session has it. A job has none.
+    kind: NotRequired[Literal["session"]]
     posture: NotRequired[Posture]
     phase: Phase
     attempt: int
     created: str
     updated: str
     expires: str
+    # When burst up handed the session to its user. Missing until then.
+    opened_at: NotRequired[str]
     # ID of the sandbox at the cloud.
     remote_id: NotRequired[str]
     # Working tree that the job started from.
@@ -185,8 +189,39 @@ class StatusRecord(TypedDict):
     report: NotRequired[str]
     # Paths that are not in the patch.
     skipped: NotRequired[list[str]]
-    # A sandbox may still exist.
+    # A sandbox may still exist that nobody wants any more. An open session is none.
     debt: bool
+
+
+
+class SessionRecord(TypedDict):
+    """One session, from up, ls and down."""
+
+    event: Literal["session"]
+    lease: str
+    # Name that up gave it, for down.
+    name: NotRequired[str]
+    pool: str
+    account: Account
+    profile: str
+    posture: NotRequired[Posture]
+    phase: Phase
+    created: str
+    updated: str
+    # When the sandbox ends at the latest.
+    expires: str
+    # When burst up handed the session to its user. Missing until then.
+    opened_at: NotRequired[str]
+    # ID of the sandbox at the cloud.
+    remote_id: NotRequired[str]
+    cleanup: Cleanup
+    evidence: NotRequired[Evidence]
+    # It is open, and its time isn't over.
+    managed: bool
+    # A sandbox may still exist that nobody wants any more.
+    debt: bool
+    # A burst command that ends the session.
+    next: NotRequired[str]
 
 
 
@@ -417,6 +452,7 @@ WireRecord = (
     | ResultRecord
     | DoneRecord
     | StatusRecord
+    | SessionRecord
     | VerdictRecord
     | ReapReportRecord
     | CheckRecord
@@ -430,7 +466,8 @@ FORMS: Final[dict[str, object]] = {
     "EventRecord": { "time": "string", "event": "EventKind", "lease?": "string", "task?": "string", "profile?": "string", "text?": "string" },
     "ResultRecord": { "event": ["result"], "index?": "count", "lease?": "string", "task?": "string", "profile?": "string", "posture?": "Posture", "outcome": "Outcome", "cleanup": "Cleanup", "exit?": "integer", "verdict?": "VerdictLevel", "patch?": "string", "report?": "string", "skipped?": "string[]", "detail?": "string", "next?": "string" },
     "DoneRecord": { "event": ["done"], "wave": "string", "exit": "ExitCode", "next?": "string" },
-    "StatusRecord": { "event": ["status"], "lease": "string", "wave?": "string", "task?": "string", "pool": "string", "account": "Account", "profile": "string", "posture?": "Posture", "phase": "Phase", "attempt": "count", "created": "string", "updated": "string", "expires": "string", "remote_id?": "string", "repo?": "string", "outcome": "Outcome", "exit?": "integer", "cleanup": "Cleanup", "evidence?": "Evidence", "detail?": "string", "patch?": "string", "patch_bytes?": "count", "verdict?": "VerdictLevel", "report?": "string", "skipped?": "string[]", "debt": "boolean" },
+    "StatusRecord": { "event": ["status"], "lease": "string", "wave?": "string", "task?": "string", "pool": "string", "account": "Account", "profile": "string", "kind?": ["session"], "posture?": "Posture", "phase": "Phase", "attempt": "count", "created": "string", "updated": "string", "expires": "string", "opened_at?": "string", "remote_id?": "string", "repo?": "string", "outcome": "Outcome", "exit?": "integer", "cleanup": "Cleanup", "evidence?": "Evidence", "detail?": "string", "patch?": "string", "patch_bytes?": "count", "verdict?": "VerdictLevel", "report?": "string", "skipped?": "string[]", "debt": "boolean" },
+    "SessionRecord": { "event": ["session"], "lease": "string", "name?": "string", "pool": "string", "account": "Account", "profile": "string", "posture?": "Posture", "phase": "Phase", "created": "string", "updated": "string", "expires": "string", "opened_at?": "string", "remote_id?": "string", "cleanup": "Cleanup", "evidence?": "Evidence", "managed": "boolean", "debt": "boolean", "next?": "string" },
     "VerdictRecord": { "version": "count", "sha256": "string", "bytes": "count", "policy_hash": "string", "files": "VerdictFile[]", "findings": "VerdictFinding[]", "level": "VerdictLevel" },
     "ReapReportRecord": { "time": "string", "busy?": "boolean", "accounts": "ReapAccount[]" },
     "CheckRecord": { "check": "string", "level": "CheckLevel", "detail?": "string", "next?": "string" },

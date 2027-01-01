@@ -174,6 +174,24 @@ class WithACloudInMemory(BlackBox):
         b.collect(lease)
         self.assertFalse(b.status().debt)
 
+    def test_a_session_from_up_to_down(self) -> None:
+        m = self.machine()
+        for b in both(Burst(binary=m.simulated, cwd=m.repo), Blocking(binary=m.simulated, cwd=m.repo)):
+            got = b.up(profile="fast", name="dev", ttl="1h")
+            self.assertEqual((got.exit, got.debt, got.problem, got.session["name"], got.session["managed"]), (0, False, None, "dev", True))
+            lease = got.session["lease"]
+            self.assertEqual([(s["lease"], s["debt"]) for s in b.ls().sessions], [(lease, False)])
+            self.assertEqual([(x["kind"], x["debt"]) for x in b.status(lease).leases], [("session", False)])
+            for refused in (b.collect(lease), b.apply(lease), b.cancel(lease)):
+                self.assertEqual((refused.exit, refused.problem["next"]), (4, f"burst down {lease}"))
+            twice = b.up(profile="fast", name="dev")
+            self.assertEqual((twice.exit, twice.debt, twice.problem["next"], twice.session), (4, False, "burst ls", None))
+            ended = b.down(name="dev")
+            self.assertEqual((ended.exit, ended.debt, [(s["lease"], s["phase"]) for s in ended.sessions]), (0, False, [(lease, "deleted")]))
+            self.assertEqual((b.down(lease=lease).exit, b.down(name="dev").problem["code"], b.down(all=True).sessions), (0, "not_found", ()))
+            refused = b.up(profile="fast", ttl="1m")
+            self.assertEqual((refused.exit, refused.debt, refused.problem["code"]), (4, False, "usage"))
+
 
 if __name__ == "__main__":
     unittest.main()

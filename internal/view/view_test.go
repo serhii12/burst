@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -569,6 +570,127 @@ func TestAReplacedLogStartsAgain(t *testing.T) {
 				t.Errorf("%s: it starts again for ever: %+v", name, again)
 			}
 		}
+	}
+}
+
+// TestOpenSessionsStandNextToTheWave: they are no rows, and each look takes them as they are now.
+func TestOpenSessionsStandNextToTheWave(t *testing.T) {
+	st := newStage(t, "a")
+	session := func(name string, change func(*lease.Lease)) lease.Lease {
+		return st.put(-1, lease.Ready, func(l *lease.Lease) {
+			l.Version, l.Kind, l.Wave, l.Name, l.WorkDir, l.OpenedAt = 2, lease.KindSession, "", name, "/w", l.Created
+			if change != nil {
+				change(l)
+			}
+		})
+	}
+	dev := session("dev", nil)
+	session("new "+hidden, func(l *lease.Lease) { l.OpenedAt, l.Expires = time.Time{}, l.Expires.Add(time.Minute) })
+	session("gone", func(l *lease.Lease) {
+		l.Phase, l.Cleanup, l.Evidence = lease.Deleted, lease.CleanupConfirmed, lease.EvidenceProvider
+	})
+	long := session("long", func(l *lease.Lease) { l.Expires = l.Expires.Add(20 * time.Hour) })
+	past := time.Now().Add(-3 * time.Hour) // it was there before the wave
+	if err := os.Chtimes(st.store.Path(long.ID), past, past); err != nil {
+		t.Fatal(err)
+	}
+	r := NewReader(st.store, scrub)
+	shown := func(at time.Time) string {
+		t.Helper()
+		s := look(t, r, st.wave, at)
+		if s.Total != 1 || s.Pending != 0 || s.Damaged+s.Unreadable != 0 {
+			t.Errorf("a session is in the wave: %+v", s)
+		}
+		var out []string
+		for _, x := range s.Sessions {
+			out = append(out, x.Name+" "+x.State)
+		}
+		return strings.Join(out, ", ")
+	}
+	now := time.Now()
+	if got := shown(now); got != "dev open, [redacted] preparing, long open" {
+		t.Errorf("%s", got)
+	}
+	if got := shown(now.Add(40 * time.Minute)); got != "dev overdue, [redacted] overdue, long open" {
+		t.Errorf("%s", got)
+	}
+	s := look(t, r, st.wave, now)
+	for name, text := range map[string]string{"the table": Table(s, now), "the screen": string(Frame(s, now))} {
+		if !strings.Contains(text, dev.ID) || !strings.Contains(text, "burst down LEASE") || !strings.Contains(text, "20h") {
+			t.Errorf("%s: %q", name, text)
+		}
+	}
+	dev.Phase, dev.Updated = lease.Deleting, dev.Updated.Add(time.Second)
+	st.write(dev)
+	if got := shown(now); !strings.HasPrefix(got, "dev deleting, ") {
+		t.Errorf("%s", got)
+	}
+	if err := os.RemoveAll(st.store.Path(dev.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if got := shown(now); got != "[redacted] preparing, long open" {
+		t.Errorf("%s", got)
+	}
+	if text := Table(Snapshot{}, now); strings.Contains(text, "session") {
+		t.Errorf("without a session: %q", text)
+	}
+}
+
+// TestAnOldSessionIsNeverLost: a look that ends early, or can't read a file for a moment, leaves the rest to
+// the next one.
+func TestAnOldSessionIsNeverLost(t *testing.T) {
+	const many = maxLooks + 3
+	st := newStage(t, "a")
+	past := time.Now().Add(-3 * time.Hour)
+	old := func(name string) string {
+		l := st.put(-1, lease.Ready, func(l *lease.Lease) {
+			l.Version, l.Kind, l.Wave, l.Name, l.WorkDir, l.OpenedAt = 2, lease.KindSession, "", name, "/w", l.Created
+		})
+		if err := os.Chtimes(st.store.Path(l.ID), past, past); err != nil {
+			t.Fatal(err)
+		}
+		return l.ID
+	}
+	ids := map[string]bool{}
+	for i := range many {
+		ids[old(fmt.Sprintf("s%d", i))] = true
+	}
+	damaged := old("damaged")
+	if err := os.WriteFile(st.store.Path(damaged, "lease.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Chtimes(st.store.Path(damaged), past, past)
+	r := NewReader(st.store, scrub)
+	get := r.get
+	ctx, cancel := context.WithCancel(t.Context())
+	reads := 0
+	r.get = func(ctx context.Context, id string) (lease.Lease, error) {
+		if reads++; reads == 3 {
+			cancel()
+		}
+		return get(ctx, id)
+	}
+	if _, err := r.Snapshot(ctx, st.wave, time.Now(), Window{}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	failed := map[string]bool{}
+	r.get = func(ctx context.Context, id string) (lease.Lease, error) {
+		if ids[id] && len(failed) < 5 && !failed[id] {
+			failed[id] = true
+			return lease.Lease{}, fmt.Errorf("read lease: %w", syscall.EMFILE)
+		}
+		return get(ctx, id)
+	}
+	for range 3 {
+		look(t, r, st.wave, time.Now())
+	}
+	if len(r.sessions) != many || r.older != nil {
+		t.Errorf("%d of %d sessions, still to read %d", len(r.sessions), many, len(r.older))
+	}
+	reads = 0
+	r.get = func(ctx context.Context, id string) (lease.Lease, error) { reads++; return get(ctx, id) }
+	if s := look(t, r, st.wave, time.Now()); reads != 0 || len(s.Sessions) != maxSessions {
+		t.Errorf("%d reads, %d sessions shown", reads, len(s.Sessions))
 	}
 }
 

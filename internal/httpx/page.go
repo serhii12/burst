@@ -84,18 +84,27 @@ const maxDepth = 64
 
 // In labels of the user, "Env" and "env" are two names.
 func Unambiguous(raw []byte) error {
-	return UnambiguousBut(raw, func(path []string) bool {
-		last := path[len(path)-1]
-		return last == "labels" || last == "metadata"
+	return UnambiguousBut(raw, func(path []string) Naming {
+		if last := path[len(path)-1]; last == "labels" || last == "metadata" {
+			return Exact
+		}
+		return Folded
 	})
 }
 
-// UnambiguousBut asks for each object below the top whether its names may differ in case alone. Names
-// that are the same to the letter are always refused.
-func UnambiguousBut(raw []byte, free func(path []string) bool) error {
+type Naming uint8
+
+const (
+	Folded Naming = iota
+	Exact         // two names may differ in case alone
+	Opaque        // nobody looks inside
+)
+
+// UnambiguousBut asks about each value below the top. Only an opaque one may have the same name twice.
+func UnambiguousBut(raw []byte, naming func(path []string) Naming) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber() // a huge number is no reason to refuse a reply
-	if err := distinct(dec, free, nil); err != nil {
+	if err := distinct(dec, naming, nil); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
@@ -104,7 +113,15 @@ func UnambiguousBut(raw []byte, free func(path []string) bool) error {
 	return nil
 }
 
-func distinct(dec *json.Decoder, free func(path []string) bool, path []string) error {
+func distinct(dec *json.Decoder, naming func(path []string) Naming, path []string) error {
+	how := Folded
+	if len(path) > 0 {
+		how = naming(path)
+	}
+	if how == Opaque {
+		var body json.RawMessage
+		return dec.Decode(&body)
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -118,7 +135,7 @@ func distinct(dec *json.Decoder, free func(path []string) bool, path []string) e
 	}
 	names := Keys{}
 	add := names.Add
-	if len(path) > 0 && free(path) {
+	if how == Exact {
 		add = names.exact
 	}
 	for dec.More() {
@@ -133,7 +150,7 @@ func distinct(dec *json.Decoder, free func(path []string) bool, path []string) e
 				return err
 			}
 		}
-		if err := distinct(dec, free, append(path, name)); err != nil {
+		if err := distinct(dec, naming, append(path, name)); err != nil {
 			return err
 		}
 	}

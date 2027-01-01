@@ -176,9 +176,13 @@ def _whole(name: str, value: object) -> int:
 
 def _lease(id: str) -> str:
     """An ID often comes from somewhere else. One with a dash in front would be a flag."""
-    if not isinstance(id, str) or id == "" or id.startswith("-"):
-        raise BurstError("a lease ID must be a string that is not empty and starts with no dash")
-    return id
+    return _word("a lease ID", id)
+
+
+def _word(what: str, value: str) -> str:
+    if not isinstance(value, str) or value == "" or value.startswith("-"):
+        raise BurstError(f"{what} must be a string that is not empty and starts with no dash")
+    return value
 
 
 def _guest(command: Sequence[str]) -> list[str]:
@@ -238,6 +242,31 @@ def cancel(lease: str | None, wave: str | None, all: bool) -> Invocation:
 def apply(lease: str, options: Mapping[str, object]) -> Invocation:
     known: Flags = {"check": ("check", "switch"), "force": ("force", "switch"), "three_way": ("3way", "switch"), "repo": ("repo", "text"), "allow_paths": ("allow-path", "each")}
     return Invocation(("apply", "--json", *_flags("apply", options, known), _lease(lease)))
+
+
+def up(profile: str, options: Mapping[str, object]) -> Invocation:
+    known: Flags = {
+        "name": ("name", "text"),
+        "ttl": ("ttl", "text"),
+        "size": ("size", "text"),
+        "upload": ("upload", "switch"),
+        "repo": ("repo", "text"),
+        "include": ("include", "each"),
+        "hook": ("hook", "text"),
+    }
+    return Invocation(("up", "--json", *_flag("profile", "profile", "text", profile), *_flags("up", options, known)))
+
+
+def ls(all: bool) -> Invocation:
+    return Invocation(("ls", "--json", *_flag("all", "all", "switch", all)))
+
+
+def down(name: str | None, lease: str | None, all: bool) -> Invocation:
+    everything = _flag("all", "all", "switch", all)
+    if (name is not None) + (lease is not None) + len(everything) != 1:
+        raise BurstError("down takes one of a name, a lease, or all=True")
+    target = [_word("a name", name)] if name is not None else [_lease(lease)] if lease is not None else everything
+    return Invocation(("down", "--json", *target))
 
 
 def reap(options: Mapping[str, object]) -> Invocation:

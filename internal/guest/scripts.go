@@ -209,6 +209,49 @@ if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum < source.tar.gz); 
 [ -z "$U" ] || chown "$U" source.tar.gz
 ` + asUser
 
+// hookScript never goes through the job wrapper, which ends whatever its job left running. All
+// that the hook prints is lost here, because nobody can say what is in it.
+const hookScript = `set -u
+umask 077
+no() { printf 'H0 %s\n' "$1"; exit 0; }
+cd "$W" 2>/dev/null || no no_work_dir
+[ -f job.sh ] && [ ! -L job.sh ] && [ ! -L job.env ] || no no_hook
+timeout -k 1 5 true >/dev/null 2>&1 || no no_timeout
+mkdir hook.once 2>/dev/null || no ran_before
+chmod 600 job.sh 2>/dev/null || no setup
+[ ! -f job.env ] || chmod 600 job.env 2>/dev/null || no setup
+if [ -n "$U" ]; then
+  chown "$U" job.sh 2>/dev/null || no setup
+  [ ! -f job.env ] || chown "$U" job.env 2>/dev/null || no setup
+fi
+{ ` + asUser + `} </dev/null >/dev/null 2>&1
+rc=$?
+case $rc in
+  0) ;;
+  124|137) no timed_out ;;
+  *) no "exit_$rc" ;;
+esac
+rm -f job.sh job.env 2>/dev/null
+[ ! -e job.sh ] && [ ! -e job.env ] || no files_left
+printf 'H1 ok\n'
+`
+
+const hookBody = `umask 077
+unset BASH_ENV ENV ASCII_TOKEN
+if [ -n "$U" ]; then
+  eval "HOME=~$U"
+  USER=$U LOGNAME=$U
+  export HOME USER LOGNAME
+fi
+cd "$W" || exit 125
+if [ -f job.env ]; then . ./job.env || exit 125; fi
+if [ -d src ]; then cd src || exit 125; fi
+exec bash --noprofile --norc -c "$LAUNCH" burst "$LIMIT" "$W/job.sh"
+`
+
+const hookLaunch = closeFiles + `exec timeout -k 5 "$1" bash --noprofile --norc "$2"
+`
+
 const gitEnv = `unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_LITERAL_PATHSPECS=1
 export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_TERMINAL_PROMPT GIT_LITERAL_PATHSPECS
@@ -263,13 +306,16 @@ done
 printf 'S1 %s\n' "$state"
 `
 
-// launchScript closes every inherited descriptor from 3 up, so that the exec
-// call can finish, and detaches the job. Without setsid, job control does it.
-const launchScript = `for f in /dev/fd/*; do
+// closeFiles takes every inherited descriptor from 3 up away, so that the exec
+// call can finish while something goes on in the background. It needs bash.
+const closeFiles = `for f in /dev/fd/*; do
   n=${f##*/}
   case $n in ''|*[!0-9]*|0|1|2) ;; *) eval "exec $n>&-" ;; esac
 done
-W=$1 U=$2 s=
+`
+
+// launchScript detaches the job. Without setsid, job control does it.
+const launchScript = closeFiles + `W=$1 U=$2 s=
 if command -v setsid >/dev/null 2>&1; then s=setsid; else set -m; fi
 if [ -z "$U" ]; then
   nohup $s bash "$W/job.sh" </dev/null >/dev/null 2>&1 &

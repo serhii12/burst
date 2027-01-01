@@ -68,14 +68,19 @@ func (g *Guest) JobFiles(j Job, hasTimeout bool) (Files, error) {
 		"MAXLOG=" + strconv.FormatInt(j.MaxLog, 10) + "\n" +
 		"HAS_TIMEOUT=" + flag(hasTimeout) + "\n" +
 		"ARGV64=" + enc(argv.String()) + "SETUP64=" + enc(j.Setup) + "CMD64=" + enc(j.Command) + jobScript)
-	if len(j.Env) > 0 {
-		var b strings.Builder
-		for _, v := range j.Env {
-			b.WriteString("export " + v.Key + "=" + quote(v.Value) + "\n")
-		}
-		f.Env = []byte(b.String())
-	}
+	f.Env = exports(j.Env)
 	return f, nil
+}
+
+func exports(env []EnvVar) []byte {
+	if len(env) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	for _, v := range env {
+		b.WriteString("export " + v.Key + "=" + quote(v.Value) + "\n")
+	}
+	return []byte(b.String())
 }
 
 func ParseEnv(text string) ([]EnvVar, error) {

@@ -24,7 +24,9 @@ type Fake struct {
 	Fail            func(op string, n int) error
 	DropCreateReply func(n int) bool
 	ListBreaksAfter int
-	OnCall          func(op string, ref provider.Ref)
+	// Cutoff is when the cloud ends a sandbox by itself, by default 5 minutes after its expiry.
+	Cutoff func(o provider.Owner) time.Time
+	OnCall func(op string, ref provider.Ref)
 
 	mu    sync.Mutex
 	vms   map[string]*fakeVM
@@ -171,7 +173,11 @@ func (f *Fake) Inspect(_ context.Context, ref provider.Ref) (provider.Observatio
 		}
 	}
 	ref.WorkDir = vm.guest.WorkDir()
-	return provider.Observation{Ref: ref, Phase: vm.sb.Phase, Owner: vm.sb.Owner, Created: vm.sb.Created, Unhealthy: vm.sb.Unhealthy, Reason: vm.sb.Reason}, nil
+	cutoff := vm.sb.Owner.Expires.Add(5 * time.Minute)
+	if f.Cutoff != nil {
+		cutoff = f.Cutoff(vm.sb.Owner)
+	}
+	return provider.Observation{Ref: ref, Phase: vm.sb.Phase, Owner: vm.sb.Owner, Created: vm.sb.Created, Cutoff: cutoff, Unhealthy: vm.sb.Unhealthy, Reason: vm.sb.Reason}, nil
 }
 
 func (f *Fake) remove(id string) {

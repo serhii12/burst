@@ -28,6 +28,16 @@ const pageHTML = `<!doctype html>
 <p id="hint" hidden>Look at the patch: <code id="apply"></code></p>
 <pre id="log" tabindex="0"></pre>
 </section>
+<section id="sessions" hidden>
+<h2>Open sessions</h2>
+<p>End one in a terminal: <code>burst down LEASE</code></p>
+<div class="wide">
+<table>
+<thead><tr><th>Lease</th><th>Name</th><th>Profile</th><th>State</th><th>Left</th></tr></thead>
+<tbody id="open"></tbody>
+</table>
+</div>
+</section>
 </main>
 </body>
 </html>
@@ -77,7 +87,11 @@ const pageJS = `"use strict";
 
   const left = (row) => {
     if (!row.active && row.state !== "stalled") return "";
-    const s = Math.floor((Date.parse(row.expires) - Date.now() - skew) / 1000);
+    return until(row.expires);
+  };
+
+  const until = (end) => {
+    const s = Math.floor((Date.parse(end) - Date.now() - skew) / 1000);
     if (s <= 0) return "over";
     return s < 60 ? s + "s" : s < 6000 ? Math.floor(s / 60) + "m" : Math.floor(s / 3600) + "h";
   };
@@ -121,6 +135,12 @@ const pageJS = `"use strict";
     return tr;
   };
 
+  const drawSession = (x) => {
+    const tr = document.createElement("tr");
+    for (const text of [x.lease, x.name, x.profile, x.state, until(x.expires)]) cell(tr, text);
+    return tr;
+  };
+
   const hint = (row) => {
     at("hint").hidden = !row.patch;
     say("apply", "burst apply " + row.lease + " --check");
@@ -143,6 +163,8 @@ const pageJS = `"use strict";
     at("pages").hidden = s.total <= LIMIT;
     at("back").disabled = page === 0;
     at("forth").disabled = s.offset + s.rows.length >= s.total;
+    at("sessions").hidden = s.sessions.length === 0;
+    at("open").replaceChildren(...s.sessions.map(drawSession));
     say("place", s.rows.length ? (s.offset + 1) + " to " + (s.offset + s.rows.length) + " of " + s.total : "");
   };
 

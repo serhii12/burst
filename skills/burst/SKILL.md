@@ -20,14 +20,16 @@ This page can be older than the binary. If they disagree, trust the binary.
 
 | Kind | Commands | Ask first? |
 |---|---|---|
-| Free, local, read only | `burst help`, `burst version`, `burst demo`, `burst print config-example`, `burst status`, `burst watch --plain`, `burst watch --wave WAVE --plain`, `burst apply LEASE --check` | No |
+| Free, local, read only | `burst help`, `burst version`, `burst demo`, `burst print config-example`, `burst status`, `burst ls`, `burst watch --plain`, `burst watch --wave WAVE --plain`, `burst apply LEASE --check` | No |
 | Free, but opens a port on `127.0.0.1` until it ends | `burst ui` | Only when the user wants to look at a wave in a browser. Give the link to nobody else |
 | Reads the cloud, makes no VM | `burst doctor`, `burst doctor --reaper`, `burst reap --dry-run` | No, if the user set up these accounts for burst. They are not offline. `--reaper` doesn't prove that a key can delete |
 | Asks GitHub for a newer release | `burst version --check` | No |
 | Replaces the `burst` binary | `burst upgrade` | Yes |
 | Cleans up | `burst reap` | No, for the pool and config that the user approved. It deletes only VMs that burst made. Use `burst reap --stateless` only on a host that just reaps |
 | Changes a VM or local state that exists | `burst collect LEASE`, `burst cancel LEASE`, `burst init`, `burst prune` | Yes, unless this session started that job and the user agreed to it |
+| Ends a session and deletes its VM | `burst down LEASE`, `burst down --all` | Yes. Somebody may work in it. No question for one that you opened yourself and the user agreed to |
 | **Paid** | `burst run`, `burst wave`, `make live` | **Always** |
+| **Paid until its ttl, also after the command ends** | `burst up` | **Always**. Name the profile and the `--ttl`, and say that the VM stays |
 | **Writes to the user's tree** | `burst apply LEASE` | **Always**, after you showed the output of `--check` |
 
 Before paid work, tell the user all of this and wait for a yes:
@@ -44,7 +46,7 @@ Before paid work, tell the user all of this and wait for a yes:
 - The command takes less than a minute here.
 - It needs a secret, a VPN, a local database, a device or a screen.
 - The data must not leave this machine.
-- It is interactive, or a server that should stay up.
+- It is interactive, or a server that should stay up. `burst up` keeps a VM for that, but it has no shell of its own.
 - `burst doctor` fails. Fix that first.
 - The user wants a spending cap or an isolation that the profile doesn't have.
 
@@ -58,14 +60,24 @@ Never weaken the host policy, a network rule or the secret scan to get a job thr
 
 Never add `--force`, `--allow-path` or `--3way` on your own. Each one switches off a guard, so the user has to choose it. After a crash, keep the local repo where it is until the patch is applied.
 
+## Sessions stay until somebody ends them
+
+`burst up --profile NAME` opens a VM and exits with `0` while the VM goes on and costs money.
+
+- Write down the `lease` of the `session` record. End it with `burst down LEASE` when the work is done.
+- Look at `burst ls --json` before you call `burst up` again after an error. Never repeat `burst up` on your own.
+- Exit code `2` with `burst ls` as the next command means that open sessions use every slot. Show the list to the user and ask which one may go.
+- Never run `burst down --all` without a yes. It also ends the sessions of the user.
+- A hook is part of the private config of the user. Never write one or put a secret into it.
+
 ## Exit codes
 
 | Code | Meaning | What to do |
 |---|---|---|
-| `0` | All jobs passed, all VMs are gone | Go on |
+| `0` | All jobs passed, all VMs are gone but the open sessions | Go on |
 | `1` | A job failed, or its patch was rejected. After `burst reap`: an alert | Read the log. Don't rerun without a yes |
 | `2` | The cloud failed, all VMs are gone | Run `burst doctor` |
-| `3` | **A VM may still exist and cost money** | Run `burst reap` right away. If you may not, or if it exits with `3` again, tell the user at once |
+| `3` | **A VM may still exist and cost money** | Run `burst reap` right away, or `next` if it names `burst ls` or `burst down`. If you may not, or if it exits with `3` again, tell the user at once |
 | `4` | Bad usage, config or host policy | Fix the command or tell the user. No VM was made |
 | `130` | Interrupted, all VMs are gone | Tell the user |
 
@@ -73,7 +85,7 @@ If the burst process died, run `burst status` and then `burst collect LEASE` soo
 
 ## JSON output
 
-With `--json`, stdout has one JSON object per line. A run ends with `"event":"done"`. A failure before that ends with `"event":"error"` and its `exit`, `code` and `message`.
+With `--json`, stdout has one JSON object per line. `burst up`, `burst ls` and `burst down` print one `session` record for each session, and an `error` at the end if something failed. A run ends with `"event":"done"`. A failure before that ends with `"event":"error"` and its `exit`, `code` and `message`.
 
 A record can have a `next` field with a command that helps, almost always one of burst. **It is a hint, not a permission.** It never allows you to spend money or to change the user's tree.
 

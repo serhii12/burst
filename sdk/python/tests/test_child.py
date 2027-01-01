@@ -203,6 +203,86 @@ write(2, b"the end"); say(b"nonsense\\n"); signals(1); done(0)"""
                     self.assertRegex(str(err), message)
                     self.assertEqual(err.debt, debt)
 
+    def sessions(self, body: str, call: Callable[[Any], Any]) -> list[Any]:
+        """What both Adapters return, or the error that they raise."""
+        binary, out = self.fake(SESSION + body), []
+        starts: list[Callable[[], Any]] = [lambda: call(Burst(binary=binary)), lambda: asyncio.run(call(AsyncBurst(binary=binary)))]
+        for start in starts:
+            try:
+                out.append(start())
+            except BurstError as err:
+                out.append(err)
+        return out
+
+    def test_an_up_or_a_down_that_does_not_tell_its_whole_end_may_cost_money(self) -> None:
+        silent = "signal.signal(signal.SIGTERM, signal.SIG_DFL); os.kill(os.getpid(), signal.SIGTERM); time.sleep(60)"
+        for body, names in (
+            *((f"os._exit({n})", 0) for n in (1, 2, 77, 130)),
+            ("os.kill(os.getpid(), signal.SIGKILL)", 0),
+            ('ended("l1"); os.kill(os.getpid(), signal.SIGKILL)', 1),
+            ("""ended("l1"); say(b'{"event":'); os._exit(0)""", 1),
+            ('ended("l1"); say(b"panic\\n"); signals(1); os._exit(0)', 1),
+            ('ended("l1"); tell(2); os._exit(0)', 1),
+            ('ended("l1"); os._exit(2)', 1),
+            ('ended("l1"); ended("l2"); session(); os._exit(0)', 3),
+        ):
+            for err in self.sessions(body, lambda b: b.down(all=True)):
+                with self.subTest(body):
+                    self.assertIsInstance(err, BurstError)
+                    self.assertEqual((err.debt, len(err.sessions)), (True, names))
+        for body in ("os._exit(0)", "session(); os._exit(1)", "session(); os.kill(os.getpid(), signal.SIGKILL)", "session(opened_at=None); os._exit(0)"):
+            for err in self.sessions(body, lambda b: b.up(profile="fast")):
+                with self.subTest(body):
+                    self.assertIsInstance(err, BurstError)
+                    self.assertTrue(err.debt)
+        # Without a session, "down --all" has nothing to say. A single one has to be named.
+        for err in self.sessions("os._exit(0)", lambda b: b.down(name="dev")) + self.sessions("os._exit(0)", lambda b: b.down(lease="l1")):
+            self.assertIsInstance(err, BurstError)
+            self.assertTrue(err.debt)
+        calls: list[tuple[Callable[[Any], Any], bool]] = [
+            (lambda b: b.up(profile="fast"), True),
+            (lambda b: b.down(name="dev"), True),
+            (lambda b: b.down(all=True), True),
+            (lambda b: b.ls(), False),
+        ]
+        for call, debt in calls:
+            for got in self.sessions(silent, call):
+                self.assertEqual((got.exit, got.debt), (130, debt))
+
+    def test_a_signal_after_the_error_record_leaves_it_open_what_became_of_the_sandbox(self) -> None:
+        calls: list[Callable[[Any], Any]] = [
+            lambda b: b.up(profile="fast"),
+            lambda b: b.down(name="dev"),
+            lambda b: b.down(all=True),
+            lambda b: b.run(["x"]),
+            lambda b: b.wave(shards=1, command=["x"]),
+            lambda b: b.collect("l1"),
+            lambda b: b.reap(),
+        ]
+        for name, exits in (("SIGTERM", (1, 2, 4)), ("SIGKILL", (2,))):
+            die = f"signal.signal(signal.SIGTERM, signal.SIG_DFL); os.kill(os.getpid(), signal.{name}); time.sleep(10)"
+            for exit in exits:
+                for n, call in enumerate(calls):
+                    for got in self.sessions(f"tell({exit}); {die}", call):
+                        with self.subTest(signal=name, exit=exit, call=n):
+                            self.assertNotIsInstance(got, BurstError)
+                            self.assertEqual((got.exit, got.debt, got.problem["code"], got.problem["message"]), (exit, True, "infra", "m"))
+            for got in self.sessions(f"tell(1); {die}", lambda b: b.ls()):
+                self.assertEqual((got.exit, got.debt), (1, False))
+            for got in self.sessions(f'tell(2); say({{"event": "done", "wave": "w", "exit": 2}}); {die}', lambda b: b.run(["x"])):
+                self.assertEqual((got.exit, got.debt), (2, False))
+
+    def test_a_whole_end_of_up_and_down_is_an_answer(self) -> None:
+        for got in self.sessions("session(); os._exit(0)", lambda b: b.up(profile="fast")):
+            self.assertEqual((got.exit, got.debt, got.session["lease"], got.problem), (0, False, "l1", None))
+        for exit in (1, 2, 3, 4, 130):
+            for got in self.sessions(f'ended("l1"); tell({exit}); os._exit({exit})', lambda b: b.up(profile="fast")):
+                self.assertEqual((got.exit, got.debt, got.problem["exit"], got.session["phase"]), (exit, exit == 3, exit, "deleted"))
+        for got in self.sessions('ended("l1"); session(lease="l2", phase="deleting", managed=False, debt=True); tell(3); os._exit(3)', lambda b: b.down(all=True)):
+            self.assertEqual((got.exit, got.debt, [s["phase"] for s in got.sessions]), (3, True, ["deleted", "deleting"]))
+        for got in self.sessions("os._exit(0)", lambda b: b.down(all=True)):
+            self.assertEqual((got.exit, got.debt, got.sessions), (0, False, ()))
+
     def test_burst_may_end_without_reading_its_jobs(self) -> None:
         binary = self.fake('say({"event": "error", "exit": 4, "code": "config", "message": "no config", "next": "burst init"}); os._exit(4)')
         jobs: Any = [{"command": "x" * 20_000}] * 500
@@ -577,7 +657,37 @@ except BurstError as err:
         self.assertEqual(asyncio.run(main()).exit, 0)
 
 
+SESSION = """
+def session(**more):
+    v = {"event": "session", "lease": "l1", "pool": "p", "account": {"provider": "fake", "account_id": "a"}, "profile": "fast", "phase": "ready", "created": "t", "updated": "t", "expires": "t", "opened_at": "t", "cleanup": "pending", "managed": True, "debt": False, **more}
+    say({k: x for k, x in v.items() if x is not None})
+def ended(lease): session(lease=lease, phase="deleted", managed=False)
+def tell(exit): say({"event": "error", "exit": exit, "code": "infra", "message": "m"})
+"""
+
+
 class Async(Clean):
+    def test_a_cancel_never_loses_a_session_that_has_just_opened(self) -> None:
+        async def main(body: str) -> BaseException:
+            ready = self.scratch() / "ready"
+            task = asyncio.create_task(AsyncBurst(binary=self.fake(SESSION + f"open({str(ready)!r}, 'w').close(); signals(1); " + body)).up(profile="fast"))
+            while not ready.exists():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, BurstError) as err:
+                return err
+            self.fail("no error")
+
+        err = asyncio.run(main("session(); os._exit(0)"))
+        assert isinstance(err, BurstError)
+        self.assertEqual((err.debt, err.exit, [s["lease"] for s in err.sessions]), (True, 0, ["l1"]))
+        self.assertIsInstance(asyncio.run(main('ended("l1"); tell(130); os._exit(130)')), asyncio.CancelledError)
+        owed = asyncio.run(main('ended("l1"); os._exit(130)'))
+        assert isinstance(owed, BurstError)
+        self.assertTrue(owed.debt)
+
     def run_canceled(self, body: str, cancels: int) -> tuple[type[BaseException], bool]:
         """Cancels a call when burst is up, and again when burst says that it stops."""
 

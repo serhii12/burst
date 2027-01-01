@@ -294,7 +294,7 @@ type vars map[string]string
 func prelude(step string, v vars) string {
 	var b strings.Builder
 	b.WriteString("# burst:" + step + "\nLC_ALL=C; export LC_ALL\n")
-	for _, k := range []string{"W", "U", "GU", "NEED", "DOCKER", "MINFREE", "SHA", "BASE", "FMT", "O", "MAX", "PATCH", "BIN", "MAXP", "MAXR", "BODY", "LAUNCH", "ACK", "MODE", "SECRETS", "WAIT"} {
+	for _, k := range []string{"W", "U", "GU", "NEED", "DOCKER", "MINFREE", "SHA", "BASE", "FMT", "O", "MAX", "PATCH", "BIN", "MAXP", "MAXR", "BODY", "LAUNCH", "LIMIT", "ACK", "MODE", "SECRETS", "WAIT"} {
 		if val, ok := v[k]; ok {
 			b.WriteString(k + "=" + quote(val) + "\n")
 		}

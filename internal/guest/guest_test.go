@@ -885,6 +885,7 @@ func TestScriptsFitTheCommandLimit(t *testing.T) {
 	g.Start(t.Context())
 	g.Poll(t.Context(), 5)
 	g.Stop(t.Context())
+	g.RunHook(t.Context(), MaxHookTimeout)
 	g.Export(t.Context(), ExportOptions{BaseTree: id, Patch: true, Reports: []string{"it's"}})
 	if biggest == 0 || biggest > 32<<10 {
 		t.Errorf("largest control script has %d bytes", biggest)

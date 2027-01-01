@@ -8,7 +8,7 @@ import subprocess
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
-from typing import Final, Generic, TypeVar, Unpack, cast
+from typing import Final, Generic, Literal, TypeVar, Unpack, cast
 
 from . import _argv
 from ._argv import ApplyOptions, CollectOptions, DoctorOptions, Invocation, ReapOptions, RunOptions, WaveOptions
@@ -27,7 +27,9 @@ from ._session import (
     ReapOutcome,
     RunOutcome,
     Session,
+    SessionsOutcome,
     StatusOutcome,
+    UpOutcome,
     WaveOutcome,
 )
 
@@ -90,6 +92,34 @@ class AsyncBurst:
     async def apply(self, lease: str, **options: Unpack[ApplyOptions]) -> ApplyOutcome:
         """Puts a reviewed patch into the working tree. It never stages and never commits."""
         return (await self._call(_argv.apply(lease, options))).apply()
+
+    async def up(
+        self,
+        *,
+        profile: str,
+        name: str | None = None,
+        ttl: str | None = None,
+        size: Literal["s", "m", "l"] | None = None,
+        upload: bool = False,
+        repo: str | None = None,
+        include: Sequence[str] = (),
+        hook: str | None = None,
+    ) -> UpOutcome:
+        """Opens one sandbox that outlives this call, and costs money until its ttl or down.
+
+        upload sends the working tree, and without it the sandbox is empty. hook is the name of one
+        in the config. Nothing repeats this call: after a BurstError with debt=True, look at ls first.
+        A cancel that comes just after the session has opened raises such an error, with the session in it.
+        """
+        return (await self._call(_argv.up(profile, {"name": name, "ttl": ttl, "size": size, "upload": upload, "repo": repo, "include": include, "hook": hook}))).up()
+
+    async def ls(self, *, all: bool = False) -> SessionsOutcome:
+        """Lists the open sessions of this machine, and with all=True the ended ones too. It asks no cloud."""
+        return (await self._call(_argv.ls(all))).sessions()
+
+    async def down(self, *, name: str | None = None, lease: str | None = None, all: bool = False) -> SessionsOutcome:
+        """Ends one session or all of them, and deletes their sandboxes."""
+        return (await self._call(_argv.down(name, lease, all))).sessions()
 
     async def reap(self, *, on_event: OnEvent | None = None, **options: Unpack[ReapOptions]) -> ReapOutcome:
         """Deletes what is expired or orphaned."""

@@ -132,4 +132,26 @@ describe("burst with a cloud in memory", { concurrency: true }, () => {
     assert.deepEqual([exit, debt], [0, false]);
     assert.equal((await burst({ binary: m.simulated, cwd: m.dir }).status()).debt, false);
   });
+
+  test("a session from up to down", async (t) => {
+    const m = machine(t);
+    const b = burst({ binary: m.simulated, cwd: m.repo });
+    const got = await b.up({ profile: "fast", name: "dev", ttl: "1h" });
+    assert.deepEqual([got.exit, got.debt, got.problem, got.session?.name, got.session?.managed], [0, false, undefined, "dev", true]);
+    const lease = got.session?.lease ?? "";
+    assert.deepEqual((await b.ls()).sessions.map((s) => [s.lease, s.debt]), [[lease, false]]);
+    assert.deepEqual((await b.status()).leases.map((l) => [l.kind, l.debt]), [["session", false]]);
+    for (const call of [b.collect(lease), b.apply(lease), b.cancel({ lease })]) {
+      const refused = await call;
+      assert.deepEqual([refused.exit, refused.problem?.next], [4, `burst down ${lease}`]);
+    }
+    const twice = await b.up({ profile: "fast", name: "dev" });
+    assert.deepEqual([twice.exit, twice.debt, twice.problem?.next, twice.session], [4, false, "burst ls", undefined]);
+    const ended = await b.down({ name: "dev" });
+    assert.deepEqual([ended.exit, ended.debt, ended.sessions.map((s) => [s.lease, s.phase])], [0, false, [[lease, "deleted"]]]);
+    assert.deepEqual([(await b.down({ lease })).exit, (await b.down({ name: "dev" })).problem?.code, (await b.down({ all: true })).sessions], [0, "not_found", []]);
+    assert.equal((await b.ls({ all: true })).sessions.length, 1);
+    const refused = await b.up({ profile: "fast", ttl: "1m" });
+    assert.deepEqual([refused.exit, refused.debt, refused.problem?.code], [4, false, "usage"]);
+  });
 });

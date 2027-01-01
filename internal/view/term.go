@@ -32,6 +32,9 @@ func Frame(s Snapshot, now time.Time) []byte {
 	for _, r := range rows[:min(len(rows), maxFrame)] {
 		line(rowText(r, now))
 	}
+	for _, text := range sessionLines(s, now) {
+		line(text)
+	}
 	b.WriteString("\r\x1b[2K" + Summary(s))
 	if s.Live {
 		b.WriteString(". Stop it: burst cancel --wave " + s.Wave)
@@ -135,7 +138,21 @@ func Table(s Snapshot, now time.Time) string {
 		fmt.Fprintf(&b, "%d more jobs, see: burst status --wave %s\n", more, s.Wave)
 	}
 	b.WriteString(Summary(s) + "\n")
+	for _, text := range sessionLines(s, now) {
+		b.WriteString(text + "\n")
+	}
 	return b.String()
+}
+
+func sessionLines(s Snapshot, now time.Time) []string {
+	if len(s.Sessions) == 0 {
+		return nil
+	}
+	out := []string{"Open sessions, end one with: burst down LEASE"}
+	for _, x := range s.Sessions {
+		out = append(out, fmt.Sprintf("  %-21s  %-24s %-14s %-14s %6s", x.Lease, short(x.Name, 24), short(x.Profile, 14), x.State, countdown(x.Expires.Sub(now))))
+	}
+	return out
 }
 
 // Changes gives one line for each job whose state moved. The first look names no queued job.

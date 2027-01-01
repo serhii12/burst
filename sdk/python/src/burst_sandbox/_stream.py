@@ -15,6 +15,7 @@ from ._records import (
     ExitCode,
     ReapReportRecord,
     ResultRecord,
+    SessionRecord,
     StatusRecord,
     VerdictRecord,
 )
@@ -70,6 +71,7 @@ _BY_EVENT: Final = {
     "result": "ResultRecord",
     "done": "DoneRecord",
     "status": "StatusRecord",
+    "session": "SessionRecord",
     "error": "ErrorRecord",
     "version": "VersionRecord",
     "demo": "DemoRecord",
@@ -142,17 +144,22 @@ _ORDER: Final[dict[str, tuple[str, ...]]] = {
     "reap": ("ReapReportRecord", "ErrorRecord"),
     "doctor": ("CheckRecord*", "ErrorRecord"),
     "cancel": ("ErrorRecord",),
+    "up": ("SessionRecord", "ErrorRecord"),
+    "ls": ("SessionRecord*", "ErrorRecord"),
+    "down": ("SessionRecord*", "ErrorRecord"),
 }
 
 
 class Seen:
     """Everything that a command said, but for its events. Those would grow with the log."""
 
-    def __init__(self, command: str) -> None:
+    def __init__(self, command: str, many: bool = False) -> None:
         self._command = command
+        self._many = many  # the call names no single session, so it may find none
         self._order = _ORDER.get(command, ())  # what may still come
         self.results: list[ResultRecord] = []
         self.leases: list[StatusRecord] = []
+        self.sessions: list[SessionRecord] = []
         self.checks: list[CheckRecord] = []
         self.done: DoneRecord | None = None
         self.verdict: VerdictRecord | None = None
@@ -187,6 +194,9 @@ class Seen:
                 return copy.deepcopy(self.results[-1])
             case "StatusRecord":
                 self.leases.append(cast(StatusRecord, record))
+            case "SessionRecord":
+                self.sessions.append(cast(SessionRecord, record))
+                self.debt = self.debt or bool(record["debt"])
             case "CheckRecord":
                 self.checks.append(cast(CheckRecord, record))
             case "DoneRecord":
@@ -220,8 +230,12 @@ class Seen:
         if self.done is not None or self.problem is not None:
             return True
         match self._command:
-            case "status" | "cancel":
+            case "status" | "cancel" | "ls":
                 return exit == 0
+            case "up":
+                return exit == 0 and len(self.sessions) == 1 and "opened_at" in self.sessions[0]
+            case "down":  # one that is closed says nothing about the others
+                return exit == 0 and (self._many or len(self.sessions) == 1) and all(s["phase"] in ("deleted", "abandoned") for s in self.sessions)
             case "apply":
                 return exit == 0 and self.verdict is not None
             case "reap":
@@ -234,4 +248,6 @@ class Seen:
 
 #: The commands that can leave a sandbox behind when they break.
 HOLDS: Final = frozenset({"run", "wave", "collect", "reap"})
+#: They print no progress, so a silent end says nothing about their sandboxes.
+SILENT: Final = frozenset({"up", "down"})
 EXITS: Final[frozenset[int]] = frozenset(get_args(ExitCode))

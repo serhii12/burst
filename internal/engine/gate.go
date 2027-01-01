@@ -121,6 +121,7 @@ type offer struct {
 	window time.Time // when a full window of starts has room again
 	full   bool
 	stuck  int
+	taken  int // lanes that only open sessions fill
 }
 
 func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, ttl time.Duration) (offer, error) {
@@ -158,6 +159,8 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 			case l.hopeless(b):
 				o.stuck++
 				g.apply(p, gateEvent{kind: debtStays})
+			case b.Occupied:
+				o.taken++
 			default:
 				soon(l.again, l.state == laneReask)
 			}
@@ -172,6 +175,8 @@ func (g *gate) look(ctx context.Context, profiles []Profile, draft lease.Lease, 
 			return o, nil
 		case denied.Stuck: // comes first, because no cooldown brings a slot back
 			o.stuck++
+		case denied.Occupied: // nor does one end a session
+			o.taken++
 		case denied.Ask:
 			g.apply(p, gateEvent{kind: windowFilled, again: denied.RetryAt})
 			soon(denied.RetryAt, true)
@@ -232,10 +237,12 @@ func (g *gate) place(ctx context.Context, profiles []Profile, draft lease.Lease,
 		if err != nil || o.held != nil {
 			return o.held, o.p, err
 		}
-		if len(o.causes)+o.stuck == len(profiles) {
+		if len(o.causes)+o.stuck+o.taken == len(profiles) {
 			// A refusal of the account doesn't make its old sandboxes go away.
 			if o.stuck > 0 || g.owed(ctx, profiles, draft) {
 				o.causes = append(o.causes, errStuck)
+			} else if o.taken > 0 {
+				o.causes = append(o.causes, errOccupied)
 			}
 			return nil, Profile{}, &noCapacity{errors.Join(o.causes...)}
 		}

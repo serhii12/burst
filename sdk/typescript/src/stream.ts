@@ -1,6 +1,6 @@
 import { FORMS } from "./records.gen.js";
 import type {
-  CheckRecord, DemoRecord, DoneRecord, ErrorRecord, EventRecord, ExitCode, ReapReportRecord, ResultRecord, StatusRecord, VerdictRecord, VersionRecord,
+  CheckRecord, DemoRecord, DoneRecord, ErrorRecord, EventRecord, ExitCode, ReapReportRecord, ResultRecord, SessionRecord, StatusRecord, VerdictRecord, VersionRecord,
 } from "./records.gen.js";
 
 /** The longest record that the SDK takes. A log event of burst is far smaller. */
@@ -43,6 +43,7 @@ interface Kinds {
   ResultRecord: ResultRecord;
   DoneRecord: DoneRecord;
   StatusRecord: StatusRecord;
+  SessionRecord: SessionRecord;
   VerdictRecord: VerdictRecord;
   ReapReportRecord: ReapReportRecord;
   CheckRecord: CheckRecord;
@@ -57,6 +58,7 @@ const BY_EVENT: Readonly<Record<string, keyof Kinds>> = {
   result: "ResultRecord",
   done: "DoneRecord",
   status: "StatusRecord",
+  session: "SessionRecord",
   error: "ErrorRecord",
   version: "VersionRecord",
   demo: "DemoRecord",
@@ -135,12 +137,19 @@ const ORDER: Readonly<Record<string, readonly string[]>> = {
   reap: ["ReapReportRecord", "ErrorRecord"],
   doctor: ["CheckRecord*", "ErrorRecord"],
   cancel: ["ErrorRecord"],
+  up: ["SessionRecord", "ErrorRecord"],
+  ls: ["SessionRecord*", "ErrorRecord"],
+  down: ["SessionRecord*", "ErrorRecord"],
 };
+
+/** up and down print no progress, so a silent end says nothing about their sandboxes. */
+export const SILENT: readonly string[] = ["up", "down"];
 
 /** Everything that a command said, but for its events. Those would grow with the log. */
 export class Seen {
   readonly results: ResultRecord[] = [];
   readonly leases: StatusRecord[] = [];
+  readonly sessions: SessionRecord[] = [];
   readonly checks: CheckRecord[] = [];
   done: DoneRecord | undefined;
   verdict: VerdictRecord | undefined;
@@ -151,10 +160,13 @@ export class Seen {
   /** Whether any record said that a sandbox may still exist. Nothing takes that back. */
   debt = false;
   readonly #command: string;
+  readonly #many: boolean;
   #at = 0; // the place in ORDER
 
-  constructor(command: string) {
+  /** many: the call names no single session, so it may find none. */
+  constructor(command: string, many = false) {
     this.#command = command;
+    this.#many = many;
   }
 
   /** Whether burst told its end itself. A crash looks like exit code 2 and tells nothing. */
@@ -178,6 +190,10 @@ export class Seen {
         break;
       case "StatusRecord":
         this.leases.push(record);
+        break;
+      case "SessionRecord":
+        this.sessions.push(record);
+        if (record.debt) this.debt = true;
         break;
       case "CheckRecord":
         this.checks.push(record);
@@ -216,7 +232,12 @@ export class Seen {
     switch (this.#command) {
       case "status":
       case "cancel":
+      case "ls":
         return exit === 0;
+      case "up":
+        return exit === 0 && this.sessions.length === 1 && this.sessions.every((s) => s.opened_at !== undefined);
+      case "down": // one that is closed says nothing about the others
+        return exit === 0 && (this.#many || this.sessions.length === 1) && this.sessions.every((s) => s.phase === "deleted" || s.phase === "abandoned");
       case "apply":
         return exit === 0 && this.verdict !== undefined;
       case "reap":
