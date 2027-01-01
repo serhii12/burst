@@ -12,6 +12,7 @@ paths = [
   '''^internal/source/source_test\.go$''',
   '''^internal/provider/providertest/cloud\.go$''',
   '''^internal/app/.*_test\.go$''',
+  '''^internal/guest/guest_test\.go$''',
   '''^internal/provider/.*_test\.go$''',
   '''^internal/engine/.*_test\.go$''',
 ]
