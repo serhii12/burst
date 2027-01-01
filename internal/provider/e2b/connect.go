@@ -371,7 +371,7 @@ set -m || exit 125
 exec 3>&-
 ( set +m; sleep "$2"; t=$?; trap '' TERM; kill -STOP -- "-$p"; kill -KILL -- "-$p" || exit 0; [ "$t" -eq 0 ] || exit 125; exit 124 ) </dev/null >/dev/null 2>&1 & w=$!
 set +m
-wait "$p"; r=$?; kill -TERM -- "-$w"; wait "$w"; case $? in 124) r=124 ;; 125) r=125 ;; esac; exit "$r"`
+wait "$p"; r=$?; kill -TERM "$w"; wait "$w"; s=$?; kill -TERM -- "-$w"; case $s in 124) r=124 ;; 125) r=125 ;; esac; exit "$r"`
 
 func startFrame(script string, seconds int64) ([]byte, error) {
 	type process struct {

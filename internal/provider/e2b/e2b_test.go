@@ -1711,6 +1711,31 @@ func TestDeleteEndsTheCommand(t *testing.T) {
 	}
 }
 
+// TestACanceledWatchdogKillsNothing: a group gets its signal one process after the other, so the
+// watchdog could see its sleep die first and take that for the deadline. A crowd makes that likely.
+func TestACanceledWatchdogKillsNothing(t *testing.T) {
+	dir := t.TempDir()
+	if err := errors.Join(syscall.Mkfifo(dir+"/ready", 0o600), os.WriteFile(dir+"/sleep", []byte(`#!/bin/sh
+i=0; while [ $i -lt 200 ]; do /bin/sleep 20 & i=$((i+1)); done
+echo > "${0%/*}/ready"
+wait $!
+`), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	for _, bash := range slices.Repeat([]string{"bash", "/bin/bash"}, 3) {
+		cmd := exec.CommandContext(t.Context(), bash, "--noprofile", "--norc", "-p", "-c", execSupervisor, "burst", "/bin/sleep 20 >/dev/null 2>&1 & echo $!; read -r _ < '"+dir+"/ready'; exit 7", "20")
+		cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin"}
+		out, _ := cmd.Output()
+		pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if left := syscall.Kill(pid, syscall.SIGKILL); left != nil || cmd.ProcessState.ExitCode() != 7 {
+			t.Errorf("%s: %v, and the process that the command left behind: %v", bash, cmd.ProcessState, left)
+		}
+	}
+}
+
 func TestAScriptIsNoOption(t *testing.T) {
 	for name, sh := range map[string]string{"Bash in its POSIX mode": "/bin/bash --posix", "dash": "/bin/dash"} {
 		t.Run(name, func(t *testing.T) {
