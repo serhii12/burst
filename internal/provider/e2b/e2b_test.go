@@ -1715,14 +1715,11 @@ wait $!
 		t.Fatal(err)
 	}
 	for _, bash := range slices.Repeat([]string{"bash", "/bin/bash"}, 3) {
-		cmd := exec.CommandContext(t.Context(), bash, "--noprofile", "--norc", "-p", "-c", execSupervisor, "burst", "/bin/sleep 20 >/dev/null 2>&1 & echo $!; read -r _ < '"+dir+"/ready'; exit 7", "20")
+		life := providertest.NewLifeline(t)
+		cmd := exec.CommandContext(t.Context(), bash, "--noprofile", "--norc", "-p", "-c", execSupervisor, "burst", "sh -c '"+providertest.HoldLifeline+"' x '"+life.Path+"' >/dev/null 2>&1 & read -r _ < '"+dir+"/ready'; exit 7", "20")
 		cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin"}
-		out, _ := cmd.Output()
-		pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if left := syscall.Kill(pid, syscall.SIGKILL); left != nil || cmd.ProcessState.ExitCode() != 7 {
+		cmd.Run()
+		if left := syscall.Kill(life.PID(), syscall.SIGKILL); left != nil || cmd.ProcessState.ExitCode() != 7 {
 			t.Errorf("%s: %v, and the process that the command left behind: %v", bash, cmd.ProcessState, left)
 		}
 	}

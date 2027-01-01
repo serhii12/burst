@@ -64,40 +64,52 @@ func NewShellGuest(t testing.TB) *ShellGuest {
 	return g
 }
 
-// Nobody can wait for a process that isn't a child. A pipe that it holds open ends with it.
+// Nobody can wait for a process that isn't a child. A pipe that it holds open ends with it, and a
+// second one, which only the test holds open, ends the process with the test.
 type Lifeline struct {
 	Path string
 
-	t testing.TB
-	r *bufio.Reader
+	t        testing.TB
+	r        *bufio.Reader
+	own      *os.File
+	hold     *os.File
+	patience time.Duration
 }
 
-const HoldLifeline = `exec 3>"$1"; echo $$ >&3; exec sleep 20`
+const HoldLifeline = `exec 3>"$1"; echo $$ >&3; exec cat "$1.end"`
 
 func NewLifeline(t testing.TB) *Lifeline {
 	t.Helper()
-	l := &Lifeline{Path: filepath.Join(t.TempDir(), "life"), t: t}
-	if err := syscall.Mkfifo(l.Path, 0o600); err != nil {
+	l := &Lifeline{Path: filepath.Join(t.TempDir(), "life"), t: t, patience: 20 * time.Second}
+	open := func(path string, flag int) *os.File {
+		f, err := os.OpenFile(path, flag, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	if err := errors.Join(syscall.Mkfifo(l.Path, 0o600), syscall.Mkfifo(l.Path+".end", 0o600)); err != nil {
 		t.Fatal(err)
 	}
+	l.hold, l.own = open(l.Path+".end", os.O_RDWR), open(l.Path, os.O_RDWR)
+	l.r = bufio.NewReader(open(l.Path, os.O_RDONLY))
+	t.Cleanup(func() {
+		os.Remove(l.Path) // before the close, or a late process would wait for a reader for good
+		os.Remove(l.Path + ".end")
+		l.own.Close()
+		l.hold.Close()
+		io.Copy(io.Discard, l.r)
+	})
 	return l
 }
 
 func (l *Lifeline) PID() int {
 	l.t.Helper()
-	never := time.AfterFunc(20*time.Second, func() { // or a process that never starts would block the open for good
-		if w, err := os.OpenFile(l.Path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-			w.Close()
-		}
-	})
+	never := time.AfterFunc(l.patience, func() { l.own.Close() })
 	defer never.Stop()
-	f, err := os.Open(l.Path)
-	if err != nil {
-		l.t.Fatal(err)
-	}
-	l.t.Cleanup(func() { f.Close() })
-	l.r = bufio.NewReader(f)
 	line, err := l.r.ReadString('\n')
+	l.own.Close()
 	pid, bad := strconv.Atoi(strings.TrimSpace(line))
 	if err = errors.Join(err, bad); err != nil {
 		l.t.Fatal(err)
@@ -105,7 +117,14 @@ func (l *Lifeline) PID() int {
 	return pid
 }
 
-func (l *Lifeline) End() { io.Copy(io.Discard, l.r) }
+func (l *Lifeline) End() {
+	l.t.Helper()
+	never := time.AfterFunc(l.patience, func() { l.hold.Close() })
+	io.Copy(io.Discard, l.r)
+	if !never.Stop() {
+		l.t.Error("the process ended only with the test")
+	}
+}
 
 // HookTimeoutBin returns a bin directory with a timeout -k shim only on hosts that lack one (such as stock macOS).
 func HookTimeoutBin(t testing.TB) string {

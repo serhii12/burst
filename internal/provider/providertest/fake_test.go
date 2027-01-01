@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1014,25 +1013,23 @@ func (c *complaints) Errorf(format string, args ...any) {
 }
 
 func TestDestroySaysThatItIsBlind(t *testing.T) {
-	for name, ps := range map[string]string{"a broken ps": "exit 1", "a ps that hangs": "exec sleep 20", "a ps with a child": "sleep 9 & wait"} {
+	for name, ps := range map[string]string{"a broken ps": "exit 1", "a ps that hangs": "exec sleep 20", "a ps with a child": "(" + HoldLifeline + ") & wait"} {
 		t.Run(name, func(t *testing.T) {
 			heard := &complaints{TB: t}
 			g := NewShellGuest(heard)
 			g.killPIDOnly = true
 			bin := t.TempDir()
-			if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\n"+ps+"\n"), 0o700); err != nil {
+			if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\nset -- '"+NewLifeline(t).Path+"'\n"+ps+"\n"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 			begun := time.Now()
-			res, err := g.spawn(t.Context(), []string{"bash", "-c", "sleep 20 >/dev/null 2>&1 & echo $!"}, time.Second)
+			life := NewLifeline(t)
+			_, err := g.spawn(t.Context(), []string{"bash", "-c", `sh -c "$2" x "$1" >/dev/null 2>&1 &`, "x", life.Path, HoldLifeline}, time.Second)
 			if took := time.Since(begun); err != nil || took > time.Second {
 				t.Errorf("the command took %s: %v", took, err)
 			}
-			pid, err := strconv.Atoi(strings.TrimSpace(string(res.Stdout)))
-			if err != nil {
-				t.Fatal(err)
-			}
+			pid := life.PID()
 			begun = time.Now()
 			g.Destroy()
 			if took := time.Since(begun); took > 7*time.Second {
@@ -1071,13 +1068,13 @@ func TestDestroyMissesAnOwnSession(t *testing.T) {
 	g.killPIDOnly = true
 	noted, unknown := NewLifeline(t), NewLifeline(t)
 	if _, err := g.spawn(t.Context(), []string{"bash", "-c", `mkdir burst; own() { perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c "$@" >/dev/null 2>&1 & }
-own 'echo $$ > burst/pid; exec 3>"$1"; echo $$ >&3; exec sleep 30' x "$1"; own "$3" x "$2"`, "x", noted.Path, unknown.Path, HoldLifeline}, 10*time.Second); err != nil {
+own "echo \$\$ > burst/pid; $3" x "$1"; own "$3" x "$2"`, "x", noted.Path, unknown.Path, HoldLifeline}, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	noted.PID()
 	pid := unknown.PID()
 	g.Destroy()
-	noted.End() // without Destroy this takes longer than the other process lives
+	noted.End()
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		t.Errorf("the process that Destroy can't know: %v", err)
 	}
@@ -1092,7 +1089,7 @@ func TestDestroyEndsARecordedProcessFirst(t *testing.T) {
 	life, ended := NewLifeline(t), make(chan struct{})
 	go func() {
 		defer close(ended)
-		g.spawn(t.Context(), []string{"bash", "-c", `mkdir burst; perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c 'echo $$ > burst/pid; exec 3>"$1"; echo $$ >&3; exec sleep 8' x "$1" &`, "x", life.Path}, time.Minute)
+		g.spawn(t.Context(), []string{"bash", "-c", `mkdir burst; perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c "echo \$\$ > burst/pid; $2" x "$1" &`, "x", life.Path, HoldLifeline}, 8*time.Second)
 	}()
 	life.PID()
 	begun := time.Now()
@@ -1101,4 +1098,60 @@ func TestDestroyEndsARecordedProcessFirst(t *testing.T) {
 		t.Errorf("Destroy waited %s for a process that it can end", took)
 	}
 	<-ended
+}
+
+type doomed struct {
+	testing.TB
+	last []func()
+}
+
+func (d *doomed) Cleanup(f func()) { d.last = append(d.last, f) }
+
+func (d *doomed) Fatal(...any) { runtime.Goexit() }
+
+// TestAFailedTestLeavesNoProcess: a process that waits for a pipe of a test that is over would wait
+// for good, and nobody would look for it.
+func TestAFailedTestLeavesNoProcess(t *testing.T) {
+	for name, tt := range map[string]struct {
+		before, after bool
+		body          func(quiet, held *Lifeline)
+	}{
+		"a sibling never starts": {true, false, func(quiet, held *Lifeline) { quiet.PID(); held.PID() }},
+		"nobody reads the pipe":  {true, false, func(_, held *Lifeline) { held.t.Fatal() }},
+		"it starts too late":     {false, true, func(_, held *Lifeline) { held.t.Fatal() }},
+		"the test has its PID":   {true, false, func(_, held *Lifeline) { held.PID(); held.t.Fatal() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := &doomed{TB: t}
+			quiet, held := NewLifeline(d), NewLifeline(d)
+			quiet.patience = 100 * time.Millisecond
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", "-c", HoldLifeline, "x", held.Path)
+			start := func(now bool) {
+				if now {
+					if err := cmd.Start(); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			start(tt.before)
+			over := make(chan struct{})
+			go func() {
+				defer close(over)
+				defer func() {
+					for _, f := range slices.Backward(d.last) {
+						f()
+					}
+				}()
+				tt.body(quiet, held)
+			}()
+			<-over
+			start(tt.after)
+			if cmd.Wait(); ctx.Err() != nil {
+				t.Error("the process goes on without its test")
+			}
+		})
+	}
 }
