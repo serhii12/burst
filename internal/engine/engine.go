@@ -171,6 +171,7 @@ func (e *Engine) ask(ctx context.Context, profiles []Profile) []PreflightResult 
 type Choice struct {
 	Profiles []string
 	Posture  provider.Posture
+	GitHub   bool // whether each of them may have a GitHub login
 }
 
 func (e *Engine) Check(names []string, ttl time.Duration, sourceBytes int64) (Choice, error) {
@@ -178,9 +179,10 @@ func (e *Engine) Check(names []string, ttl time.Duration, sourceBytes int64) (Ch
 	if err != nil {
 		return Choice{}, err
 	}
-	c := Choice{Posture: profiles[0].posture()}
+	c := Choice{Posture: profiles[0].posture(), GitHub: true}
 	for _, p := range profiles {
 		c.Profiles = append(c.Profiles, p.Name)
+		c.GitHub = c.GitHub && slices.Contains(p.Provider.Traits().Secrets, provider.SecretGitHub)
 	}
 	return c, nil
 }

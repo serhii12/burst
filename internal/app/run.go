@@ -207,7 +207,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 		return 0, refuse(codeConfig, "burst doctor", err)
 	}
 	if chosen.Posture != provider.PostureStrict {
-		if err := forAgents(j, all); err != nil {
+		if err := forAgents(j, chosen, all); err != nil {
 			return 0, refuse(codeUsage, "", err)
 		}
 		w.MaxAttempts = cmp.Or(j.attempts, 1)
@@ -260,7 +260,7 @@ func (a *app) jobs(ctx context.Context, j jobFlags, parallel int, tasks func(eng
 
 // A start that is repeated pays for the tokens of the agent twice, and in its sandbox only the cloud
 // may hand out a key.
-func forAgents(j jobFlags, all []engine.Task) error {
+func forAgents(j jobFlags, c engine.Choice, all []engine.Task) error {
 	if j.late {
 		return errors.New("--retry-after-start is only for a strict profile, because an agent would be paid twice")
 	}
@@ -269,23 +269,59 @@ func forAgents(j jobFlags, all []engine.Task) error {
 			if p := rawKey(v.Value); p != "" {
 				return fmt.Errorf("--env-file: %s looks like a raw key (%s...), and a profile for agents takes none", v.Key, p)
 			}
+			if c.Posture != provider.PostureAgentLogin || v.Value == "" {
+				continue
+			}
+			if paidName(v.Key) {
+				return fmt.Errorf("--env-file: %s is for a paid key, and an agent would use and bill it before the subscription", v.Key)
+			}
+			if !c.GitHub && githubLogin(v) {
+				return fmt.Errorf("--env-file: %s is for a GitHub login, and the profile has no allow_github", v.Key)
+			}
 		}
 	}
 	return nil
 }
 
+func paidName(key string) bool {
+	switch key {
+	case "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "AZURE_OPENAI_API_KEY", "CODEX_API_KEY", "MOONSHOT_API_KEY", "KIMI_API_KEY":
+		return true
+	}
+	return false
+}
+
+func githubLogin(v guest.EnvVar) bool {
+	switch v.Key {
+	case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITHUB_PAT":
+		return true
+	}
+	for word := range strings.FieldsFuncSeq(v.Value, func(r rune) bool { return !alphanumeric(r) && r != '_' }) {
+		for _, p := range []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"} {
+			if strings.HasPrefix(word, p) || strings.Contains(word, "_"+p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func rawKey(value string) (prefix string) {
-	for _, p := range []string{"sk-ant-", "sk-proj-", "boat_", "box_", "bxd_", "bxdm_", "dtn_", "fm2_", "e2b_"} {
+	for _, p := range []string{"sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-", "boat_", "box_", "bxd_", "bxdm_", "dtn_", "fm2_", "e2b_"} {
 		if strings.Contains(value, p) {
 			return p
 		}
 	}
-	// These two are also ordinary text, as in "as-is" or "peak-load", so the rest must look random too: long,
+	// These are also ordinary text, as in "as-is" or "peak-load", so the rest must look random too: long,
 	// and more than lower case letters.
 	for word := range strings.FieldsFuncSeq(value, func(r rune) bool { return !alphanumeric(r) && r != '-' }) {
 		parts := strings.Split(word, "-")
 		for i, part := range parts[1:] {
-			if before := parts[i]; (before == "ak" || before == "as") && len(part) >= minShortKey && strings.ContainsFunc(part, func(r rune) bool { return r < 'a' }) {
+			before := parts[i]
+			if slices.Contains(parts[:i+1], "sk") { // one of a family has a name in between, as in sk-kimi-
+				before = "sk"
+			}
+			if (before == "ak" || before == "as" || before == "sk") && len(part) >= minShortKey && strings.ContainsFunc(part, func(r rune) bool { return r < 'a' }) {
 				return before + "-"
 			}
 		}

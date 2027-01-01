@@ -579,6 +579,47 @@ func TestEachFormOfALoginStaysInTheSandbox(t *testing.T) {
 	}
 }
 
+// TestNoPaidKeyGoesToALogin: the scan of the guest runs before the env file is there, so it can't see one.
+func TestNoPaidKeyGoesToALogin(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "boat")
+	sim := h.clouds["boat"]
+	sim.AddAgentEnvironment()
+	long := strings.Repeat("aB3x", 10)
+	env := filepath.Join(h.home, "env")
+	run := func(line string) (int, string) {
+		os.WriteFile(env, []byte(line+"\n"), 0o600)
+		code, out, errs := h.run("run", "--profile", "boat", "--repo", h.repo, "--size", "s", "--no-patch", "--env-file", env, "--", "true")
+		if strings.Contains(out+errs, long) {
+			t.Errorf("%.12s: the value is in the output", line)
+		}
+		return code, errs
+	}
+	h.boatOptions(`{"org":"acct-boat",` + logins + `}`)
+	for line, why := range map[string]string{
+		"OPENAI_API_KEY=sk-" + "svcacct-" + long: "sk-svcacct-", "ANTHROPIC_API_KEY=" + long: "paid key", "OPENAI_API_KEY=" + long: "paid key", "MOONSHOT_API_KEY=" + long: "paid key",
+		"KIMI_API_KEY=" + long: "paid key", "CODEX_API_KEY=" + long: "paid key", "ANTHROPIC_AUTH_TOKEN=" + long: "paid key",
+		"X=sk-" + "ant-api03-" + long: "sk-ant-", "X=sk-" + "proj-" + long: "sk-proj-", "X=sk-" + long: "sk-", "X=sk-" + "kimi-" + long: "sk-",
+		"GH_TOKEN=github_pat_" + long: "allow_github", "GITHUB_TOKEN=x": "allow_github", "X=ghp_" + long: "allow_github", "X=https://u:ghs_" + long + "@github.com": "allow_github", "X=gho_" + long: "gho_",
+	} {
+		if code, errs := run(line); code != 4 || !strings.Contains(errs, why) || len(sim.Requests("", "")) != 0 {
+			t.Errorf("%.20s: exit %d, %d requests, %s", line, code, len(sim.Requests("", "")), errs)
+		}
+	}
+	if code, errs := run("OPENAI_API_KEY=\nSHADER=highp_float\nNOTE=task-" + "list-of-the-day"); code != 0 {
+		t.Errorf("harmless: exit %d %s", code, errs)
+	}
+	passGitHub(sim)
+	h.boatOptions(`{"org":"acct-boat",` + logins + `,"allow_github":true}`)
+	if code, errs := run("GH_TOKEN=github_pat_" + long); code != 0 {
+		t.Errorf("allowed GitHub: exit %d %s", code, errs)
+	}
+	made := len(sim.Requests("POST", ""))
+	if code, errs := run("OPENAI_API_KEY=" + long); code != 4 || len(sim.Requests("POST", "")) != made {
+		t.Errorf("a paid key with GitHub: exit %d %s", code, errs)
+	}
+}
+
 func passGitHub(sim *providertest.Cloud) {
 	env := sim.Environments[1]
 	env["passGithub"] = true
@@ -3032,9 +3073,10 @@ func TestOnlyARealKeyIsRefusedForAnAgent(t *testing.T) {
 		"ak-": false, "as-internationalization": false, "has-" + key: false, "alias-" + key: false, "as-a-service-with-a-long-name-of-many-words": false,
 		"ak-" + key: true, "as-" + key: true, "https://ak-" + key + ":as-" + key + "@x.example": true, "Bearer as-" + key: true, "id=ak-" + key + ";": true,
 		"x-ak-" + key: true, "sk-ant-" + "api03-x": true, "e2b_" + key: true,
+		"task-" + key: false, "sk-" + key: true, "sk-kimi-" + key: true, "sk-learn-and-other-packages": false, "sk-" + "svcacct-x": true, "sk-" + "admin-x": true,
 	} {
 		tasks := []engine.Task{{Job: guest.Job{Env: []guest.EnvVar{{Key: "NAME", Value: value}}}}}
-		if err := forAgents(jobFlags{}, tasks); (err != nil) != raw || err != nil && strings.Contains(err.Error(), key) {
+		if err := forAgents(jobFlags{}, engine.Choice{}, tasks); (err != nil) != raw || err != nil && strings.Contains(err.Error(), key) {
 			t.Errorf("%q: %v", value, err)
 		}
 	}
