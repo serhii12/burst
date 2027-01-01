@@ -2,17 +2,17 @@
 
 These tables show what `burst` can do, what it cannot do and how each part was tested. A live test uses a real account and costs money. A simulator is a local copy of a provider API.
 
-Release `v0.1.0` is live on [GitHub Releases](https://github.com/serhii12/burst/releases/tag/v0.1.0) with signed macOS and Linux binaries. The TypeScript and Python SDK packages are not on npm or PyPI yet.
+Release `v0.2.0` is live on [GitHub Releases](https://github.com/serhii12/burst/releases/tag/v0.2.0) with signed macOS and Linux binaries. The TypeScript and Python SDK packages are not on npm or PyPI yet.
 
 ## Verified live on real clouds
 
-Each provider below passed both checks with its stock image.
+Each provider below passed its contract test, a complete job run, and a timed session run (`burst up`, `burst ls`, `burst down`) with its stock image.
 
-| Provider | Verified | Contract test | Complete job |
+| Provider | Verified | Contract test | Complete job and session |
 |---|---|---|---|
-| [Boat](providers/boat.md) | 2026-12-31 | `TestLiveConformance/boat` | `burst run`, `burst apply`, then `burst reap` |
-| [boxd](providers/boxd.md), built with `-tags experimental_adapters` | 2026-12-31 | `TestLiveConformance/boxd` | `burst run`, `burst apply`, then `burst reap` |
-| [Heaven](providers/heaven.md) | 2027-01-01 | `TestLiveConformance/heaven` | `burst run`, `burst apply`, then `burst reap` |
+| [Boat](providers/boat.md) | 2027-01-01 | `TestLiveConformance/boat` | `burst run`, `burst apply`, `burst up`, `burst down`, then `burst reap` |
+| [boxd](providers/boxd.md), built with `-tags experimental_adapters` | 2027-01-01 | `TestLiveConformance/boxd` | `burst run`, `burst apply`, `burst up`, `burst down`, then `burst reap` |
+| [Heaven](providers/heaven.md) | 2027-01-01 | `TestLiveConformance/heaven` | `burst run`, `burst apply`, `burst up`, `burst down`, then `burst reap` |
 
 The contract test is in [internal/app/live_test.go](../internal/app/live_test.go). To run it on your account, see [Live checks](../README.md#live-checks-make-live).
 
@@ -30,7 +30,7 @@ No row in this table proves that a real account works.
 | Fork a golden template on [Boat](providers/boat.md#fork-a-golden-template) with `fork_of`, and never delete the template | [fork_test.go](../internal/provider/boat/fork_test.go), [app_test.go](../internal/app/app_test.go) |
 | Delete expired sandboxes, and leave a sandbox without a valid signature alone | [reap_test.go](../internal/engine/reap_test.go) |
 | Follow a wave with `burst watch` or `burst ui`, and change nothing. No test used a real browser | [view_test.go](../internal/app/view_test.go), [serve_test.go](../internal/view/serve_test.go) |
-| Open a session with `burst up`, keep it through each sweep, and delete it with `burst down` or at its expiry. No test used a real account | [session_test.go](../internal/app/session_test.go), [session_test.go](../internal/engine/session_test.go) |
+| Open a session with `burst up`, keep it through each sweep, and delete it with `burst down` or at its expiry. Boat, `boxd` and Heaven also passed live session runs; the other providers used simulators | [session_test.go](../internal/app/session_test.go), [session_test.go](../internal/engine/session_test.go) |
 | Run a hook once as a user without root, hide its output, and keep the processes that it starts | [hook_test.go](../internal/guest/hook_test.go) |
 | Keep a session when an older `burst` shares the state directory | [session_test.go](../internal/lease/session_test.go) |
 | Finish and delete every sandbox of a wave while nobody reads the output | [wire_test.go](../internal/app/wire_test.go) |
