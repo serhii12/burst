@@ -3,6 +3,7 @@ package providertest
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -773,6 +774,87 @@ func TestBoatForksWhileItLists(t *testing.T) {
 	for _, id := range ids {
 		if vm := c.vm(id); id != Template && (!vm.fork || !slices.Equal(vm.guest.Env, []string{"ASCII_TOKEN=" + AsciiToken}) || obj(vm.body["env"])["TEMPLATE_VAR"] != "x") {
 			t.Errorf("%s: %+v", id, vm)
+		}
+	}
+}
+
+func TestTheCheckerReadsAForm(t *testing.T) {
+	a := LoadSpec(t, "daytona-toolbox")
+	const line = "--b\r\n"
+	part := func(head string) string { return line + "Content-Disposition: form-data; " + head + "\r\n\r\nx\r\n" }
+	for name, tt := range map[string]struct {
+		kind, body, want string
+	}{
+		"one file":     {"multipart/form-data; boundary=b", part(`name="file"; filename="payload"`) + "--b--\r\n", ""},
+		"two files":    {"multipart/form-data; boundary=b", part(`name="file"; filename="a"`) + part(`name="file"; filename="b"`) + "--b--\r\n", "2 parts"},
+		"no file":      {"multipart/form-data; boundary=b", "--b--\r\n", "0 parts"},
+		"another name": {"multipart/form-data; boundary=b", part(`name="data"; filename="a"`) + "--b--\r\n", `part "data"`},
+		"a value":      {"multipart/form-data; boundary=b", part(`name="file"`) + "--b--\r\n", `part "file"`},
+		"a cut form":   {"multipart/form-data; boundary=b", part(`name="file"; filename="a"`), "cut"},
+		"no form":      {"application/octet-stream", "x", "Content-Type"},
+	} {
+		r, err := http.NewRequestWithContext(t.Context(), "POST", "https://x.test/files/upload?path=/a&atomic=true", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", tt.kind)
+		bad := strings.Join(a.CheckRequest(r, "/files/upload", []byte(tt.body)), "; ")
+		if (bad == "") != (tt.want == "") || !strings.Contains(bad, tt.want) {
+			t.Errorf("%s: %q, want %q", name, bad, tt.want)
+		}
+	}
+}
+
+func TestTheCheckerWantsAWholeReply(t *testing.T) {
+	a := LoadSpec(t, "daytona")
+	for body, want := range map[string]string{`{"id":"sbx_1","status":"deleting"}`: "", `{"id":"sbx_1"}`: "misses status", `{"id":1,"status":"x"}`: "want [string]"} {
+		bad := strings.Join(a.CheckWholeReply("DELETE", "/sandboxes/sbx_1", 202, json.RawMessage(body)), "; ")
+		if (bad == "") != (want == "") || !strings.Contains(bad, want) {
+			t.Errorf("%s: %q, want %q", body, bad, want)
+		}
+	}
+	if bad := a.CheckReply("DELETE", "/sandboxes/sbx_1", 202, json.RawMessage(`{"id":"sbx_1"}`)); len(bad) != 0 {
+		t.Errorf("the other check wants a whole reply too: %q", bad)
+	}
+	if bad := a.CheckWholeReply("DELETE", "/sandboxes/sbx_1", 204, nil); len(bad) != 1 || !strings.Contains(bad[0], "HTTP 204") {
+		t.Errorf("a status that nobody documents: %q", bad)
+	}
+}
+
+// TestTheDaytonaDocumentsHoldTheirFields names each field that decides about a sandbox.
+func TestTheDaytonaDocumentsHoldTheirFields(t *testing.T) {
+	for doc, hash := range map[string]string{
+		"daytona":         "897a96c49bba668ced8adfe06fec4594b920ddc6066d7db8c2de40e5a76dd258",
+		"daytona-toolbox": "2147ef165d387f846469d7d48307eefd91ca3bfa14477fa826c3852ddafb2f26",
+	} {
+		if src := obj(LoadSpec(t, doc).doc["x-burst-source"]); src["sha256"] != hash || src["url"] == nil || src["fetched"] == nil {
+			t.Errorf("%s comes from %v", doc, src)
+		}
+	}
+	control, toolbox := LoadSpec(t, "daytona"), LoadSpec(t, "daytona-toolbox")
+	for _, tt := range []struct {
+		doc            *Spec
+		schema, fields string
+	}{
+		{control, "Sandbox", "version create_timeout_at deleted_at forked_from imported_from persistent spot port_map toolbox_proxy_url lifecycle_policy labels"},
+		{control, "LifecyclePolicy", "timeout_at idle_timeout_at idle_expiry_seconds on_timeout wake_on_request"},
+		{control, "UpdateSandboxLifecyclePolicyRequest", "timeout_seconds on_timeout idle_expiry_seconds wake_on_request"},
+		{control, "CreateSandboxRequest", "image idempotency_key create_timeout_seconds wait_seconds cores_max memory_max_mib disk_max_mib network_policy"},
+		{control, "NetworkPolicy", "status desired applied desired_revision applied_revision applied_start_id error"},
+		{control, "ProjectApiKey", "project_id project_permissions sync_to_v0 revoked_at expires_at"},
+		{control, "ProjectBudget", "monthly_limit_cents spent_cents exceeded_at stop_at"},
+		{control, "SandboxSearchPage", "sandboxes next_cursor total total_relation"},
+		{control, "SandboxAccessToken", "access_token token_type expires_at operations ports"},
+		{toolbox, "ProcessRecord", "id state reason exitCode tag"},
+		{toolbox, "ProcessLogsResponse", "frames nextCursor truncatedHead eof"},
+		{toolbox, "FileInfo", "path size isDir"},
+	} {
+		known := node{}
+		tt.doc.fields(node{"$ref": "#/components/schemas/" + tt.schema}, known)
+		for name := range strings.FieldsSeq(tt.fields) {
+			if known[name] == nil {
+				t.Errorf("%s has no %s", tt.schema, name)
+			}
 		}
 	}
 }
