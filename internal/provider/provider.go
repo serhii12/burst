@@ -147,6 +147,9 @@ func (p *Posture) UnmarshalText(text []byte) error {
 	return nil
 }
 
+// SecretGitHub in Traits.Secrets allows the GitHub login of the user next to the ones for agents.
+const SecretGitHub = "GH_TOKEN"
+
 type Traits struct {
 	Provider       string
 	Account        AccountKey

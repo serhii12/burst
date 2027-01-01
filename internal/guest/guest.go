@@ -23,6 +23,7 @@ const (
 	ReportFile = "out/report.tar"
 
 	startAcks = 100
+	loginWait = 10 // seconds
 )
 
 type ExecFunc func(ctx context.Context, script string, timeout time.Duration) (provider.ExecResult, error)
@@ -93,15 +94,15 @@ func (g *Guest) Probe(ctx context.Context, o ProbeOptions) (ProbeResult, error) 
 	return r, nil
 }
 
-// AgentScan looks for logins that no posture allows. With the proxy posture a real model key counts too,
-// because only a placeholder may be there, and each of the secrets has to be one.
+// AgentScan looks for logins that the posture doesn't allow, and for the one that an agent needs. With the
+// proxy posture each of the secrets has to be a placeholder. Else the only one is provider.SecretGitHub.
 func (g *Guest) AgentScan(ctx context.Context, p provider.Posture, secrets []string) error {
 	for i, s := range secrets {
 		if !provider.ValidSecret(s) { // never quoted, because it may be the secret itself
 			return provider.Reject(provider.FaultConfig, "", "exec", "secret %d has no valid name", i+1)
 		}
 	}
-	out, err := g.run(ctx, "agent-scan", 30*time.Second, vars{"U": g.user, "MODE": p.String(), "SECRETS": strings.Join(secrets, " ")}, agentScript)
+	out, err := g.run(ctx, "agent-scan", 30*time.Second, vars{"U": g.user, "MODE": p.String(), "SECRETS": strings.Join(secrets, " "), "WAIT": strconv.Itoa(loginWait)}, agentScript)
 	if err != nil {
 		return err
 	}
@@ -293,7 +294,7 @@ type vars map[string]string
 func prelude(step string, v vars) string {
 	var b strings.Builder
 	b.WriteString("# burst:" + step + "\nLC_ALL=C; export LC_ALL\n")
-	for _, k := range []string{"W", "U", "GU", "NEED", "DOCKER", "MINFREE", "SHA", "BASE", "FMT", "O", "MAX", "PATCH", "BIN", "MAXP", "MAXR", "BODY", "LAUNCH", "ACK", "MODE", "SECRETS"} {
+	for _, k := range []string{"W", "U", "GU", "NEED", "DOCKER", "MINFREE", "SHA", "BASE", "FMT", "O", "MAX", "PATCH", "BIN", "MAXP", "MAXR", "BODY", "LAUNCH", "ACK", "MODE", "SECRETS", "WAIT"} {
 		if val, ok := v[k]; ok {
 			b.WriteString(k + "=" + quote(val) + "\n")
 		}

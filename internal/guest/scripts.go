@@ -86,13 +86,37 @@ holds() { # a file that is there and can't be read counts as a hit
   [ -f "$1" ] && [ -r "$1" ] || return 0
   tr -d ' \t\r' < "$1" | grep -Eq "$2"
 }
-cloud='(gh[opusr]|npm|boat|bxdm?|dtn|fm2)_[A-Za-z0-9]{16}|github_pat_|glpat-|xox[a-z]-|A[KS]IA[A-Z0-9]{12}|tskey-'
+has() { # a file that can't be read proves no login
+  [ -f "$1" ] && [ -r "$1" ] && tr -d ' \t\r' < "$1" | grep -Eq "$2"
+}
+cloud='(npm|boat|bxdm?|dtn|fm2)_[A-Za-z0-9]{16}|glpat-|xox[a-z]-|A[KS]IA[A-Z0-9]{12}|tskey-'
 model='sk-ant-(oat|ort|api|sid)|sk-proj-'
+paid='sk-ant-(api|admin)|sk-proj-|sk-svcacct-|sk-admin-'
+hosts=.config/gh/hosts.yml
+case "$MODE $SECRETS " in
+  agent_login*' GH_TOKEN '*) hosts= ;;
+  *) cloud="$cloud|gh[opusr]_[A-Za-z0-9]{16}|github_pat_" ;;
+esac
 h2=
 [ -z "$U" ] || eval "h2=~$U"
+logged_in() { # as the job user, whose home may differ from the one of this shell
+  case ${CLAUDE_CODE_OAUTH_TOKEN-} in sk-ant-oat?*) return 0 ;; esac
+  [ -z "${KIMI_CODE_ACCESS_TOKEN-}" ] || return 0
+  me=${h2:-${HOME:-/nonexistent}}
+  ! has "$me/.claude/.credentials.json" '"accessToken":"[^"]' || return 0
+  ! has "$me/.codex/auth.json" '"(access|refresh)_token":"[^"]' || return 0
+  for f in "$me"/.kimi-code/credentials/*; do
+    ! has "$f" '"access_token":"[^"]' || return 0
+  done
+  return 1
+}
+if [ "$MODE" = agent_login ]; then # Boat writes some logins only soon after the start
+  i=0
+  until logged_in || [ "$i" -ge "$WAIT" ]; do i=$((i+1)); sleep 1; done
+fi
 for h in "${HOME:-/nonexistent}" "$h2"; do
   [ -n "$h" ] || continue
-  for f in .config/gh/hosts.yml .pypirc .cargo/credentials .cargo/credentials.toml .terraform.d/credentials.tfrc.json \
+  for f in $hosts .pypirc .cargo/credentials .cargo/credentials.toml .terraform.d/credentials.tfrc.json \
     .config/gcloud/credentials.db .config/gcloud/access_tokens.db .config/gcloud/application_default_credentials.json \
     .azure/msal_token_cache.json .azure/accessTokens.json .local/share/tailscale/tailscaled.state; do
     [ ! -s "$h/$f" ] || taint "$f"
@@ -100,6 +124,11 @@ for h in "${HOME:-/nonexistent}" "$h2"; do
   ! holds "$h/.npmrc" '_auth|_password' || taint .npmrc
   ! holds "$h/.docker/config.json" '"auth":"[^"]|"identitytoken":"[^"]|"credsStore":"[^"]' || taint .docker/config.json
   ! holds "$h/.kube/config" '^(-)?(token|password|client-key|client-key-data|exec|auth-provider):' || taint .kube/config
+  if [ "$MODE" = agent_login ]; then # Claude Code and Codex take a paid key before a subscription
+    for f in .claude/.credentials.json .claude/settings.json .claude.json .codex/auth.json; do
+      ! holds "$h/$f" "$paid|\"(OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|primaryApiKey)\":\"[^\"]" || taint raw_api_key
+    done
+  fi
   [ "$MODE" = agent_proxy ] || continue
   for f in .claude/.credentials.json .codex/auth.json; do
     ! holds "$h/$f" "$model|\"refresh_?[Tt]oken\":\"[^\"]" || taint raw_agent_secret
@@ -108,9 +137,14 @@ done
 [ ! -s /var/lib/tailscale/tailscaled.state ] || taint tailscaled.state
 ! env | grep -Eq "(^|[^A-Za-z0-9])($cloud)" || taint cloud_token_in_env
 [ "$MODE" != agent_proxy ] || ! env | grep -Eq "(^|[^A-Za-z0-9])($model)" || taint raw_agent_secret
+if [ "$MODE" = agent_login ]; then
+  [ -z "${ANTHROPIC_API_KEY-}${ANTHROPIC_AUTH_TOKEN-}${OPENAI_API_KEY-}" ] || taint raw_api_key
+  ! env | grep -Eq "(^|[^A-Za-z0-9])($paid)" || taint raw_api_key
+fi
 # No raw key is no proof of a login. Only the placeholder of the proxy in a credential is one. Its
 # value must be one that FileHoldsToken finds in a patch too, whatever the locale says of a letter.
 missing() { printf 'P0 agent_auth_missing\n'; exit 0; }
+[ "$MODE" != agent_login ] || logged_in || missing
 if [ "$MODE" = agent_proxy ]; then
   [ -n "$SECRETS" ] || env | LC_ALL=C grep -Eq '^[A-Za-z_][A-Za-z0-9_]*_(KEY|TOKEN|SECRET)=bxds_[A-Za-z0-9_-]{8}' || missing
   for s in $SECRETS; do # read by its name, because a line of env can be a part of another value
