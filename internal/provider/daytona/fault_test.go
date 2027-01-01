@@ -180,6 +180,7 @@ func TestFaultsRepeatNothing(t *testing.T) {
 	const hostile = "HOSTILE-dtn-text"
 	for _, err := range []error{
 		status(404, fmt.Sprintf(`{"code":%q,"message":%q,"source":"DAYTONA_API","trace_id":%q}`, hostile, hostile, hostile)),
+		status(400, fmt.Sprintf(`{"code":%q,"message":"m","source":"DAYTONA_API"}`, hostile)),
 		status(409, fmt.Sprintf(`{"code":%q,"message":"m","source":%q}`, hostile, hostile)),
 		status(500, hostile),
 		&provider.Fault{Kind: provider.FaultRetryable, Err: fmt.Errorf("malformed HTTP response %q", hostile)},

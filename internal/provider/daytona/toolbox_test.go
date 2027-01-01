@@ -612,7 +612,9 @@ func (c *slowCloud) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	route := r.Method + " " + strings.TrimPrefix(r.URL.Path, "/sandboxes/sbx_1")
-	c.calls = append(c.calls, route)
+	if c.calls = append(c.calls, route); len(c.calls) > 2000 {
+		return nil, errors.New("too many requests")
+	}
 	ended := !c.begun.IsZero() && time.Since(c.begun) >= c.life
 	process := `{"id":"proc_1","tag":"l-1","state":"running","truncatedHead":false}`
 	if ended {

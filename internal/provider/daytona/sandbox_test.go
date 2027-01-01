@@ -440,6 +440,15 @@ func TestIdleDefaultIsNotReady(t *testing.T) {
 	a := adapter(t, c, nil)
 	ref, s := started(t, a)
 	flawed(t, a, ref, s.Owner, provider.FaultConfig, "idle_armed")
+	c.ProjectIdleDefault = 0
+	for value, armed := range map[int]bool{0: true, 60: true, -1: false} {
+		c.Detail = func(s map[string]any) { inner(t, s, "lifecycle_policy")["idle_expiry_seconds"] = value }
+		if armed {
+			flawed(t, a, ref, s.Owner, provider.FaultConfig, "idle_armed")
+		} else if obs, err := a.Inspect(t.Context(), ref); err != nil || obs.Phase != provider.PhaseReady {
+			t.Errorf("idle expiry %d: %+v %v", value, obs, err)
+		}
+	}
 }
 
 // TestAQueuedCreateHasADeadline: without one the cloud may start the sandbox a day after its lease.
@@ -602,10 +611,17 @@ func TestExposedPortsAreIsolationFaults(t *testing.T) {
 	c := providertest.NewDaytona(t, false)
 	a := adapter(t, c, nil)
 	ref, s := started(t, a)
-	c.Detail = func(s map[string]any) {
-		s["port_map"] = []any{map[string]any{"vm_port": 3000, "host_port": 3000, "proto": "tcp"}}
+	for about, change := range map[string]func(map[string]any){
+		"one": func(s map[string]any) {
+			s["port_map"] = []any{map[string]any{"vm_port": 3000, "host_port": 3000, "proto": "tcp"}}
+		},
+		"a null":        func(s map[string]any) { s["port_map"] = nil },
+		"no word of it": func(s map[string]any) { delete(s, "port_map") },
+	} {
+		t.Log(about)
+		c.Detail = change
+		flawed(t, a, ref, s.Owner, provider.FaultIsolation, "ports_exposed")
 	}
-	flawed(t, a, ref, s.Owner, provider.FaultIsolation, "ports_exposed")
 }
 
 // TestForkedOrImportedSandboxRejected: a copy has the labels of its source, so its proof is somebody else's.

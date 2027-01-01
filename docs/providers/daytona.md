@@ -85,6 +85,7 @@ A Mode B host needs a key with `read:sandboxes` and `delete:sandboxes`, and no p
 
 - The network is closed by default, so `pnpm install` fails until you add its registry to `allow_domains`.
 - Daytona opens the TLS of each host in `allow_domains` and signs it with its own certificate. A tool with its own list of certificates fails. Put such a host into `passthrough_domains` too.
+- Keep the clock of your machine right. When it is more than 2 minutes ahead, the deadline of each sandbox looks too early, and no job starts. `burst doctor` compares the clock.
 - One source can have 32 MiB. A higher `max_source_bytes` has no effect.
 - A budget of the project is no hard cap. Daytona checks it late and has a grace period. `burst doctor` shows it when the key has `read:spending`.
 - `burst` refuses a sandbox that is a fork or an import, or that has an open port. A reaper shows an alert for a copy and does not delete it.
@@ -106,7 +107,8 @@ These points come from documents and a simulator. `burst` stops or keeps the lea
 | The user `burst` has no root rights and can write to its home | Checks the home before each job, but not the rights |
 | The host of the toolbox in each region | Accepts only `https://api.daytona.com/toolbox` |
 | How an open network reads back, as `null` or as rules | Accepts both |
-| `port_map` is empty for a sandbox without open ports | Refuses the sandbox when it is not empty |
+| A closed network reads back with `"allow_domains": []` | Refuses the sandbox when it says `null` |
+| `port_map` is empty for a sandbox without open ports | Refuses the sandbox when it is not empty or is missing |
 | A background process lives on after its command, also for more than 11 minutes | Reports the job as lost when it is gone |
 | Uploads of up to 32 MiB arrive in one piece | Compares the size after each upload |
 | Daytona deletes a sandbox soon after its deadline, in any state | Needs the [reaper](../../README.md#clean-up-with-the-reaper) as for each provider |

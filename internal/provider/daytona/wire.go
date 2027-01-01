@@ -200,7 +200,7 @@ type machine struct {
 	deleted           time.Time
 	ephemeral         bool
 	origin            string // what it is a copy of
-	ports             int
+	ports             int    // -1 when the reply has none
 	toolbox           string
 	life              lifecycle
 }
@@ -216,7 +216,10 @@ func (r record) machine() machine {
 		id: need[string](r, "id"), status: need[string](r, "status"), cause: either[string](r, "error"), version: -1,
 		labels: r.labels(), created: either[time.Time](r, "created_at"), startBy: either[time.Time](r, "create_timeout_at"),
 		deleted: either[time.Time](r, "deleted_at"), toolbox: either[string](r, "toolbox_proxy_url"),
-		ports: len(either[[]json.RawMessage](r, "port_map")),
+		ports: -1,
+	}
+	if open := maybe[[]json.RawMessage](r, "port_map"); open != nil {
+		m.ports = len(*open)
 	}
 	if m.status == "" {
 		r.refuse()
@@ -234,8 +237,9 @@ func (r record) machine() machine {
 		m.origin = "imported_sandbox"
 	}
 	if life, ok := r.inner("lifecycle_policy"); ok {
-		idle := either[int64](life, "idle_expiry_seconds") > 0 || !either[time.Time](life, "idle_timeout_at").IsZero()
-		m.life = lifecycle{action: either[string](life, "on_timeout"), end: either[time.Time](life, "timeout_at"), idle: idle}
+		idle := maybe[int64](life, "idle_expiry_seconds")
+		armed := idle != nil && *idle != -1 || !either[time.Time](life, "idle_timeout_at").IsZero()
+		m.life = lifecycle{action: either[string](life, "on_timeout"), end: either[time.Time](life, "timeout_at"), idle: armed}
 	}
 	return m
 }
