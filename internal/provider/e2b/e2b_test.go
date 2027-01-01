@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -1627,9 +1628,13 @@ func TestSupervisorIgnoresTheTemplate(t *testing.T) {
 	if err := os.WriteFile(startup, []byte("set -e\nwait() { exit 77; }\ntrap 'exit 78' EXIT\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for about, bash := range map[string]string{"newest": "bash", "oldest": "/bin/bash"} {
+	for _, bash := range []string{"bash", "/bin/bash"} {
+		version, err := exec.Command(bash, "--noprofile", "--norc", "-c", `printf %s "$BASH_VERSION"`).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, hostile := range []string{"BASH_ENV=" + startup, "SHELLOPTS=errexit", "BASHOPTS=extdebug", "POSIXLY_CORRECT=1", "BASH_FUNC_wait%%=() { exit 77; }", "wait=() { exit 77; }"} {
-			t.Run(about+" Bash, "+strings.SplitN(hostile, "=", 2)[0], func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s %s, ", filepath.Base(bash), version)+strings.SplitN(hostile, "=", 2)[0], func(t *testing.T) {
 				t.Parallel()
 				env := []string{"PATH=/usr/bin:/bin", "HOME=/nowhere", hostile}
 				run := func(name string, args ...string) (string, int) {
@@ -1709,17 +1714,18 @@ func TestDeleteEndsTheCommand(t *testing.T) {
 }
 
 func TestAScriptIsNoOption(t *testing.T) {
-	for _, sh := range []string{"/bin/sh", "/bin/dash"} {
-		if _, err := os.Stat(sh); err != nil {
-			t.Logf("no %s here", sh)
-			continue
-		}
-		for _, script := range []string{"-e 2>/dev/null\necho hi", "+x 2>/dev/null\necho hi", "-- 2>/dev/null\necho hi", "echo hi"} {
-			out, err := exec.CommandContext(t.Context(), "bash", "-p", "-c", strings.ReplaceAll(execSupervisor, "/bin/sh", sh), "burst", script, "5").CombinedOutput()
-			if err != nil || string(out) != "hi\n" {
-				t.Errorf("%s, %q: %q, %v", sh, script, out, err)
+	for name, sh := range map[string]string{"Bash in its POSIX mode": "/bin/bash --posix", "dash": "/bin/dash"} {
+		t.Run(name, func(t *testing.T) {
+			if file, _, _ := strings.Cut(sh, " "); exec.Command(file, "-c", "true").Run() != nil {
+				t.Skipf("no %s here", file)
 			}
-		}
+			for _, script := range []string{"-e 2>/dev/null\necho hi", "+x 2>/dev/null\necho hi", "-- 2>/dev/null\necho hi", "echo hi"} {
+				out, err := exec.CommandContext(t.Context(), "bash", "-p", "-c", strings.ReplaceAll(execSupervisor, "/bin/sh", sh), "burst", script, "5").CombinedOutput()
+				if err != nil || string(out) != "hi\n" {
+					t.Errorf("%q: %q, %v", script, out, err)
+				}
+			}
+		})
 	}
 }
 
