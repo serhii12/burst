@@ -1141,6 +1141,23 @@ func TestAnAgentSandboxWithALoginGetsNoSource(t *testing.T) {
 	})
 }
 
+// TestEachDeclaredSecretIsInTheSandbox: one placeholder is no login for the other secrets of a profile.
+func TestEachDeclaredSecretIsInTheSandbox(t *testing.T) {
+	for names, want := range map[string]int{"ANTHROPIC_API_KEY": ExitOK, "ANTHROPIC_API_KEY GH_TOKEN": ExitInfra, "GH_TOKEN": ExitInfra} {
+		t.Run(names, func(t *testing.T) {
+			t.Parallel()
+			f := agentFake(t)
+			f.T.Secrets = strings.Fields(names)
+			l := newDiskLab(t, profile("one", f))
+			l.realSource()
+			res := l.wave(t.Context(), 0, func(w *WaveSpec) { w.Tasks, w.Profiles = []Task{task("true")}, []string{"one"} })
+			if ls := res[0].Lease; ExitCode(res, false) != want || (f.Calls("put") > 0) != (want == ExitOK) || strings.Contains(ls.Detail, "agent_auth_missing") != (want != ExitOK) || len(f.IDs()) != 0 {
+				t.Errorf("exit %d, %d uploads, left %v, %+v", ExitCode(res, false), f.Calls("put"), f.IDs(), ls)
+			}
+		})
+	}
+}
+
 func TestAPatchOfAnAgentMayHoldNoToken(t *testing.T) {
 	token := "ghp_" + strings.Repeat("aB3x", 9)
 	for posture, want := range map[provider.Posture]lease.Outcome{provider.PostureStrict: lease.OutcomeOK, provider.PostureAgentProxy: lease.OutcomePatchRejected} {
@@ -1210,7 +1227,7 @@ func TestNoAcceptedPlaceholderIsCleanInAPatch(t *testing.T) {
 			vm.Env = []string{"ANTHROPIC_API_KEY=" + value}
 			err := guest.New(func(ctx context.Context, script string, limit time.Duration) (provider.ExecResult, error) {
 				return vm.Exec(ctx, provider.Command{CallID: "scan", Script: script, Timeout: limit})
-			}, vm.WorkDir(), "").AgentScan(t.Context(), provider.PostureAgentProxy)
+			}, vm.WorkDir(), "").AgentScan(t.Context(), provider.PostureAgentProxy, nil)
 			if (err == nil) != login || err != nil && !strings.Contains(err.Error(), "agent_auth_missing") {
 				t.Errorf("the sandbox: %v", err)
 			}

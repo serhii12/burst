@@ -1036,6 +1036,18 @@ func TestACollectScansAnAgentSandboxFirst(t *testing.T) {
 	})
 }
 
+func TestACollectWantsEachDeclaredSecret(t *testing.T) {
+	f := agentFake(t)
+	l := newDiskLab(t, profile("one", f))
+	l.realSource()
+	dead := l.halt(lease.Running)
+	f.T.Secrets = []string{"ANTHROPIC_API_KEY", "GH_TOKEN"}
+	res, err := l.engine.Collect(t.Context(), nil, dead.ID, l.src, false)
+	if err != nil || res.Lease.Outcome != lease.OutcomeInfraFailed || !strings.Contains(res.Lease.Detail, "agent_auth_missing") || len(f.IDs()) != 0 {
+		t.Errorf("left %v, %+v %v", f.IDs(), res.Lease, err)
+	}
+}
+
 // TestAProtectedSandboxOutlivesEveryReaper: a golden template carries the labels of a lease, by an
 // accident or by an attack. Both kinds of reaper report it, and nothing touches it.
 func TestAProtectedSandboxOutlivesEveryReaper(t *testing.T) {

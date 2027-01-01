@@ -94,9 +94,14 @@ func (g *Guest) Probe(ctx context.Context, o ProbeOptions) (ProbeResult, error) 
 }
 
 // AgentScan looks for logins that no posture allows. With the proxy posture a real model key counts too,
-// because only a placeholder may be there, and one has to be.
-func (g *Guest) AgentScan(ctx context.Context, p provider.Posture) error {
-	out, err := g.run(ctx, "agent-scan", 30*time.Second, vars{"U": g.user, "MODE": p.String()}, agentScript)
+// because only a placeholder may be there, and each of the secrets has to be one.
+func (g *Guest) AgentScan(ctx context.Context, p provider.Posture, secrets []string) error {
+	for i, s := range secrets {
+		if !provider.ValidSecret(s) { // never quoted, because it may be the secret itself
+			return provider.Reject(provider.FaultConfig, "", "exec", "secret %d has no valid name", i+1)
+		}
+	}
+	out, err := g.run(ctx, "agent-scan", 30*time.Second, vars{"U": g.user, "MODE": p.String(), "SECRETS": strings.Join(secrets, " ")}, agentScript)
 	if err != nil {
 		return err
 	}
@@ -288,7 +293,7 @@ type vars map[string]string
 func prelude(step string, v vars) string {
 	var b strings.Builder
 	b.WriteString("# burst:" + step + "\nLC_ALL=C; export LC_ALL\n")
-	for _, k := range []string{"W", "U", "GU", "NEED", "DOCKER", "MINFREE", "SHA", "BASE", "FMT", "O", "MAX", "PATCH", "BIN", "MAXP", "MAXR", "BODY", "LAUNCH", "ACK", "MODE"} {
+	for _, k := range []string{"W", "U", "GU", "NEED", "DOCKER", "MINFREE", "SHA", "BASE", "FMT", "O", "MAX", "PATCH", "BIN", "MAXP", "MAXR", "BODY", "LAUNCH", "ACK", "MODE", "SECRETS"} {
 		if val, ok := v[k]; ok {
 			b.WriteString(k + "=" + quote(val) + "\n")
 		}

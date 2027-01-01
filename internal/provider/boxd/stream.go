@@ -23,8 +23,8 @@ const (
 
 func (a *Adapter) reach(ctx context.Context, e errand, ref string) (lane, string, error) {
 	l, id, err := a.find(ctx, e, ref)
-	if err == nil && !a.noVars.Load() {
-		err = a.checkVars(ctx, e)
+	if err == nil && !a.approved(ref) {
+		err = a.checkVars(ctx, e, ref)
 	}
 	if err != nil {
 		return lane{}, "", unsent(err)

@@ -156,6 +156,7 @@ type Traits struct {
 	RunsAsRoot     bool
 	AwakeMiB       int64
 	Posture        Posture
+	Secrets        []string
 }
 
 type AccountInfo struct {

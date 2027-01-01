@@ -62,6 +62,10 @@ func TestExperimentalGate(t *testing.T) {
 	for options, ok := range map[string]bool{
 		`{}`: true, ``: true, `{"region":"nyc","deny_egress":true}`: true, `{"egress":["registry.npmjs.org"],"guest_user":"boxd"}`: true,
 		`{"deny_egress":true,"deny_egress":false}`: false, `{"deny_egress":true,"Deny_Egress":false}`: false, `{"egress":["a.example"],"EGRESS":[]}`: false,
+		`{"egress":["a.example"],"allow_host_bound_secrets":["A_KEY"]}`: true, `{"deny_egress":true,"allow_host_bound_secrets":[]}`: true, `{"allow_host_bound_secrets":["A_KEY"]}`: false, `{"egress":[],"allow_host_bound_secrets":["A_KEY"]}`: false,
+		`{"deny_egress":true,"allow_host_bound_secrets":["A_KEY"]}`: false, `{"egress":["a.example"],"allow_host_bound_secrets":["A_KEY","A_KEY"]}`: false, `{"egress":["a.example"],"allow_host_bound_secrets":[""]}`: false,
+		`{"egress":["a.example"],"allow_host_bound_secrets":["PATH"]}`: false, `{"egress":["a.example"],"allow_host_bound_secrets":"A_KEY"}`: false, `{"egress":["a.example"],"allow_host_bound_secrets":[{"name":"A_KEY"}]}`: false,
+		`{"egress":["a.example"],"allow_host_bound_secrets":["A_KEY"],"Allow_Host_Bound_Secrets":[]}`: false,
 		`{"shared":false}`: false, `{"env":{}}`: false, `{"base_url":"https://x.example"}`: false, `{"deny_egress":true,"egress":["a.example"]}`: false, `{"region":"N Y"}`: false, `[]`: false, `{} {}`: false,
 	} {
 		p, _, err := buildProvider(boxdPart(options))

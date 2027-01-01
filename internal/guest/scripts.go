@@ -110,7 +110,14 @@ done
 [ "$MODE" != agent_proxy ] || ! env | grep -Eq "(^|[^A-Za-z0-9])($model)" || taint raw_agent_secret
 # No raw key is no proof of a login. Only the placeholder of the proxy in a credential is one. Its
 # value must be one that FileHoldsToken finds in a patch too, whatever the locale says of a letter.
-[ "$MODE" != agent_proxy ] || env | LC_ALL=C grep -Eq '^[A-Za-z_][A-Za-z0-9_]*_(KEY|TOKEN|SECRET)=bxds_[A-Za-z0-9_-]{8}' || { printf 'P0 agent_auth_missing\n'; exit 0; }
+missing() { printf 'P0 agent_auth_missing\n'; exit 0; }
+if [ "$MODE" = agent_proxy ]; then
+  [ -n "$SECRETS" ] || env | LC_ALL=C grep -Eq '^[A-Za-z_][A-Za-z0-9_]*_(KEY|TOKEN|SECRET)=bxds_[A-Za-z0-9_-]{8}' || missing
+  for s in $SECRETS; do # read by its name, because a line of env can be a part of another value
+    eval "v=\${$s-}"
+    case $v in bxds_*[!A-Za-z0-9_-]*) missing ;; bxds_????????*) ;; *) missing ;; esac
+  done
+fi
 printf 'A1 ok\n'
 `
 

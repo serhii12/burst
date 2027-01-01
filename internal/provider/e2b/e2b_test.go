@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -900,7 +901,7 @@ func TestConfigRules(t *testing.T) {
 	} {
 		c := good
 		tt.change(&c)
-		if a, err := New(c); (err == nil) != tt.ok || err == nil && (a.Traits() != provider.Traits{Provider: "e2b", Account: account(), MaxTTL: 23*time.Hour + 50*time.Minute, Backstop: provider.BackstopHardDelete, MaxSourceBytes: 512 << 20}) {
+		if a, err := New(c); (err == nil) != tt.ok || err == nil && !reflect.DeepEqual(a.Traits(), provider.Traits{Provider: "e2b", Account: account(), MaxTTL: 23*time.Hour + 50*time.Minute, Backstop: provider.BackstopHardDelete, MaxSourceBytes: 512 << 20}) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}

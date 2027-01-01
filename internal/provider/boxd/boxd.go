@@ -39,17 +39,20 @@ type Config struct {
 	DenyEgress     bool
 	MaxSourceBytes int64
 	Size           provider.Size
+
+	AllowHostBoundSecrets []string
 }
 
 var _ provider.Provider = (*Adapter)(nil)
 
 type Adapter struct {
-	c      Config
-	host   string
-	base   lane
-	dir    atomic.Pointer[directory]
-	slug   atomic.Pointer[string] // org slug from ListOrgs; ListVars requires slug, not org ID
-	noVars atomic.Bool
+	c       Config
+	host    string
+	base    lane
+	dir     atomic.Pointer[directory]
+	org     atomic.Pointer[orgRow] // ListVars wants its slug, not its ID
+	noVars  atomic.Bool
+	checked approvals
 }
 
 func New(c Config) (*Adapter, error) {
@@ -66,6 +69,10 @@ func New(c Config) (*Adapter, error) {
 	if c.DenyEgress && len(c.Egress) > 0 {
 		return nil, errors.New("boxd: set either egress or deny_egress")
 	}
+	if err := checkSecrets(c); err != nil {
+		return nil, err
+	}
+	c.AllowHostBoundSecrets = slices.Sorted(slices.Values(c.AllowHostBoundSecrets))
 	c.Egress = slices.Clone(c.Egress)
 	if len(c.Egress) > maxEgress || slices.ContainsFunc(c.Egress, func(e string) bool { return !plain(e) || len(e) > maxLabel || strings.EqualFold(e, denyAll) }) {
 		return nil, fmt.Errorf("boxd: egress takes at most %d hosts or addresses, use deny_egress for none", maxEgress)
@@ -88,10 +95,14 @@ func New(c Config) (*Adapter, error) {
 }
 
 func (a *Adapter) Traits() provider.Traits {
-	return provider.Traits{
+	t := provider.Traits{
 		Provider: name, Account: a.c.Account, MaxTTL: 23*time.Hour + 50*time.Minute,
 		Backstop: provider.BackstopHardDelete, MaxSourceBytes: a.c.MaxSourceBytes, AwakeMiB: 0,
 	}
+	if a.agent() {
+		t.Posture, t.Secrets = provider.PostureAgentProxy, slices.Clone(a.c.AllowHostBoundSecrets)
+	}
+	return t
 }
 
 func plain(s string) bool {
@@ -110,14 +121,19 @@ func boxSize(s provider.Size) (string, machineSize, bool) {
 	return "", machineSize{}, false
 }
 
-func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
-	info, e, id := provider.AccountInfo{Account: a.c.Account}, errand{op: "preflight"}, a.c.Account.AccountID
-	a.noVars.Store(false) // an old answer must not outlive a check that fails
-	if err := a.member(ctx, e); err != nil {
+func (a *Adapter) Preflight(ctx context.Context) (info provider.AccountInfo, err error) {
+	defer func() {
+		if err != nil {
+			a.revoke() // a good look at the secrets must not outlive a later fault
+		}
+	}()
+	info.Account = a.c.Account
+	e, id := errand{op: "preflight"}, a.c.Account.AccountID
+	if _, err := a.member(ctx, e); err != nil {
 		return info, err
 	}
 	info.VerifiedID = id
-	if err := a.checkVars(ctx, e); err != nil {
+	if err := a.checkVars(ctx, e, ""); err != nil {
 		return info, err
 	}
 	d, err := a.load(ctx, e, true)
@@ -147,59 +163,34 @@ func (a *Adapter) Preflight(ctx context.Context) (provider.AccountInfo, error) {
 	if limit.now >= limit.most {
 		info.Warnings = append(info.Warnings, "the org has no free machine, a create must wait")
 	}
-	info.Warnings = append(info.Warnings, "boxd is experimental: verify on a live cluster and keep a dedicated org with zero variables")
+	keep := "zero variables"
+	if a.agent() {
+		keep = "only the secrets of this profile"
+	}
+	info.Warnings = append(info.Warnings, "boxd is experimental: verify on a live cluster and keep a dedicated org with "+keep)
 	return info, nil
 }
 
-func (a *Adapter) member(ctx context.Context, e errand) error {
+func (a *Adapter) member(ctx context.Context, e errand) (*orgRow, error) {
 	id := a.c.Account.AccountID
 	r, err := unary(ctx, a, call{errand: e, method: listOrgs, lane: a.base, replay: true}, decodeOrgs)
 	if err != nil {
-		return err
+		a.revoke() // an old answer must not outlive a check that fails
+		return nil, err
 	}
 	if i := slices.IndexFunc(r.orgs, func(o orgRow) bool { return o.id == id }); i >= 0 {
-		s := cmp.Or(r.orgs[i].slug, id)
-		a.slug.Store(&s)
-		return nil
+		o := r.orgs[i]
+		o.slug = cmp.Or(o.slug, id)
+		a.org.Store(&o)
+		return &o, nil
 	}
+	a.revoke()
 	f := provider.Reject(provider.FaultConfig, name, e.op, "the key can't see org %q, compare account_id with the IDs of your orgs", id)
 	if slices.ContainsFunc(r.orgs, func(o orgRow) bool { return o.slug == id || o.name == id }) {
 		f.Err = fmt.Errorf("account_id %q is the name of an org, but burst needs its ID", id)
 	}
 	f.Status = http.StatusOK
-	return f
-}
-
-// boxd puts variables of the org or the person into every machine, and no create can keep them out.
-func (a *Adapter) checkVars(ctx context.Context, e errand) error {
-	a.noVars.Store(false)
-	err := a.askVars(ctx, e)
-	a.noVars.Store(err == nil)
-	return err
-}
-
-func (a *Adapter) askVars(ctx context.Context, e errand) error {
-	slug := a.slug.Load()
-	if slug == nil {
-		if err := a.member(ctx, e); err != nil {
-			return err
-		}
-		slug = a.slug.Load()
-	}
-	for _, org := range []string{*slug, ""} {
-		for _, kind := range []string{"env", "secret"} {
-			n, err := unary(ctx, a, call{errand: e, method: listVars, lane: a.base, message: encodeVarsRequest(org, kind), replay: true}, decodeVars)
-			if err != nil {
-				return err
-			}
-			if n > 0 {
-				f := provider.Reject(provider.FaultConfig, name, e.op, "%d variables of the kind %q would reach every sandbox, use an org and an account without any", n, kind)
-				f.Status, f.Code = http.StatusOK, "ambient_vars"
-				return f
-			}
-		}
-	}
-	return nil
+	return nil, f
 }
 
 // Only the name of the machine keeps two creates of one lease apart, so a name that is taken is
@@ -224,8 +215,13 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 	if err != nil {
 		return none, err
 	}
+	if a.agent() {
+		if err := a.checkVars(ctx, e, ""); err != nil {
+			return none, unsent(err)
+		}
+	}
 	r, err := unary(ctx, a, call{errand: e, method: createVM, lane: l, message: createRequest{
-		name: s.Owner.Name(), org: a.c.Account.AccountID, size: size, labels: labels, egress: a.c.Egress,
+		name: s.Owner.Name(), org: a.c.Account.AccountID, size: size, labels: labels, egress: a.c.Egress, secrets: a.c.AllowHostBoundSecrets,
 		deleteAfter: uint64(provider.CeilSeconds(s.TTL+5*time.Minute, 60, 86400)),
 	}.encode()}, decodeCreated)
 	if f := provider.AsFault(err); f != nil && (f.Kind == provider.FaultTerminal && f.Status == http.StatusConflict || f.Kind == provider.FaultConfig && f.Code == "failed_precondition") {
@@ -371,8 +367,10 @@ func (a *Adapter) unfit(m machine, obs provider.Observation) *provider.Fault {
 		return bad(provider.FaultIsolation, "egress_differs", "the sandbox has other egress rules than the profile")
 	case m.spec == nil || m.born == nil:
 		return bad(provider.FaultIsolation, "spec_drift", "the cloud doesn't say what the sandbox was made from")
-	case m.spec.env+m.spec.secrets+m.born.env+m.born.secrets > 0:
+	case m.spec.env+m.born.env > 0 || !a.agent() && len(m.spec.secrets)+len(m.born.secrets) > 0:
 		return bad(provider.FaultIsolation, "has_secrets", "the sandbox got variables or secrets")
+	case !slices.Equal(slices.Sorted(slices.Values(m.spec.secrets)), a.c.AllowHostBoundSecrets) || !slices.Equal(slices.Sorted(slices.Values(m.born.secrets)), a.c.AllowHostBoundSecrets):
+		return bad(provider.FaultIsolation, "secrets_differ", "the sandbox has other secrets than the profile")
 	case !m.spec.bare() || !m.born.bare():
 		return bad(provider.FaultIsolation, "spec_drift", "the sandbox got more than burst asked for")
 	case m.os != "" && m.os != "linux":
@@ -480,6 +478,7 @@ func (a *Adapter) sweep(ctx context.Context, e errand, d *directory, region stri
 // The reply only says that the cloud has begun. The next Inspect brings the proof.
 func (a *Adapter) Delete(ctx context.Context, ref provider.Ref, _ string) (provider.Observation, error) {
 	obs, e := provider.Observation{Ref: ref}, errand{op: "delete", cleanup: true}
+	a.checked.drop(ref.ID)
 	l, id, err := a.find(ctx, e, ref.ID)
 	if err != nil {
 		return obs, err

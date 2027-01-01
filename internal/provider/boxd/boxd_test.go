@@ -360,7 +360,7 @@ func TestPreflightGate(t *testing.T) {
 			if (err == nil) != tt.ok || len(calls) == 0 || calls[len(calls)-1].method != tt.last || info.Account != a.c.Account {
 				t.Fatalf("%s: %+v %v after %d calls", name, info, err, len(calls))
 			}
-			if a.noVars.Load() != (tt.last != "ListVars" && tt.last != "ListOrgs") {
+			if a.noVars.Load() != tt.ok {
 				t.Errorf("%s: remembers no variables: %v", name, a.noVars.Load())
 			}
 			if err != nil {
