@@ -50,6 +50,7 @@ func allowed() map[string][]string {
 		"internal/provider/boxd":     adapter,
 		"internal/provider/agent37":  append(slices.Clone(adapter), "internal/provider/execfs"),
 		"internal/provider/e2b":      adapter,
+		"internal/provider/daytona":  adapter,
 		testSupport:                  {"internal/provider"},
 		"internal/lease":             {"internal/fsx", "internal/provider"},
 		"internal/guest":             {"internal/provider"},
@@ -61,7 +62,7 @@ func allowed() map[string][]string {
 		"internal/archtest":          {},
 		"internal/app": { // the composition root, and the only place that knows a cloud
 			"internal/engine", "internal/provider/heaven", "internal/provider/boat", "internal/provider/instabox",
-			"internal/provider/agent37", "internal/provider/boxd", "internal/provider/e2b", "internal/fsx", "internal/httpx", "internal/gitx", "internal/provider",
+			"internal/provider/agent37", "internal/provider/boxd", "internal/provider/e2b", "internal/provider/daytona", "internal/fsx", "internal/httpx", "internal/gitx", "internal/provider",
 			"internal/lease", "internal/guest", "internal/source", "internal/patch", "internal/release", "internal/view",
 		},
 	}

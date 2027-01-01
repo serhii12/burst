@@ -309,7 +309,7 @@ func secretFree(text string, keys secrets, posture provider.Posture) error {
 			return fmt.Errorf("holds a secret (%s)", rule)
 		}
 		if p := personalLogin(seen); p != "" {
-			return fmt.Errorf("holds a personal login (%s...)", p)
+			return fmt.Errorf("holds a personal login or a cloud key (%s...)", p)
 		}
 		if p := rawKey(seen); p != "" && posture != provider.PostureStrict {
 			return fmt.Errorf("holds what looks like a raw key (%s...), and a profile for agents takes none", p)

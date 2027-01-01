@@ -1,4 +1,4 @@
-# The four clouds, and two experimental ones
+# The four clouds, and three experimental ones
 
 What you need from each cloud, where to click, and what will surprise you. Specs pinned 2026-12-31. Start with the [README](../README.md). For setup steps, follow the [guide of your provider](providers/README.md). For what was tested, see [status.md](status.md).
 
@@ -46,7 +46,7 @@ Two kinds of host need keys:
 | Heaven | Yes | The cloud stops it. The reaper deletes it |
 | Boat | Yes | The cloud archives it. The reaper deletes it |
 | Agent37 | No | Nothing stops a busy machine |
-| boxd, E2B (experimental) | Yes | The cloud deletes it |
+| boxd, E2B, Daytona (experimental) | Yes | The cloud deletes it |
 
 - `burst up` reads the stop time from the sandbox twice: after the boot and right before the handoff. It must be 0 to 20 minutes after the expiry of the lease. Without it, `burst` deletes the sandbox and exits with `2`. No live test has checked this yet.
 - With `require_native_delete` in the policy, only a cloud that deletes by itself can hold a session.
@@ -196,3 +196,36 @@ Nobody has run it against the real E2B yet. It was built from the public E2B doc
 - When the credits run out, a sandbox that runs can still cost money until its deadline.
 - E2B counts only the running sandboxes of a list. If a proxy drops the word that more pages follow, `burst` sees missing running ones and deletes nothing. It can't notice a missing paused one.
 - If E2B doesn't answer a create and shows the new sandbox in its list more than two seconds later, `burst` exits with `3` and keeps the lease open. Run `burst reap` to delete the sandbox. Until then it keeps its slot.
+
+## Daytona (experimental build)
+
+A normal `burst` doesn't contain Daytona and says how to build it in:
+
+```bash
+go install -tags experimental_adapters ./cmd/burst
+```
+
+Nobody has run it against the real Daytona yet. It was built from the public OpenAPI document `2.0.0-alpha.6` and the toolbox document at commit `869b57bf` of `daytona/clients`, and tested against a simulated cloud. The [guide](providers/daytona.md#what-is-unproven) lists each point that only a live test can settle. It is for Daytona v2 only.
+
+| | |
+|---|---|
+| Keys | <https://app.daytona.com/dashboard/keys> |
+| Bill | <https://app.daytona.com/dashboard/billing/wallet> |
+| `account_id` | The ID of the project, a UUID in lower case |
+| Mode A | `read:sandboxes`, `write:sandboxes`, `delete:sandboxes` and `read:limits`. Add `read:spending` to see the budget |
+| Mode B | `read:sandboxes` and `delete:sandboxes` |
+
+```json
+{ "account": "daytona-main", "max_live": 2, "options": { "image": "img_...", "allow_domains": ["registry.npmjs.org"], "allow_uncapped_billing": true } }
+```
+
+- **Give `burst` a project of its own.** Everybody with `write:sandboxes` in a project can change labels, networks and deadlines.
+- `burst` first asks Daytona whose key it has. This costs one more request per process and account. A key of another project would get "not found" for each old sandbox, so `burst` sends nothing else with it. It also refuses a key that Daytona copies to v0.
+- No project key can read the wallet. `burst` shows a warning each time, and runs jobs only with `"allow_uncapped_billing": true`.
+- A Mode A key needs all four rights also for `burst reap` on that host. Without `write:sandboxes` or `read:limits`, `burst` sends nothing else with it.
+- **The network is closed by default.** A job only runs when Daytona says that exactly the rules of the profile are applied. `burst` reads them between two looks at the sandbox, and again before each token and each upload.
+- Commands and files go to the toolbox with a token of one sandbox. It is good for at most five minutes and for nothing else. The project key never goes there.
+- A sandbox has 1, 2 or 4 cores with 4, 8 or 16 GiB, and 10 GiB of disk. One core is 2 vCPU. `burst` sets the limits to the same numbers, so nothing above them is billed.
+- Daytona stops waiting for a free machine after two minutes, and deletes a sandbox by itself at its deadline. The deadline must be 0 to 10 minutes after the expiry of the lease, or no job starts.
+- Only the record of the sandbox with the status `deleted` proves a deletion. A 404 never does. When the record is gone before `burst` has seen it, the lease stays open and `burst` exits with `3`.
+- A search can miss a new sandbox for some seconds. When a create gets no answer and the search doesn't show the sandbox, `burst` exits with `3` and keeps the slot until `burst reap` finds it.

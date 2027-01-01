@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	rulesetVersion = "7"
+	rulesetVersion = "8"
 	ownKeyRule     = "own_provider_key"
 	windowSize     = 1 << 20
 	minOverlap     = 256
@@ -69,6 +69,7 @@ func ruleset() []rule {
 		{id: "heaven_key", prefix: "hprj_", min: 16, extra: "_-", mixed: true},
 		{id: "boxd_key", prefix: "bxd_", min: 32},
 		{id: "boxd_token", prefix: "bxdm_", min: 32},
+		{id: "daytona_key", prefix: "dtn_", min: 20, mixed: true},
 		{id: "google_key", prefix: "AIza", min: 35, extra: "_-"},
 		{id: "gitlab_token", prefix: "glpat-", min: 20, extra: "_-"},
 		{id: "gitlab_token", prefix: "glpat_", min: 20, extra: "_-"},

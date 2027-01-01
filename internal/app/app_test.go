@@ -900,12 +900,14 @@ func TestUsageErrorsMakeNoSandbox(t *testing.T) {
 	os.WriteFile(secret, []byte("A="+providertest.Key+"\n"), 0o600)
 	login := filepath.Join(h.home, "env2")
 	os.WriteFile(login, []byte("A=sk-ant-oat01-xxxx\n"), 0o600)
+	cloudKey := filepath.Join(h.home, "env3")
+	os.WriteFile(cloudKey, []byte("A=dtn_"+strings.Repeat("a1", 16)+"\n"), 0o600)
 	h.stdin = `{"argv":["a"],"shell":true}`
 	run := func(args ...string) []string { return append([]string{"run", "--repo", h.repo}, args...) }
 	for name, args := range map[string][]string{
 		"no command": {}, "no job": run(), "bad flag": run("--nope", "--", "x"), "bad size": run("--size", "xl", "--", "x"),
 		"stray argument": run("x", "--", "y"), "timeout over ttl": run("--ttl", "10m", "--timeout", "9m", "--", "x"), "negative ttl": run("--ttl", "-5m", "--", "x"),
-		"own key in env": run("--env-file", secret, "--", "x"), "login in env": run("--env-file", login, "--", "x"),
+		"own key in env": run("--env-file", secret, "--", "x"), "login in env": run("--env-file", login, "--", "x"), "key of a cloud in env": run("--env-file", cloudKey, "--", "x"),
 		"own key in argv": run("--", "echo", providertest.Key), "report escape": run("--report", "../x", "--", "x"), "patch conflict": run("--no-patch", "--patch", "always", "--", "x"),
 		"binary without config": run("--allow-binary", "--", "x"), "not a repo": {"run", "--repo", h.home, "--", "x"}, "ttl over the cloud": run("--ttl", "48h", "--", "x"),
 		"unknown job field": {"wave", "--repo", h.repo, "--jobs", "-"}, "both wave forms": {"wave", "--jobs", "-", "--shards", "2", "--", "x"},
@@ -2855,6 +2857,7 @@ func TestDocsMatchTheBinary(t *testing.T) {
 		"docs/providers/agent37.md",
 		"docs/providers/boat.md",
 		"docs/providers/boxd.md",
+		"docs/providers/daytona.md",
 		"docs/providers/e2b.md",
 		"docs/providers/heaven.md",
 		"docs/providers/instabox.md",

@@ -1,10 +1,15 @@
 package providertest
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -110,19 +115,50 @@ func (a *Spec) CheckRequest(r *http.Request, path string, body []byte) []string 
 		}
 	}
 	rb := a.resolve(obj(op["requestBody"]))
-	content := obj(rb["content"])
+	content, sent := obj(rb["content"]), r.Header.Get("Content-Type")
 	switch {
 	case content == nil && len(body) > 0:
 		bad = append(bad, "the request must not have a body")
 	case obj(content["application/json"]) != nil:
-		if ct := r.Header.Get("Content-Type"); ct != "application/json" {
-			bad = append(bad, "Content-Type is "+ct)
+		if sent != "application/json" {
+			bad = append(bad, "Content-Type is "+sent)
 		}
 		var v any
 		if err := json.Unmarshal(body, &v); err != nil {
 			return append(bad, "body is not JSON")
 		}
 		bad = append(bad, a.check("body", v, obj(obj(content["application/json"])["schema"]), true)...)
+	case obj(content["multipart/form-data"]) != nil && (len(content) == 1 || strings.HasPrefix(sent, "multipart/")):
+		bad = append(bad, checkForm(sent, body)...)
+	}
+	return bad
+}
+
+// The documents describe a form only in words, and each of them wants one file named "file".
+func checkForm(kind string, body []byte) []string {
+	media, params, err := mime.ParseMediaType(kind)
+	if err != nil || media != "multipart/form-data" {
+		return []string{"Content-Type is " + kind}
+	}
+	var bad []string
+	form, n := multipart.NewReader(bytes.NewReader(body), params["boundary"]), 0
+	for ; ; n++ {
+		p, err := form.NextRawPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err == nil {
+			_, err = io.Copy(io.Discard, p)
+		}
+		if err != nil {
+			return append(bad, "the form is cut")
+		}
+		if p.FormName() != "file" || p.FileName() == "" {
+			bad = append(bad, fmt.Sprintf("part %q is no file named \"file\"", p.FormName()))
+		}
+	}
+	if n != 1 {
+		bad = append(bad, fmt.Sprintf("the form has %d parts, want 1", n))
 	}
 	return bad
 }
@@ -138,10 +174,26 @@ func (a *Spec) checkText(name, v string, s node) []string {
 	if s["type"] == "string" {
 		return a.check(name, v, s, true)
 	}
+	if s["type"] == "boolean" && v != "true" && v != "false" {
+		return []string{name + " is not a boolean"}
+	}
 	return nil
 }
 
 func (a *Spec) CheckReply(method, path string, status int, body any) []string {
+	return a.checkReply(method, path, status, body, false)
+}
+
+// CheckWholeReply also wants each required field and a status that the document names.
+func (a *Spec) CheckWholeReply(method, path string, status int, body any) []string {
+	op, _, _ := a.operation(method, path)
+	if obj(obj(op["responses"])[fmt.Sprint(status)]) == nil {
+		return []string{fmt.Sprintf("HTTP %d is not in the OpenAPI document", status)}
+	}
+	return a.checkReply(method, path, status, body, true)
+}
+
+func (a *Spec) checkReply(method, path string, status int, body any, strict bool) []string {
 	op, _, _ := a.operation(method, path)
 	replies := obj(op["responses"])
 	rep := obj(replies[fmt.Sprint(status)])
@@ -158,7 +210,7 @@ func (a *Spec) CheckReply(method, path string, status int, body any) []string {
 	raw, _ := json.Marshal(body)
 	var v any
 	json.Unmarshal(raw, &v)
-	return a.check("reply", v, schema, false)
+	return a.check("reply", v, schema, strict)
 }
 
 func (a *Spec) fields(s node, into node) (open bool) {

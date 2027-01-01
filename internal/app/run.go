@@ -430,7 +430,7 @@ func checkTask(t engine.Task, ttl time.Duration) error {
 }
 
 func personalLogin(value string) (prefix string) {
-	for _, p := range []string{"sk-ant-oat", "sk-ant-ort", "sk-ant-sid", "gho_", "ghu_", "ghr_", "iboa_", "iba_", "ibssh_", "hcli_"} {
+	for _, p := range []string{"sk-ant-oat", "sk-ant-ort", "sk-ant-sid", "gho_", "ghu_", "ghr_", "iboa_", "iba_", "ibssh_", "hcli_", "dtn_"} {
 		if strings.Contains(value, p) {
 			return p
 		}
@@ -466,7 +466,7 @@ func (a *app) envFile(ctx context.Context, name string, keys secrets) ([]guest.E
 			}
 		}
 		if p := personalLogin(v.Value); p != "" {
-			return nil, fmt.Errorf("%s: %s looks like a personal login (%s...), make a key for this job", name, v.Key, p)
+			return nil, fmt.Errorf("%s: %s looks like a personal login or a cloud key (%s...), make a key for this job", name, v.Key, p)
 		}
 	}
 	return env, nil
