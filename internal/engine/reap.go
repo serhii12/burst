@@ -529,10 +529,11 @@ func (s *sweep) overtake(l lease.Lease) bool {
 		s.receipt(l.RemoteID, l.ID)
 		s.astray(l.ID, l.RemoteID, s.seen.owner[l.RemoteID])
 	case localQueue:
-		if slices.ContainsFunc(s.open, func(r lease.Receipt) bool { return r.RemoteID == l.RemoteID && (r.Lease == l.ID || r.Lease == "") }) {
-			return false // follow goes on with it
+		r := &removal{ref: provider.Ref{ID: l.RemoteID}, lease: l.ID, reason: "expired", done: actDelete, unlisted: true, busy: l, last: latest(l.Expires, s.e.store.LookedAt(l.ID))}
+		if old, known := s.receipt(l.RemoteID, l.ID); known {
+			r.slip, r.reason, r.asked, r.last = true, "finish_delete", old.Asked, latest(r.last, latest(old.Asked, old.Looked))
+			r.ref.DeleteOp, r.brief = old.DeleteOp, old.DeleteOp != ""
 		}
-		r := &removal{ref: provider.Ref{ID: l.RemoteID}, lease: l.ID, reason: "expired", done: actDelete, unlisted: true, busy: l, last: l.Expires}
 		r.enter(delHidden)
 		s.queue = append(s.queue, r)
 		return true

@@ -223,6 +223,119 @@ func TestALiveHolderOffTheList(t *testing.T) {
 	}
 }
 
+// TestARefusedDeletionProvesItsLeaseAgain: the receipt of the first request is no proof for the second one.
+func TestARefusedDeletionProvesItsLeaseAgain(t *testing.T) {
+	for name, tt := range map[string]struct {
+		meanwhile func(l *lab, f *providertest.Fake, ls lease.Lease)
+		want      []string
+		deletes   int
+		left      int
+		receipts  int
+	}{
+		"ours": {nil, []string{"delete:finish_delete"}, 1, 0, 0},
+		"another expiry": {func(l *lab, f *providertest.Fake, ls lease.Lease) {
+			o, err := providertest.TestKeyring(l.t).Sign(provider.Owner{Provider: "fake", AccountID: "a", Pool: l.pool, Lease: ls.ID, Expires: time.Now().Add(time.Hour).UTC().Truncate(time.Second)})
+			if err != nil {
+				l.t.Fatal(err)
+			}
+			relabel(f, ls.RemoteID, o)
+		}, []string{"alert:unverified"}, 0, 1, 1},
+		"gone meanwhile": {func(_ *lab, f *providertest.Fake, ls lease.Lease) { f.Vanish(ls.RemoteID) }, []string{"delete:finish_delete"}, 0, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := providertest.NewFake("a")
+				cloud := &unlisted{f}
+				l := newLab(t, profile("one", cloud))
+				ls := l.session(profile("one", cloud), 4*time.Hour, true)
+				if _, ok, err := l.store.TryAcquire(ls.ID); !ok || err != nil {
+					t.Fatal(ok, err)
+				}
+				time.Sleep(time.Until(ls.Expires.Add(reapOptions().Skew + time.Second)))
+				f.Fail = func(op string, _ int) error {
+					if op == "delete" {
+						return fault(provider.FaultTerminal, provider.EffectRejected)
+					}
+					return nil
+				}
+				rep := l.sweep(cloud, false)
+				if open, err := l.store.Receipts(); !slices.Equal(reasons(rep), []string{"failed:expired"}) || len(open) != 1 || err != nil {
+					t.Fatalf("%+v, receipts %v %v", rep.Accounts, open, err)
+				}
+				f.Fail = nil
+				if tt.meanwhile != nil {
+					tt.meanwhile(l, f, ls)
+				}
+				asked := f.Calls("delete")
+				time.Sleep(time.Minute)
+				rep = l.sweep(cloud, false)
+				open, _ := l.store.Receipts()
+				if n := f.Calls("delete") - asked; !slices.Equal(reasons(rep), tt.want) || n != tt.deletes || len(f.IDs()) != tt.left || len(open) != tt.receipts || rep.Accounts[0].Debt != tt.left {
+					t.Errorf("%+v, %d deletes, left %v, receipts %v", rep.Accounts, n, f.IDs(), open)
+				}
+			})
+		})
+	}
+}
+
+// TestALiveHolderStarvesNobody: each sweep has the time for one look, and the older lease stays held.
+func TestALiveHolderStarvesNobody(t *testing.T) {
+	for name, tt := range map[string]struct {
+		foreign, both bool
+		first         string
+		left          int
+	}{
+		"ours":                   {false, false, "delete:expired", 0},
+		"without a proof":        {true, false, "alert:unverified", 1},
+		"ours, both held":        {false, true, "delete:expired", 0},
+		"no proof and both held": {true, true, "alert:unverified", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := providertest.NewFake("a")
+				cloud := &unlisted{f}
+				l := newLab(t, profile("one", cloud))
+				older := l.session(profile("one", cloud), 4*time.Hour, true)
+				time.Sleep(time.Minute)
+				younger := l.session(profile("one", cloud), 4*time.Hour, true)
+				if _, ok, err := l.store.TryAcquire(older.ID); !ok || err != nil {
+					t.Fatal(ok, err)
+				}
+				if tt.both {
+					if _, ok, err := l.store.TryAcquire(younger.ID); !ok || err != nil {
+						t.Fatal(ok, err)
+					}
+				}
+				if tt.foreign {
+					relabel(f, older.RemoteID, l.stranger("pfedcba9876543210"))
+				}
+				before := l.stored(older.ID)
+				time.Sleep(time.Until(older.Expires.Add(time.Second)))
+				l.sweep(cloud, false) // the younger one is open and gets a look after the expiry of the older one
+				time.Sleep(time.Until(younger.Expires.Add(reapOptions().Skew + time.Second)))
+				for i, want := range [][]string{{tt.first, "pending:out_of_time"}, {"delete:expired", "pending:out_of_time"}} {
+					l.restart(profile("one", cloud))
+					o := reapOptions()
+					o.PerAccount = 5 * time.Second
+					rep, err := l.engine.Reap(t.Context(), o)
+					got := reasons(rep)
+					slices.Sort(got)
+					if open, openErr := l.store.Receipts(); !slices.Equal(got, want) || len(open) != 0 || errors.Join(err, openErr) != nil {
+						t.Errorf("sweep %d: %+v, receipts %v, %v", i+1, rep.Accounts, open, errors.Join(err, openErr))
+					}
+					time.Sleep(time.Minute)
+				}
+				if left := f.IDs(); len(left) != tt.left || slices.Contains(left, younger.RemoteID) {
+					t.Errorf("left %v", left)
+				}
+				if after := l.stored(older.ID); !after.Updated.Equal(before.Updated) || !after.Looked.Equal(before.Looked) {
+					t.Errorf("the lease of a live holder changed: %+v", after)
+				}
+			})
+		})
+	}
+}
+
 func TestAnotherHostKeepsAnOpenSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := providertest.NewFake("a")
