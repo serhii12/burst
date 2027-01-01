@@ -65,7 +65,7 @@ func validWave(wave string) bool {
 }
 
 func (s *Store) CancelWave(wave string) error {
-	if !validWave(wave) || !s.disk.Exists(s.WaveDir(wave)) {
+	if !validWave(wave) || isScratch(wave) || !s.disk.Exists(s.WaveDir(wave)) {
 		return fmt.Errorf("%w: there is no such wave", ErrNotFound) // it may be a key in the wrong place
 	}
 	return s.mark(s.waveMark(wave))
@@ -75,11 +75,19 @@ func (s *Store) WaveCanceled(wave string) bool {
 	return validWave(wave) && s.disk.Exists(s.waveMark(wave))
 }
 
+// ScratchID names a directory for the source of one session. No viewer and no cancel knows it as a wave.
+func ScratchID() string { return "u" + provider.NewLeaseID()[1:] }
+
+func isScratch(id string) bool {
+	rest, ok := strings.CutPrefix(id, "u")
+	return ok && provider.ValidLease("l"+rest)
+}
+
 func (s *Store) LiveWaves() ([]string, error) {
 	entries, err := s.disk.Entries(filepath.Join(s.dir, "waves"))
 	var out []string
 	for _, e := range entries {
-		if !e.Dir || !validWave(e.Name) {
+		if !e.Dir || !validWave(e.Name) || isScratch(e.Name) {
 			continue
 		}
 		lock, free, tryErr := s.disk.TryLock(filepath.Join(s.WaveDir(e.Name), "lock"))
@@ -116,14 +124,26 @@ func (s *Store) Reserve(ctx context.Context, l Lease, lim Limits) (*Held, *Denie
 		return nil, nil, err
 	}
 	defer guard.Unlock()
+	if err := s.nameFree(l); err != nil {
+		return nil, nil, err
+	}
 	now := time.Now().UTC().Round(0)
 	l.Version, l.Phase, l.Cleanup, l.Created = 1, Reserved, CleanupNone, now
+	if l.Kind == KindSession {
+		l.Version = 2
+	}
+	if err := l.Validate(); err != nil {
+		return nil, nil, err
+	}
 	var denied *Denied
 	made := false
 	err = s.UpdateAccount(ctx, l.Account, func(a *Account) error {
 		s.settle(a, now)
 		if denied = a.admit(l, lim, now); denied != nil {
-			denied.Stuck = a.full(l, lim) != "" && !s.anyHolder(a)
+			if a.full(l, lim) != "" {
+				held, managed, stuck := s.slotHealth(a, now)
+				denied.Stuck, denied.Occupied = stuck && !held, managed && !stuck && !held
+			}
 			return nil
 		}
 		err := s.disk.AddDir(s.Path(l.ID))
@@ -160,16 +180,37 @@ func (s *Store) undo(ctx context.Context, h *Held, made bool) error {
 	}))
 }
 
-func (s *Store) anyHolder(a *Account) bool {
-	for id := range a.Live {
-		if _, err := s.Get(id); errors.Is(err, ErrNotFound) {
-			return true
-		}
-		if s.running(id) {
-			return true
+// nameFree needs store.lock. A lease that nobody can read may have the name, so it refuses too.
+func (s *Store) nameFree(l Lease) error {
+	if l.Kind != KindSession || l.Name == "" {
+		return nil
+	}
+	leases, err := s.List()
+	if err != nil {
+		return fmt.Errorf("is the name free: %w", err)
+	}
+	for _, other := range leases {
+		if other.Kind == KindSession && other.Pool == l.Pool && other.Name == l.Name && !other.Phase.Terminal() {
+			return fmt.Errorf("%w: lease %s", ErrNameTaken, other.ID)
 		}
 	}
-	return false
+	return nil
+}
+
+// slotHealth tells a slot that a worker gives back from one that its user keeps, and from a debt.
+func (s *Store) slotHealth(a *Account, now time.Time) (held, managed, stuck bool) {
+	for id := range a.Live {
+		l, err := s.Get(id)
+		switch {
+		case errors.Is(err, ErrNotFound) || s.running(id):
+			held = true
+		case err == nil && l.Managed(now):
+			managed = true
+		default:
+			stuck = true
+		}
+	}
+	return held, managed, stuck
 }
 
 func (s *Store) running(id string) bool {
@@ -222,11 +263,8 @@ func (s *Store) Get(id string) (Lease, error) {
 	if err != nil {
 		return l, fmt.Errorf("read lease: %w", err)
 	}
-	if err := json.Unmarshal(raw, &l); err != nil {
+	if l, err = decode(raw); err != nil {
 		return Lease{}, fmt.Errorf("lease %s is damaged: %w", id, err)
-	}
-	if l.Version != 1 {
-		return Lease{}, fmt.Errorf("lease %s is damaged: it has version %d, this burst reads 1", id, l.Version)
 	}
 	if l.ID != id {
 		return Lease{}, fmt.Errorf("lease %s is damaged: it names another lease", id)
@@ -234,6 +272,40 @@ func (s *Store) Get(id string) (Lease, error) {
 	l = l.mended()
 	if err := l.readable(); err != nil {
 		return Lease{}, fmt.Errorf("lease %s is damaged: %w", id, err)
+	}
+	return l, nil
+}
+
+// sighting counts a field, because package json takes the last of two without a word.
+type sighting struct {
+	n    int
+	text string
+}
+
+func (s *sighting) UnmarshalJSON(raw []byte) error {
+	s.n, s.text = s.n+1, string(raw)
+	return nil
+}
+
+func decode(raw []byte) (Lease, error) {
+	var file struct {
+		Lease
+		Version sighting `json:"version"`
+		Kind    sighting `json:"kind"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return Lease{}, err
+	}
+	l := file.Lease
+	switch {
+	case file.Version.n != 1:
+		return Lease{}, fmt.Errorf("it has %d versions", file.Version.n)
+	case file.Version.text == "1" && file.Kind.n == 0:
+		l.Version, l.Kind = 1, KindJob
+	case file.Version.text == "2" && file.Kind.n == 1 && file.Kind.text == `"session"`:
+		l.Version, l.Kind = 2, KindSession
+	default:
+		return Lease{}, errors.New("it has a version or a kind that this burst doesn't read, so look for a newer burst")
 	}
 	return l, nil
 }
@@ -311,13 +383,13 @@ func (h *Held) Reported() error {
 	return h.commit(next, true)
 }
 
-// After a disk error a new phase is taken back, but facts stay in memory: a remote ID that can't be
+// After a disk error a new phase or an opened session is taken back, but facts stay in memory: a remote ID that can't be
 // written must still reach the delete.
 func (h *Held) commit(next Lease, durable bool) error {
 	old := h.l
 	h.l = next
 	err := h.write(durable)
-	if err != nil && next.Phase != old.Phase {
+	if err != nil && (next.Phase != old.Phase || !next.OpenedAt.Equal(old.OpenedAt)) {
 		h.l = old
 	}
 	return err

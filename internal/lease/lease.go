@@ -10,11 +10,19 @@ const (
 	ErrTransition = Error("phase change not allowed")
 	ErrNotFound   = Error("lease not found on this machine")
 	ErrBusy       = Error("lease is held by a running burst process")
+	ErrNameTaken  = Error("another open session has this name")
 )
 
 type Error string
 
 func (e Error) Error() string { return string(e) }
+
+type Kind string
+
+const (
+	KindJob     Kind = ""
+	KindSession Kind = "session"
+)
 
 type Lease struct {
 	Version int                 `json:"version"`
@@ -25,6 +33,7 @@ type Lease struct {
 	Pool    string              `json:"pool"`
 	Account provider.AccountKey `json:"account"`
 	Profile string              `json:"profile"`
+	Kind    Kind                `json:"kind,omitempty"`
 
 	Phase     Phase     `json:"phase"`
 	Attempt   int       `json:"attempt"`
@@ -32,6 +41,7 @@ type Lease struct {
 	Created   time.Time `json:"created"`
 	Updated   time.Time `json:"updated"`
 	Expires   time.Time `json:"expires"`
+	OpenedAt  time.Time `json:"opened_at,omitzero"`
 	AwakeMiB  int64     `json:"awake_mib,omitempty"`
 
 	Posture   provider.Posture `json:"posture,omitempty"`
@@ -88,3 +98,9 @@ func (l Lease) Ref() provider.Ref {
 func (l Lease) Debt() bool {
 	return !l.Phase.Terminal() && l.Phase != Reserved
 }
+
+func (l Lease) Managed(now time.Time) bool {
+	return l.Kind == KindSession && l.Phase == Ready && !l.OpenedAt.IsZero() && now.Before(l.Expires)
+}
+
+func (l Lease) CleanupDebt(now time.Time) bool { return l.Debt() && !l.Managed(now) }

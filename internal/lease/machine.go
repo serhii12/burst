@@ -103,6 +103,9 @@ func Step(l Lease, ev Event) (Lease, error) {
 	if err == nil {
 		err = next.Validate()
 	}
+	if err == nil && next.Kind != l.Kind {
+		err = misfit(l, "the kind can't change")
+	}
 	if err != nil {
 		return l, err
 	}
@@ -179,6 +182,23 @@ func (e BootEnds) step(l Lease) (Lease, error) {
 	l, err := l.enter(Ready)
 	l.WorkDir, l.CreateOp = e.WorkDir, ""
 	return l, err
+}
+
+type SessionOpened struct{ At time.Time }
+
+func (e SessionOpened) step(l Lease) (Lease, error) {
+	switch {
+	case l.Kind != KindSession || l.Phase != Ready:
+		return l, misfit(l, "there is no session to open")
+	case !l.OpenedAt.IsZero():
+		return l, misfit(l, "the session is open already")
+	case l.RemoteID == "" || l.WorkDir == "" || l.Outcome != OutcomeNone || l.DeleteOp != "":
+		return l, misfit(l, "the session isn't ready for its user")
+	case e.At.IsZero() || e.At.Location() != time.UTC:
+		return l, misfit(l, "the session needs the time in UTC")
+	}
+	l.OpenedAt = e.At.Round(0)
+	return l, nil
 }
 
 type JobBegins struct {
@@ -319,6 +339,36 @@ func (e NothingCreated) step(l Lease) (Lease, error) {
 	return l.with(e.Work), err
 }
 
+// Each version has one kind, so an older burst refuses a session instead of taking it for a job.
+func (l Lease) versioned() bool {
+	return l.Version == 1 && l.Kind == KindJob || l.Version == 2 && l.Kind == KindSession
+}
+
+func (l Lease) sessionOnly() error {
+	opened := !l.OpenedAt.IsZero()
+	switch {
+	case l.Kind != KindSession && opened:
+		return misfit(l, "only a session can be opened")
+	case l.Kind != KindSession:
+		return nil
+	case l.Wave != "" || l.Index != nil:
+		return misfit(l, "a session belongs to no wave")
+	case l.Phase == Running || l.Phase == Collecting || l.StartAck || !l.RunUntil.IsZero() || l.TimeoutNS != 0 || l.MaxLog != 0 || l.LogOffset != 0:
+		return misfit(l, "a session runs no job")
+	case l.PatchSHA != "" || l.PatchBytes != 0 || l.Verdict != "" || l.Unreviewed || l.NoPatch || l.NeedPatch || l.AllowBinary || len(l.Skipped) > 0:
+		return misfit(l, "a session has no patch")
+	case l.Report || l.MaxReport != 0 || len(l.Reports) > 0:
+		return misfit(l, "a session has no report")
+	case l.Exit != nil || l.Outcome == OutcomeOK || l.Outcome == OutcomeJobFailed || l.Outcome == OutcomeLogOverflow || l.Outcome == OutcomePatchRejected:
+		return misfit(l, "a session can't end as a job")
+	case opened && l.Phase != Ready && l.Phase != Deleting && l.Phase != Deleted:
+		return misfit(l, "the session can't be open")
+	case opened && (l.OpenedAt.Before(l.Created) || !l.OpenedAt.Before(l.Expires)):
+		return misfit(l, "the session was opened outside of its life")
+	}
+	return nil
+}
+
 func (l Lease) Validate() error {
 	var cleanup, sandbox, proof bool
 	switch l.Phase {
@@ -341,6 +391,8 @@ func (l Lease) Validate() error {
 	collected := l.Phase == Collecting || l.Phase == Deleting || l.Phase == Deleted
 	began := l.Phase == Running || collected
 	switch {
+	case !l.versioned():
+		return misfit(l, "version %d doesn't fit its kind", l.Version)
 	case l.TimeoutNS < 0 || l.MaxReport < 0 || l.Size > provider.SizeLarge || l.Posture > provider.PostureAgentLogin:
 		return misfit(l, "a limit, the size or the posture is out of range")
 	case !began && (l.StartAck || !l.RunUntil.IsZero()):
@@ -364,7 +416,7 @@ func (l Lease) Validate() error {
 	case l.Unreviewed && (l.Verdict != "" || l.Outcome != OutcomePatchRejected):
 		return misfit(l, "a patch without a review can't be %q with the verdict %q", l.Outcome, l.Verdict)
 	}
-	return nil
+	return l.sessionOnly()
 }
 
 // readable is Validate for a file. An older version could end a lease without the name of its

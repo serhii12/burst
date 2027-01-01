@@ -95,7 +95,9 @@ type Denied struct {
 	Reason  string
 	RetryAt time.Time
 	Stuck   bool
-	Ask     bool
+	// Occupied says that open sessions alone fill the limit, and only their user can end them.
+	Occupied bool
+	Ask      bool
 }
 
 type window struct {
@@ -379,8 +381,10 @@ type Backlog struct {
 func (s *Store) Backlog(ctx context.Context, l Lease, lim Limits) (Backlog, error) {
 	var b Backlog
 	err := s.UpdateAccount(ctx, l.Account, func(a *Account) error {
-		s.settle(a, time.Now())
-		b.Debt = len(a.Live) > 0 && !s.anyHolder(a)
+		now := time.Now()
+		s.settle(a, now)
+		held, _, stuck := s.slotHealth(a, now)
+		b.Debt = stuck && !held
 		b.Blocked = b.Debt && a.full(l, lim) != ""
 		return nil
 	})
