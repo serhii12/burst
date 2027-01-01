@@ -25,11 +25,16 @@ You need Node 22 or newer, Git 2.40 or newer, macOS or Linux, and a config. `npx
 | `status({ lease } \| { wave })` | `leases` |
 | `cancel({ lease } \| { wave } \| { all: true })` | |
 | `apply(lease, options)` | `verdict` |
+| `up({ profile, name, ttl, size, upload, repo, include, hook })` | `session` |
+| `ls({ all })` | `sessions` |
+| `down({ name } \| { lease } \| { all: true })` | `sessions` |
 | `reap(options)` | `report` |
 | `doctor(options)` | `checks` |
 
 - **An exit code is an answer.** A job that fails gives `exit: 1`, and nothing is thrown. `problem` says why the command itself failed, with a `code` from a closed list and a `next` command that helps.
 - **`debt: true` means money.** A sandbox may still exist. `reap` deletes it.
+- **A session stays after the call.** `up` returns with `exit: 0` while the sandbox goes on and costs money. End it with `down`, or wait for its `ttl`. Nothing repeats `up` for you. After an error with `debt`, look at `ls` first.
+- **`up` and `down` are strict about their end.** When `burst` dies or its output is cut, `debt` is `true`, and `sessions` of the `BurstError` has what was known.
 - **A `BurstError` is a failure of the SDK:** a wrong argument, no binary, a broken stream, or an `onEvent` that threw. It still has `exit`, `debt` and `results`.
 - **Stop with an `AbortSignal`.** `signal` stops the jobs, brings their work home, and deletes the sandboxes. `abort` gives up on that too. The SDK never kills `burst`, because then nobody deletes the sandboxes.
 - **Ctrl-C:** while a call runs, a `SIGINT` or `SIGTERM` of your process stops its jobs, and your process lives on. Pass `handleSignals: false` when you handle signals yourself.

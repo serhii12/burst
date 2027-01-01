@@ -17,7 +17,7 @@
 
 Boat and boxd passed live tests on real accounts on 2026-12-31. The other providers are tested with simulators only. See [docs/status.md](docs/status.md).
 
-**Contents:** [What it is](#what-it-is) · [What you get](#what-you-get) · [Quick start](#quick-start) · [Providers](#providers) · [Use](#use) · [Use from TypeScript or Python](#use-from-typescript-or-python) · [Review a patch](#review-a-patch) · [Clean up with the reaper](#clean-up-with-the-reaper) · [Update and verify](#update-and-verify) · [Guides](#guides) · [Layout](#layout) · [Live checks](#live-checks-make-live) · [Contributing, security and license](#contributing-security-and-license)
+**Contents:** [What it is](#what-it-is) · [What you get](#what-you-get) · [Quick start](#quick-start) · [Providers](#providers) · [Use](#use) · [Open a session](#open-a-session) · [Use from TypeScript or Python](#use-from-typescript-or-python) · [Review a patch](#review-a-patch) · [Clean up with the reaper](#clean-up-with-the-reaper) · [Update and verify](#update-and-verify) · [Guides](#guides) · [Layout](#layout) · [Live checks](#live-checks-make-live) · [Contributing, security and license](#contributing-security-and-license)
 
 ## What it is
 
@@ -36,6 +36,7 @@ Boat and boxd passed live tests on real accounts on 2026-12-31. The other provid
 | Cleanup | Deletes the sandbox after the job. `burst reap` deletes what a crash left behind |
 | Signed labels | Marks each sandbox with an HMAC signature. The reaper never deletes a sandbox without a valid one |
 | Waves | Runs a list of jobs, or one command in many shards |
+| Sessions | `burst up` opens a sandbox that stays until its time is over. `burst down` ends it |
 | Recovery | `burst collect LEASE` finishes a job after your machine crashed |
 | JSON output | Prints one record per line with `--json`. [schemas/v1.json](schemas/v1.json) describes each record |
 | SDKs | Typed methods for TypeScript and Python |
@@ -118,9 +119,12 @@ burst collect LEASE                                      # finish a job after a 
 burst cancel LEASE                                       # stop one job
 burst reap                                               # delete expired sandboxes
 burst prune --older 14d                                  # remove old finished leases
+burst up --profile boat --name dev --ttl 4h              # open a session
+burst ls                                                 # the open sessions
+burst down dev                                           # end a session
 ```
 
-A lease is the local record of one job. `burst status` shows its ID.
+A lease is the local record of one job or one session. `burst status` shows its ID.
 
 ### Follow a wave
 
@@ -130,6 +134,7 @@ A lease is the local record of one job. `burst status` shows its ID.
 - `burst ui` prints one link such as `http://127.0.0.1:PORT/#TOKEN`. Open it in a browser or in the preview of your editor. Only `127.0.0.1` and `::1` are possible. Do not share the link, because its token opens the logs. The page ends with Ctrl-C, or after 30 minutes without a reader.
 - One look reads at most 256 leases, and the rows of an open page come first. In a larger wave some rows can be a few seconds old. A wave counts as ended only after `burst` read all of its leases.
 - Both hide the keys of your config and each line that looks like it holds a token. This check can miss a secret of another form.
+- Both list the open sessions of this machine below the jobs.
 
 ### Describe the jobs
 
@@ -147,14 +152,61 @@ Each line of `jobs.jsonl` is one job:
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every job passed and every sandbox is gone |
+| `0` | Every job passed and every sandbox is gone. Open sessions stay |
 | `1` | A job failed, or its patch was refused. For `burst reap`, it is an alert |
 | `2` | The provider failed. Every sandbox is gone |
-| `3` | A sandbox may still exist and cost money. Run `burst reap` |
+| `3` | A sandbox may still exist and cost money. Run `burst reap`, or the command that the message names |
 | `4` | The command, the config or the host policy is wrong. `burst` created no sandbox |
 | `130` | You stopped the command. Every sandbox is gone |
 
 The config and keys are in `~/.config/burst`. Leases, logs and patches are in `~/.local/state/burst`. The `XDG_CONFIG_HOME` and `XDG_STATE_HOME` variables change these paths.
+
+## Open a session
+
+A session is a sandbox that stays after the command ends. **It costs money until you end it or its time is over.** `burst up` exits with `0` and leaves the sandbox running.
+
+```bash
+burst up --profile boat --name dev --ttl 4h --upload   # open one and send your working tree
+burst ls                                               # lease, phase, time left and remote ID
+burst down dev                                         # end it by its name
+burst down LEASE                                       # end it by its lease
+burst down --all                                       # end every session of this pool
+```
+
+- Name exactly one profile. A session never moves to another one.
+- `--ttl` is `4h` by default. It can be `5m` to `24h`, or up to `12h` for a profile with agent logins. You cannot extend it.
+- The provider must stop a sandbox by itself. `burst up` reads that time back from the sandbox and deletes the sandbox when the time is missing or wrong. Agent37 has no such stop, so it cannot hold a session.
+- The sandbox is empty unless you add `--upload`. Then `burst` sends the same files as `burst run`, after the same secret scan.
+- `burst` has no remote shell. Connect with the console or the SSH command of your provider, or start your own access with a hook.
+- A session uses a slot of `max_live`. When sessions fill every slot, a job exits with `2` and names `burst ls`.
+- `burst ls` reads only local files. It needs no key and calls no provider.
+- `burst down` also works after you removed the profile from the config. Keep the account there until the session has ended.
+- `burst collect`, `burst apply` and `burst cancel` refuse an open session. `burst cancel LEASE` stops one that is still starting.
+
+### Run a hook before the session opens
+
+A hook is one command in the private config. It runs once, without root, before `burst up` hands the session to you.
+
+```json
+"hooks": {
+  "dev": { "command": "./scripts/dev-server.sh &", "timeout": "45s", "env_file": "hooks/dev.env" }
+}
+```
+
+```bash
+burst up --profile boat --upload --hook dev
+```
+
+- The hook starts in your uploaded tree, or in the work directory without one. A process that it starts in the background goes on.
+- `timeout` is `45s` by default and at most `75s`.
+- `env_file` is a private file in `hooks/` next to the config, with mode `0600`. Each name must start with `BURST_HOOK_`.
+- `burst` never shows the output of a hook. Write it to a file in the sandbox when you need it.
+- `burst` refuses a hook with a provider key, a login token or another known form of secret. For an agent profile it also refuses raw model keys.
+- When a hook fails, takes too long or gives no clear answer, `burst` deletes the sandbox. It never runs the hook again.
+
+### Update every host first
+
+Older versions of `burst` cannot read the lease of a session. They keep the sandbox until its time is over, and they never free its slot. They cannot end it, and `burst status` reports an error there. Update each `burst` that uses the same state directory, also the one in cron, before the first `burst up`.
 
 ## Use from TypeScript or Python
 

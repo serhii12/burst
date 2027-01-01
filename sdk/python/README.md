@@ -31,11 +31,16 @@ You need Python 3.11 or newer, Git 2.40 or newer, macOS or Linux, and a config. 
 | `status(lease)` or `status(wave=)` | `leases` |
 | `cancel(lease)`, `cancel(wave=)` or `cancel(all=True)` | |
 | `apply(lease, ...)` | `verdict` |
+| `up(profile=, name=, ttl=, size=, upload=, repo=, include=, hook=)` | `session` |
+| `ls()` or `ls(all=True)` | `sessions` |
+| `down(name=)`, `down(lease=)` or `down(all=True)` | `sessions` |
 | `reap(...)` | `report` |
 | `doctor(...)` | `checks` |
 
 - **An exit code is an answer.** A job that fails gives `exit=1`, and nothing is raised. `problem` says why the command itself failed, with a `code` from a closed list and a `next` command that helps.
 - **`debt=True` means money.** A sandbox may still exist. `reap` deletes it.
+- **A session stays after the call.** `up` returns with `exit=0` while the sandbox goes on and costs money. End it with `down`, or wait for its `ttl`. Nothing repeats `up` for you. After an error with `debt=True`, look at `ls` first.
+- **`up` and `down` are strict about their end.** When `burst` dies or its output is cut, `debt` is `True`, and `sessions` of the `BurstError` has what was known. When you cancel an `AsyncBurst.up` that has just opened its session, you get such an error in place of `CancelledError`.
 - **A `BurstError` is a failure of the SDK:** a wrong argument, no binary, a broken stream, or an `on_event` that raised. It still has `exit`, `debt` and `results`.
 - **Stop a call** of `Burst` from another thread with a `Stop`: `stop()` stops the jobs, brings their work home, and deletes the sandboxes, and `abort()` gives up on that too. For `AsyncBurst`, cancel the task, and cancel it again to give up. When a sandbox may still exist after that, you get a `BurstError` with `debt=True` in place of `CancelledError`. The SDK never kills `burst`, because then nobody deletes the sandboxes.
 - **Ctrl-C:** while a call of `Burst` runs in the main thread, a `SIGINT` or `SIGTERM` stops its jobs, and your process lives on. With `handle_signals=False`, `KeyboardInterrupt` is raised as always, but after the cleanup. `AsyncBurst` leaves the signals to your loop. `asyncio.run` turns a Ctrl-C into a cancel. For a `SIGTERM`, call `loop.add_signal_handler(signal.SIGTERM, task.cancel)`.
