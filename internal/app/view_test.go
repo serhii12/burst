@@ -432,9 +432,16 @@ func TestUIShowsNoSecret(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("ui goes on after the signal")
 	}
-	if c, err := net.Dial("tcp", link[1]); err == nil {
-		c.Close()
-		t.Error("the port is still open")
+	// Check the authenticated endpoint rather than raw Dial, so a parallel test reusing the freed ephemeral port cannot false-fail.
+	probe, _ := http.NewRequestWithContext(t.Context(), "GET", "http://"+link[1]+"/api/snapshot", nil)
+	probe.Header.Set("Authorization", "Bearer "+link[2])
+	after := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	if res, err := after.Do(probe); err == nil {
+		raw, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode == 200 && strings.Contains(string(raw), id) {
+			t.Error("the ui still answers after shutdown")
+		}
 	}
 	lock.Unlock()
 }
