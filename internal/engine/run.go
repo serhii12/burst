@@ -538,9 +538,9 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 	r.enter(stageFollowing)
 	defer func() {
 		if rest, err := log.flush(); err == nil {
-			r.logLines(rest)
+			r.logLines(rest, false)
 		}
-		r.logLines(nil)
+		r.logLines(nil, true)
 		_ = r.held.Logged(log.read) // the file is the truth
 	}()
 	for {
@@ -586,7 +586,7 @@ func (r *run) follow(ctx context.Context, cold bool) error {
 		if err != nil {
 			return fmt.Errorf("write job log: %w", err)
 		}
-		r.logLines(text)
+		r.logLines(text, false)
 		next, work := heard(res, log.read)
 		switch next {
 		case followLost:
@@ -705,10 +705,10 @@ func (j *jobLog) save(text []byte) ([]byte, error) {
 }
 
 // Only whole lines go out, so that a UTF-8 character is never cut in two.
-func (r *run) logLines(b []byte) {
+func (r *run) logLines(b []byte, flush bool) {
 	r.lines = append(r.lines, b...)
 	cut := bytes.LastIndexByte(r.lines, '\n') + 1
-	if b == nil || len(r.lines) > 64<<10 {
+	if flush || len(r.lines) > 64<<10 {
 		cut = len(r.lines)
 	}
 	if cut > 0 {

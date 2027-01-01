@@ -1223,6 +1223,31 @@ func TestALoginStaysInTheSandbox(t *testing.T) {
 	}
 }
 
+// TestAQuietPollEndsNoLine: a part of a line waits for its rest, however often nothing new comes.
+func TestAQuietPollEndsNoLine(t *testing.T) {
+	t.Parallel()
+	f := loginFake(t)
+	l := newDiskLab(t, profile("one", f))
+	l.realSource()
+	ls := l.wave(t.Context(), 0, func(w *WaveSpec) {
+		w.Profiles = []string{"one"}
+		w.Tasks = []Task{task(`echo a; head -c 70000 /dev/zero | tr '\0' x; sleep 4; echo y; printf 'gr\303'; sleep 4; printf '\266\303\237e\nlast'`)}
+	})[0].Lease
+	var live []string
+	for _, e := range l.log("log") {
+		live = append(live, e.Text)
+	}
+	for i, text := range live {
+		if !strings.HasSuffix(text, "\n") && i != len(live)-1 {
+			t.Errorf("event %d ends inside a line: %q", i, text)
+		}
+	}
+	const want = "a\n[redacted: oversized line]\ngr\u00f6\u00dfe\nlast"
+	if log, _ := os.ReadFile(l.store.Path(ls.ID, "out.log")); string(log) != want || strings.Join(live, "") != want {
+		t.Errorf("log %q, live %q", log, live)
+	}
+}
+
 // TestALogThatGoesOnHidesALogin: after a crash the file can end anywhere, also right before a token.
 func TestALogThatGoesOnHidesALogin(t *testing.T) {
 	text := "a\nlogin " + providertest.AgentToken + " x\nb\nc " + providertest.AgentToken + "\nlast"
