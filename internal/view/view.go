@@ -6,11 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"io/fs"
+	"math"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/serhii12/burst/internal/lease"
@@ -23,8 +27,10 @@ const (
 
 	lastWindow = 512
 	leadWindow = 16 << 10
+	markWindow = 4 << 10
 	maxCell    = 96
 	maxRules   = 5
+	maxReads   = 256 // of leases, in one look
 	// recheck is how often a finished lease is looked at again. Only collect and apply change one.
 	recheck = 10 * time.Second
 	// oldBy allows for a clock that was set back after the wave began.
@@ -41,17 +47,21 @@ const (
 )
 
 type Snapshot struct {
-	Wave     string           `json:"wave"`
-	Born     time.Time        `json:"born"`
-	Live     bool             `json:"live"`
-	Partial  bool             `json:"partial"` // the list of jobs is missing, so queued ones are unknown
-	Damaged  int              `json:"damaged"`
-	Parallel int              `json:"parallel"`
-	Profiles []string         `json:"profiles"`
-	Posture  provider.Posture `json:"posture"`
-	Counts   map[State]int    `json:"counts"`
-	Total    int              `json:"total"`
-	Rows     []Row            `json:"rows"`
+	Wave    string    `json:"wave"`
+	Born    time.Time `json:"born"`
+	Live    bool      `json:"live"`
+	Partial bool      `json:"partial"` // the list of jobs is missing, so queued ones are unknown
+	Problem string    `json:"problem"` // why the list of jobs can't be read, if it is there
+	Damaged int       `json:"damaged"`
+	// Unreadable leases name no wave, so they prove nothing about this one.
+	Unreadable int              `json:"unreadable"`
+	Pending    int              `json:"pending"` // leases that a later look will read
+	Parallel   int              `json:"parallel"`
+	Profiles   []string         `json:"profiles"`
+	Posture    provider.Posture `json:"posture"`
+	Counts     map[State]int    `json:"counts"`
+	Total      int              `json:"total"`
+	Rows       []Row            `json:"rows"`
 }
 
 type Row struct {
@@ -75,14 +85,18 @@ type Row struct {
 
 // Settled reports whether each job has an end, so that nobody has to clean up after the wave.
 func (s Snapshot) Settled() bool {
-	return !s.Live && len(s.Rows) > 0 && s.Damaged == 0 && s.Counts[Stalled] == 0 && s.Counts[Unplaced] == 0
+	return !s.Live && s.Pending == 0 && len(s.Rows) > 0 && s.Damaged == 0 && s.Counts[Stalled] == 0 && s.Counts[Unplaced] == 0
 }
+
+// Window is the part of the rows that somebody looks at.
+type Window struct{ From, Size int }
 
 type Chunk struct {
 	From  int64  `json:"from"`
 	Next  int64  `json:"next"`
 	Size  int64  `json:"size"`
-	Reset bool   `json:"reset"` // the log got shorter, so what was shown is void
+	Reset bool   `json:"reset"` // it is another log now, so what was shown is void
+	Gen   string `json:"gen"`   // names the log up to Next, for the next call
 	Text  string `json:"text"`
 }
 
@@ -91,32 +105,61 @@ type Chunk struct {
 type Reader struct {
 	store *lease.Store
 	scrub func(string) string
+	get   func(context.Context, string) (lease.Lease, error)
+	jobs  func(string) (lease.Roster, error)
+	seed  maphash.Seed
 
 	mu      sync.Mutex
 	wave    string
 	live    bool
-	roster  *lease.Roster
+	epoch   int // moves when the wave begins or ends, and then each lease counts as unread
+	tick    int
+	list    rosterCache
+	order   []string           // the leases of the rows, as they were shown last
 	members map[string]*member // nil for a lease of another wave, which never joins this one
 }
 
+type rosterCache struct {
+	roster  *lease.Roster
+	stamp   lease.Stamp
+	problem string
+}
+
 type member struct {
-	l       lease.Lease
+	l       lease.Lease // without an ID if it could never be read
+	bad     bool
+	tick    int
+	epoch   int
 	changed time.Time
 	read    time.Time
 	checked time.Time
 	files   int
 	rules   []string
+	last    string
+}
+
+func (m *member) rests() bool {
+	if m.bad {
+		return m.l.ID == ""
+	}
+	return m.l.Phase.Terminal()
 }
 
 func NewReader(s *lease.Store, scrub func(string) string) *Reader {
-	return &Reader{store: s, scrub: scrub, members: map[string]*member{}}
+	get := func(ctx context.Context, id string) (lease.Lease, error) {
+		if err := ctx.Err(); err != nil {
+			return lease.Lease{}, err
+		}
+		return s.Get(id)
+	}
+	return &Reader{store: s, scrub: scrub, get: get, jobs: s.Jobs, seed: maphash.MakeSeed(), members: map[string]*member{}}
 }
 
-func (r *Reader) Snapshot(ctx context.Context, wave string, now time.Time) (Snapshot, error) {
+func (r *Reader) Snapshot(ctx context.Context, wave string, now time.Time, shown Window) (Snapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.wave != wave {
-		r.wave, r.live, r.roster = wave, false, nil
+		r.wave, r.live, r.epoch, r.order, r.list = wave, false, 0, nil, rosterCache{}
 		clear(r.members)
 	}
 	// The lock comes first: once it is free, no lease changes any more without somebody asking.
@@ -124,33 +167,95 @@ func (r *Reader) Snapshot(ctx context.Context, wave string, now time.Time) (Snap
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if r.roster == nil {
-		if jobs, err := r.store.Jobs(wave); err == nil {
-			r.roster = &jobs
-		}
+	if r.live != w.Live {
+		r.live = w.Live
+		r.epoch++
 	}
-	damaged, err := r.refresh(ctx, w, now)
+	if err := r.loadJobs(ctx); err != nil {
+		return Snapshot{}, err
+	}
+	pending, err := r.refresh(ctx, w, now, shown)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	r.live = w.Live
-	s := Snapshot{Wave: wave, Born: w.Born, Live: w.Live, Damaged: damaged, Partial: r.roster == nil, Profiles: []string{}, Counts: map[State]int{}, Rows: []Row{}}
-	r.fill(ctx, &s, r.store.WaveCanceled(wave))
+	s := Snapshot{
+		Wave: wave, Born: w.Born, Live: w.Live, Pending: pending, Partial: r.list.roster == nil, Problem: r.list.problem,
+		Profiles: []string{}, Counts: map[State]int{}, Rows: []Row{},
+	}
+	r.fill(&s, r.store.WaveCanceled(wave))
+	r.order = r.order[:0]
+	for _, row := range s.Rows {
+		r.order = append(r.order, row.Lease)
+	}
 	return s, ctx.Err()
 }
 
-func (r *Reader) refresh(ctx context.Context, w lease.Wave, now time.Time) (damaged int, err error) {
+func (r *Reader) loadJobs(ctx context.Context) error {
+	if r.list.roster != nil {
+		return nil // it is written once
+	}
+	stamp, err := r.store.JobsStamp(ctx, r.wave)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		r.list = rosterCache{}
+		return nil
+	}
+	if err == nil && r.list.problem != "" && r.list.stamp == stamp {
+		return nil
+	}
+	var jobs lease.Roster
+	if err == nil {
+		jobs, err = r.jobs(r.wave)
+	}
+	if err == nil {
+		r.list = rosterCache{roster: &jobs}
+		return nil
+	}
+	if _, system := errors.AsType[syscall.Errno](err); system {
+		stamp = lease.Stamp{} // such as too many open files, which can pass
+	}
+	hide := strings.NewReplacer(r.store.WaveDir(r.wave)+"/", "", r.store.Dir(), "state")
+	r.list = rosterCache{stamp: stamp, problem: r.cell(hide.Replace(err.Error()))}
+	return nil
+}
+
+type want struct {
+	id      string
+	changed time.Time
+	m       *member // nil if nobody has read it yet
+	shown   bool
+}
+
+func (w want) tick() int {
+	if w.m == nil {
+		return 0
+	}
+	return w.m.tick
+}
+
+// refresh reads the shown leases first, and of the others those that wait longest. It returns how many
+// leases can still change the picture of this wave.
+func (r *Reader) refresh(ctx context.Context, w lease.Wave, now time.Time, shown Window) (pending int, err error) {
 	ids, err := r.store.Index(ctx)
 	if err != nil {
 		return 0, err
 	}
+	r.tick++
+	inView := map[string]bool{}
+	from := min(max(shown.From, 0), len(r.order))
+	for _, id := range r.order[from:min(from+max(shown.Size, 0), len(r.order))] {
+		inView[id] = true
+	}
+	var wants []want
 	stays := 0
 	for _, id := range ids {
 		m, known := r.members[id]
 		if known {
 			stays++
 		}
-		if known && (m == nil || m.l.Phase.Terminal() && now.Sub(m.checked) < recheck && r.live == w.Live) {
+		if known && (m == nil || m.rests() && m.epoch == r.epoch && now.Sub(m.checked) < recheck) {
 			continue
 		}
 		changed, err := r.store.Changed(ctx, id)
@@ -164,38 +269,75 @@ func (r *Reader) refresh(ctx context.Context, w lease.Wave, now time.Time) (dama
 			r.members[id] = nil
 			stays++
 			continue
-		case known && m.l.Phase.Terminal() && changed.Equal(m.changed) && m.read.Sub(changed) > lease.Settled:
-			m.checked = now
+		case known && !m.bad && m.l.Phase.Terminal() && changed.Equal(m.changed) && m.read.Sub(changed) > lease.Settled:
+			m.checked, m.epoch = now, r.epoch
 			continue
 		}
-		l, err := r.store.Get(id)
-		if errors.Is(err, lease.ErrNotFound) {
-			continue // it is being made
-		}
-		if err != nil {
-			damaged++
-			continue
-		}
-		if !known {
-			stays++
-		}
-		if l.Wave != w.ID {
-			r.members[id] = nil
-			continue
-		}
-		next := &member{l: l, changed: changed, read: now}
-		if next.read.Sub(changed) > lease.Settled {
-			next.checked = now
-		}
-		if l.Verdict != "" {
-			next.files, next.rules = r.verdict(ctx, id)
-		}
-		r.members[id] = next
+		wants = append(wants, want{id, changed, m, inView[id]})
 	}
 	if len(r.members) > stays {
 		r.forget(ids)
 	}
-	return damaged, nil
+	slices.SortFunc(wants, func(a, b want) int {
+		if a.shown != b.shown {
+			if a.shown {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(a.tick()-b.tick(), strings.Compare(a.id, b.id))
+	})
+	reads := min(len(wants), maxReads)
+	for _, next := range wants[:reads] {
+		if err := r.read(ctx, next, w, now); err != nil {
+			return 0, err
+		}
+	}
+	for _, left := range wants[reads:] {
+		if left.m == nil || !w.Live && left.m.epoch != r.epoch {
+			pending++
+		}
+	}
+	return pending, nil
+}
+
+// read keeps nothing once ctx is over, because a finished lease is hardly ever read again.
+func (r *Reader) read(ctx context.Context, from want, w lease.Wave, now time.Time) error {
+	l, err := r.get(ctx, from.id)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		next := member{changed: from.changed}
+		if from.m != nil {
+			next = *from.m
+		}
+		next.bad = !errors.Is(err, lease.ErrNotFound) // without a file it is being made, or pruned
+		next.checked, next.tick, next.epoch = now, r.tick, r.epoch
+		r.members[from.id] = &next
+		return nil
+	}
+	if l.Wave != w.ID {
+		r.members[from.id] = nil
+		return nil
+	}
+	next := &member{l: l, changed: from.changed, read: now, tick: r.tick, epoch: r.epoch}
+	if next.read.Sub(from.changed) > lease.Settled {
+		next.checked = now
+	}
+	if l.Verdict != "" {
+		if err := r.verdict(ctx, next); err != nil {
+			next.changed, next.rules = time.Time{}, []string{"unreadable review"} // look again
+		}
+	}
+	if w.Live && (l.Phase == lease.Running || l.Phase == lease.Collecting) {
+		next.last = r.last(ctx, l.ID)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.members[from.id] = next
+	return nil
 }
 
 // forget needs the sorted IDs of all leases.
@@ -207,27 +349,37 @@ func (r *Reader) forget(ids []string) {
 	}
 }
 
-func (r *Reader) verdict(ctx context.Context, id string) (files int, rules []string) {
-	v, err := patch.LoadVerdict(ctx, r.store.Path(id, "verdict.json"))
+func (r *Reader) verdict(ctx context.Context, m *member) error {
+	v, err := patch.LoadVerdict(ctx, r.store.Path(m.l.ID, "verdict.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return 0, nil
+		return err
 	}
 	for _, f := range v.Findings {
-		if rule := r.cell(f.Rule); len(rules) < maxRules && !slices.Contains(rules, rule) {
-			rules = append(rules, rule)
+		if rule := r.cell(f.Rule); len(m.rules) < maxRules && !slices.Contains(m.rules, rule) {
+			m.rules = append(m.rules, rule)
 		}
 	}
-	return len(v.Files), rules
+	m.files = len(v.Files)
+	return nil
 }
 
-func (r *Reader) fill(ctx context.Context, s *Snapshot, canceled bool) {
+func (r *Reader) fill(s *Snapshot, canceled bool) {
+	roster := r.list.roster
 	newest, loose := map[int]*member{}, []*member{}
 	for _, m := range r.members {
+		if m != nil && m.bad && m.l.ID == "" {
+			s.Unreadable++
+		} else if m != nil && m.bad {
+			s.Damaged++
+		}
 		switch {
-		case m == nil:
-		case m.l.Index == nil || *m.l.Index < 0 || r.roster != nil && *m.l.Index >= len(r.roster.Jobs):
+		case m == nil || m.l.ID == "":
+		case m.l.Index == nil || *m.l.Index < 0 || roster != nil && *m.l.Index >= len(roster.Jobs):
 			loose = append(loose, m)
-		case newest[*m.l.Index] == nil || older(newest[*m.l.Index], m) < 0:
+		case newest[*m.l.Index] == nil || retries(newest[*m.l.Index], m) < 0:
 			newest[*m.l.Index] = m
 		}
 	}
@@ -235,29 +387,42 @@ func (r *Reader) fill(ctx context.Context, s *Snapshot, canceled bool) {
 		s.Rows = append(s.Rows, row)
 		s.Counts[row.State]++
 	}
-	if r.roster != nil {
-		s.Parallel, s.Posture = r.roster.Parallel, r.roster.Posture
-		for _, p := range r.roster.Profiles {
+	if roster != nil {
+		s.Parallel, s.Posture = roster.Parallel, roster.Posture
+		for _, p := range roster.Profiles {
 			s.Profiles = append(s.Profiles, r.cell(p))
 		}
-		for _, j := range r.roster.Jobs {
-			row := Row{Index: j.Index, Name: r.cell(j.Name), State: waiting(s.Live, canceled), Timeout: time.Duration(j.TimeoutNS), Rules: []string{}}
+		for _, j := range roster.Jobs {
+			row := Row{Index: j.Index, Name: r.cell(j.Name), State: waiting(s.Live || s.Pending > 0, canceled), Timeout: time.Duration(j.TimeoutNS), Rules: []string{}}
 			if m := newest[j.Index]; m != nil {
-				row = r.row(ctx, m, j.Index, s.Live)
+				row = r.row(m, j.Index, s.Live)
 			}
 			add(row)
 		}
 	} else {
 		for i, m := range newest {
-			add(r.row(ctx, m, i, s.Live))
+			add(r.row(m, i, s.Live))
 		}
 		slices.SortFunc(s.Rows, func(a, b Row) int { return a.Index - b.Index })
 	}
 	slices.SortFunc(loose, older)
 	for _, m := range loose {
-		add(r.row(ctx, m, -1, s.Live))
+		add(r.row(m, -1, s.Live))
 	}
 	s.Total = len(s.Rows)
+}
+
+// retries orders the leases of one job. A clock can go back, so the time only decides between equals.
+func retries(a, b *member) int {
+	return cmp.Or(cmp.Compare(ordinal(a.l), ordinal(b.l)), older(a, b))
+}
+
+// A reserved lease has no number yet. It is the last one, because a retry waits for the end of the others.
+func ordinal(l lease.Lease) int {
+	if l.Phase == lease.Reserved {
+		return math.MaxInt
+	}
+	return l.Attempt
 }
 
 func older(a, b *member) int {
@@ -284,15 +449,16 @@ func stateOf(l lease.Lease, live bool) State {
 	return State(l.Phase)
 }
 
-func (r *Reader) row(ctx context.Context, m *member, index int, live bool) Row {
+func (r *Reader) row(m *member, index int, live bool) Row {
 	l := m.l
+	live = live || m.epoch != r.epoch // whether it got stuck is not known before the next read
 	row := Row{
 		Index: index, Name: r.cell(l.Name), Profile: r.cell(l.Profile), State: State(r.cell(string(stateOf(l, live)))), Lease: l.ID, Attempt: l.Attempt,
 		Active: live && !l.Phase.Terminal(), Timeout: time.Duration(l.TimeoutNS), Expires: l.Expires, Exit: l.Exit,
 		Verdict: r.cell(l.Verdict), Files: m.files, Rules: append([]string{}, m.rules...), Cleanup: r.cell(string(l.Cleanup)), Patch: l.PatchBytes > 0,
 	}
-	if row.Active && (l.Phase == lease.Running || l.Phase == lease.Collecting) {
-		row.Last = r.last(ctx, l.ID)
+	if row.Active {
+		row.Last = m.last
 	}
 	return row
 }
@@ -320,8 +486,8 @@ func (r *Reader) last(ctx context.Context, id string) string {
 }
 
 // Log returns whole lines of a job of this wave: what follows from, or the end of the log if from is
-// negative.
-func (r *Reader) Log(ctx context.Context, wave, id string, from, tail int64) (Chunk, error) {
+// negative. With the Gen of the chunk that ended at from, it notices that the log was replaced.
+func (r *Reader) Log(ctx context.Context, wave, id string, from, tail int64, gen string) (Chunk, error) {
 	l, err := r.store.Get(id)
 	if err != nil {
 		return Chunk{}, err
@@ -338,8 +504,18 @@ func (r *Reader) Log(ctx context.Context, wave, id string, from, tail int64) (Ch
 	}
 	defer f.Close()
 	c := Chunk{Size: size, Reset: from > size}
+	if gen != "" && from >= 0 && !c.Reset {
+		now, err := r.mark(ctx, f, from)
+		if err != nil {
+			return Chunk{}, err
+		}
+		c.Reset = now != gen
+	}
 	start := from
-	if from < 0 || from > size {
+	switch {
+	case c.Reset:
+		start = 0
+	case from < 0:
 		start = max(0, size-min(max(tail, 1), MaxChunk))
 	}
 	text, begin, next, err := lines(ctx, f, start, size, MaxChunk, l.Phase.Terminal())
@@ -350,8 +526,37 @@ func (r *Reader) Log(ctx context.Context, wave, id string, from, tail int64) (Ch
 		text = tooLong(size - start)
 	}
 	c.From, c.Next = begin, next
-	c.Text, err = r.clean(ctx, f, begin, text)
+	if c.Text, err = r.clean(ctx, f, begin, text); err != nil {
+		return Chunk{}, err
+	}
+	c.Gen, err = r.mark(ctx, f, next)
 	return c, err
+}
+
+// mark covers the file and both ends of what lies before end, because a log can also be written anew
+// in place. Nobody without the seed can guess a secret line from it.
+func (r *Reader) mark(ctx context.Context, f *os.File, end int64) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("read log: %w", err)
+	}
+	var h maphash.Hash
+	h.SetSeed(r.seed)
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		fmt.Fprintf(&h, "%d %d %d\n", st.Dev, st.Ino, end)
+	}
+	for _, at := range []int64{0, max(0, end-markWindow)} {
+		buf := make([]byte, min(markWindow, end))
+		n, err := f.ReadAt(buf, at)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("read log: %w", err)
+		}
+		h.Write(buf[:n])
+	}
+	return fmt.Sprintf("%016x", h.Sum64()), nil
 }
 
 // clean shows scrub the lines before text too, because a private key has many lines and only its

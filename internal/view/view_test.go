@@ -110,7 +110,7 @@ func (s *stage) log(id, text string) {
 
 func look(t *testing.T, r *Reader, wave string, now time.Time) Snapshot {
 	t.Helper()
-	s, err := r.Snapshot(t.Context(), wave, now)
+	s, err := r.Snapshot(t.Context(), wave, now, Window{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestRowsOfAWave(t *testing.T) {
 		t.Errorf("a pruned lease stays: %+v", s.Rows[2])
 	}
 	os.RemoveAll(st.store.WaveDir(st.wave))
-	if _, err := r.Snapshot(t.Context(), st.wave, time.Now()); !errors.Is(err, lease.ErrNotFound) {
+	if _, err := r.Snapshot(t.Context(), st.wave, time.Now(), Window{}); !errors.Is(err, lease.ErrNotFound) {
 		t.Errorf("a wave that is gone: %v", err)
 	}
 }
@@ -186,7 +186,7 @@ func TestAWaveWithoutItsListShowsItsLeases(t *testing.T) {
 		t.Errorf("%+v", s)
 	}
 	os.WriteFile(st.store.Path(st.put(4, lease.Running, nil).ID, "lease.json"), []byte("{"), 0o600)
-	if s := look(t, r, st.wave, time.Now()); s.Damaged != 1 || s.Total != 2 || !strings.Contains(Summary(s), "1 unreadable") {
+	if s := look(t, r, st.wave, time.Now()); s.Unreadable != 1 || s.Damaged != 0 || s.Total != 2 || !strings.Contains(Summary(s), "1 unreadable") {
 		t.Errorf("%+v", s)
 	}
 }
@@ -200,7 +200,7 @@ func TestOldLeasesCostNothing(t *testing.T) {
 	os.Chtimes(st.store.Path(old.ID), past, past)
 	r := NewReader(st.store, scrub)
 	now := time.Now().Add(time.Minute)
-	if s := look(t, r, st.wave, now); s.Damaged != 0 || states(s) != "ok queued" {
+	if s := look(t, r, st.wave, now); s.Unreadable != 0 || states(s) != "ok queued" {
 		t.Fatalf("%+v", s)
 	}
 	kept := r.members[done.ID]
@@ -254,19 +254,19 @@ func TestNoChunkCutsALine(t *testing.T) {
 		}
 	}
 	for range 2000 {
-		c, err := r.Log(t.Context(), st.wave, l.ID, rng.Int64N(size+20), 0)
+		c, err := r.Log(t.Context(), st.wave, l.ID, rng.Int64N(size+20), 0, "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		check(c)
-		if c, err = r.Log(t.Context(), st.wave, l.ID, -1, rng.Int64N(MaxChunk)+1); err != nil {
+		if c, err = r.Log(t.Context(), st.wave, l.ID, -1, rng.Int64N(MaxChunk)+1, ""); err != nil {
 			t.Fatal(err)
 		}
 		check(c)
 	}
 	seen, at, rounds := 0, int64(0), 0
 	for at < size {
-		c, err := r.Log(t.Context(), st.wave, l.ID, at, 0)
+		c, err := r.Log(t.Context(), st.wave, l.ID, at, 0, "")
 		if err != nil || c.Next <= at || c.Reset {
 			t.Fatalf("stuck at %d: %+v %v", at, c.Next, err)
 		}
@@ -276,20 +276,20 @@ func TestNoChunkCutsALine(t *testing.T) {
 	if at != size || rounds > 40 || seen != 400 {
 		t.Errorf("%d lines in %d rounds, ended at %d of %d", seen, rounds, at, size)
 	}
-	if c, err := r.Log(t.Context(), st.wave, l.ID, -1, 4096); err != nil || c.Next != size || !strings.HasSuffix(c.Text, "\n") {
+	if c, err := r.Log(t.Context(), st.wave, l.ID, -1, 4096, ""); err != nil || c.Next != size || !strings.HasSuffix(c.Text, "\n") {
 		t.Errorf("the tail: %+v %v", c, err)
 	}
 	l.Phase, l.Cleanup, l.Evidence = lease.Deleted, lease.CleanupConfirmed, lease.EvidenceProvider
 	st.write(l)
-	if c, err := r.Log(t.Context(), st.wave, l.ID, size, 0); err != nil || c.Text != "the end is still op" {
+	if c, err := r.Log(t.Context(), st.wave, l.ID, size, 0, ""); err != nil || c.Text != "the end is still op" {
 		t.Errorf("the last line without an end: %+v %v", c, err)
 	}
 	st.log(l.ID, "new\n")
-	if c, err := r.Log(t.Context(), st.wave, l.ID, size, 100); err != nil || !c.Reset || c.Text != "new\n" || c.Next != 4 {
+	if c, err := r.Log(t.Context(), st.wave, l.ID, size, 100, ""); err != nil || !c.Reset || c.Text != "new\n" || c.Next != 4 {
 		t.Errorf("a log that got shorter: %+v %v", c, err)
 	}
 	st.log(l.ID, strings.Repeat("y", 200)+"\n")
-	if c, err := r.Log(t.Context(), st.wave, l.ID, -1, 10); err != nil || !strings.HasPrefix(c.Text, "[a line of more than") || c.Next != 201 {
+	if c, err := r.Log(t.Context(), st.wave, l.ID, -1, 10, ""); err != nil || !strings.HasPrefix(c.Text, "[a line of more than") || c.Next != 201 {
 		t.Errorf("a tail inside of one line: %+v %v", c, err)
 	}
 }
@@ -300,19 +300,19 @@ func TestALogBelongsToItsWave(t *testing.T) {
 	st.log(other.ID, "x\n")
 	mine := st.put(0, lease.Running, nil)
 	r := NewReader(st.store, scrub)
-	if _, err := r.Log(t.Context(), st.wave, other.ID, -1, 10); !errors.Is(err, lease.ErrNotFound) {
+	if _, err := r.Log(t.Context(), st.wave, other.ID, -1, 10, ""); !errors.Is(err, lease.ErrNotFound) {
 		t.Errorf("the log of another wave: %v", err)
 	}
-	if c, err := r.Log(t.Context(), st.wave, mine.ID, -1, 10); err != nil || c.Text != "" || c.Size != 0 {
+	if c, err := r.Log(t.Context(), st.wave, mine.ID, -1, 10, ""); err != nil || c.Text != "" || c.Size != 0 {
 		t.Errorf("before the first line: %+v %v", c, err)
 	}
 	os.Symlink(st.store.Path(other.ID, "out.log"), st.store.Path(mine.ID, "out.log"))
-	if c, err := r.Log(t.Context(), st.wave, mine.ID, -1, 10); err == nil {
+	if c, err := r.Log(t.Context(), st.wave, mine.ID, -1, 10, ""); err == nil {
 		t.Errorf("followed a link: %+v", c)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := r.Snapshot(ctx, st.wave, time.Now()); !errors.Is(err, context.Canceled) {
+	if _, err := r.Snapshot(ctx, st.wave, time.Now(), Window{}); !errors.Is(err, context.Canceled) {
 		t.Errorf("went on after the end: %v", err)
 	}
 }
@@ -368,6 +368,210 @@ func TestLinesOfAnythingEnds(t *testing.T) {
 	}
 }
 
+func TestARetryWinsOverTheClock(t *testing.T) {
+	st := newStage(t, "a", "b", "c")
+	back := func(d time.Duration, attempt int) func(*lease.Lease) {
+		return func(l *lease.Lease) { l.Created, l.Attempt = l.Created.Add(-d), attempt }
+	}
+	failed := func(l *lease.Lease) { l.Outcome = lease.OutcomeInfraFailed }
+	st.put(0, lease.Deleted, failed)
+	second := st.put(0, lease.Running, back(time.Second, 2))
+	st.put(1, lease.Deleted, failed)
+	reserved := st.put(1, lease.Reserved, back(time.Second, 0))
+	st.put(2, lease.Abandoned, back(time.Second, 0))
+	newer := st.put(2, lease.Abandoned, back(0, 0))
+	st.free()
+	s := look(t, NewReader(st.store, scrub), st.wave, time.Now())
+	if s.Rows[0].Lease != second.ID || s.Rows[1].Lease != reserved.ID || s.Rows[2].Lease != newer.ID || s.Settled() {
+		t.Errorf("%+v, want %s, %s and %s", s.Rows, second.ID, reserved.ID, newer.ID)
+	}
+}
+
+func TestAStrangeDamagedLeaseStopsNoWave(t *testing.T) {
+	st := newStage(t, "a")
+	l := st.put(0, lease.Deleted, nil)
+	strange := st.put(-1, lease.Running, func(l *lease.Lease) { l.Wave = "other" })
+	os.WriteFile(st.store.Path(strange.ID, "lease.json"), []byte("{"), 0o600)
+	st.free()
+	r := NewReader(st.store, scrub)
+	if s := look(t, r, st.wave, time.Now()); !s.Settled() || s.Unreadable != 1 || s.Damaged != 0 || Summary(s) != "1 jobs: 1 ok, 1 unreadable leases of unknown waves" {
+		t.Errorf("%+v", s)
+	}
+	os.WriteFile(st.store.Path(l.ID, "lease.json"), []byte("{"), 0o600)
+	later := time.Now().Add(time.Hour)
+	os.Chtimes(st.store.Path(l.ID), later, later)
+	if s := look(t, r, st.wave, later); s.Settled() || s.Unreadable != 1 || s.Damaged != 1 {
+		t.Errorf("a lease that was known to be of this wave: %+v", s)
+	}
+}
+
+func TestOneLookReadsFewLeases(t *testing.T) {
+	const many, budget = 300, 256
+	st := newStage(t, make([]string, many)...)
+	at := map[string]int{}
+	var leases []lease.Lease
+	for i := range many {
+		l := st.put(i, lease.Running, nil)
+		leases, at[l.ID] = append(leases, l), i
+	}
+	r := NewReader(st.store, scrub)
+	get, last, reads, tick := r.get, map[int]int{}, 0, 0
+	r.get = func(ctx context.Context, id string) (lease.Lease, error) {
+		reads++
+		last[at[id]] = tick
+		return get(ctx, id)
+	}
+	next := func(shown Window) Snapshot {
+		t.Helper()
+		reads, tick = 0, tick+1
+		s, err := r.Snapshot(t.Context(), st.wave, time.Now(), shown)
+		if err != nil || reads > budget {
+			t.Fatalf("look %d read %d leases: %v", tick, reads, err)
+		}
+		return s
+	}
+	if s := next(Window{}); s.Pending != many-budget || s.Counts["running"] != budget {
+		t.Errorf("%d pending, %v", s.Pending, s.Counts)
+	}
+	if s := next(Window{}); s.Pending != 0 || s.Counts["running"] != many {
+		t.Errorf("%d pending, %v", s.Pending, s.Counts)
+	}
+	for range 6 {
+		next(Window{From: 200, Size: 100})
+		for i := range many {
+			if age := tick - last[i]; i >= 200 && age != 0 || age > 2 {
+				t.Fatalf("look %d: job %d was read %d looks ago", tick, i, age)
+			}
+		}
+	}
+	for _, l := range leases {
+		l.Phase, l.Cleanup, l.Evidence, l.Outcome = lease.Deleted, lease.CleanupConfirmed, lease.EvidenceProvider, lease.OutcomeOK
+		st.write(l)
+	}
+	st.free()
+	if s := next(Window{}); s.Settled() || s.Pending == 0 || s.Counts[Stalled]+s.Counts[Unplaced] != 0 {
+		t.Errorf("before all are read: %d pending, %v", s.Pending, s.Counts)
+	}
+	if s := next(Window{}); !s.Settled() || s.Counts["ok"] != many {
+		t.Errorf("%d pending, %v", s.Pending, s.Counts)
+	}
+}
+
+func TestACanceledLookKeepsNothing(t *testing.T) {
+	st := newStage(t, "a")
+	l := st.put(0, lease.Deleted, func(l *lease.Lease) {
+		l.PatchSHA, l.PatchBytes, l.Verdict = strings.Repeat("a", 64), 9, "warn"
+	})
+	verdict := st.store.Path(l.ID, "verdict.json")
+	os.WriteFile(verdict, []byte(`{"version":1,"level":"warn","files":[{},{}],"findings":[{"rule":"ci"}]}`), 0o600)
+	past := time.Now().Add(-time.Minute)
+	os.Chtimes(st.store.Path(l.ID), past, past)
+	r := NewReader(st.store, scrub)
+	get := r.get
+	ctx, cancel := context.WithCancel(t.Context())
+	r.get = func(ctx context.Context, id string) (lease.Lease, error) {
+		defer cancel()
+		return get(ctx, id)
+	}
+	if _, err := r.Snapshot(ctx, st.wave, time.Now(), Window{}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	r.get = get
+	if got := look(t, r, st.wave, time.Now()).Rows[0]; got.Files != 2 || !slices.Equal(got.Rules, []string{"ci"}) {
+		t.Errorf("a canceled look stays: %+v", got)
+	}
+	for text, want := range map[string]string{"{": "unreadable review", "": ""} {
+		os.Remove(verdict)
+		if text != "" {
+			os.WriteFile(verdict, []byte(text), 0o600)
+		}
+		os.Chtimes(st.store.Path(l.ID), past, past)
+		if got := look(t, NewReader(st.store, scrub), st.wave, time.Now()).Rows[0]; strings.Join(got.Rules, " ") != want || got.Files != 0 {
+			t.Errorf("verdict %q: %+v", text, got)
+		}
+	}
+}
+
+func TestADamagedListIsReadOnce(t *testing.T) {
+	st := newStage(t)
+	path := filepath.Join(st.store.WaveDir(st.wave), "jobs.json")
+	os.WriteFile(path, []byte("{"), 0o600)
+	r := NewReader(st.store, scrub)
+	reads, jobs := 0, r.jobs
+	r.jobs = func(wave string) (lease.Roster, error) { reads++; return jobs(wave) }
+	for range 5 {
+		if s := look(t, r, st.wave, time.Now()); !s.Partial || !strings.Contains(s.Problem, "damaged") || !strings.Contains(title(s), s.Problem) {
+			t.Fatalf("%+v", s)
+		}
+	}
+	if reads != 1 {
+		t.Errorf("read it %d times", reads)
+	}
+	os.Remove(path)
+	os.Symlink("lock", path)
+	if s := look(t, r, st.wave, time.Now()); s.Problem != "open jobs.json: it is a symlink" {
+		t.Errorf("%q", s.Problem)
+	}
+	os.Remove(path)
+	if s := look(t, r, st.wave, time.Now()); s.Problem != "" || !s.Partial {
+		t.Errorf("%+v", s)
+	}
+	if err := st.store.PostJobs(lease.Roster{Wave: st.wave, Jobs: []lease.Job{{Name: "a"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if s := look(t, r, st.wave, time.Now()); s.Partial || s.Problem != "" || states(s) != "queued" {
+		t.Errorf("%+v", s)
+	}
+}
+
+func TestAReplacedLogStartsAgain(t *testing.T) {
+	st := newStage(t, "a")
+	l := st.put(0, lease.Running, nil)
+	r := NewReader(st.store, scrub)
+	path := st.store.Path(l.ID, "out.log")
+	ask := func(from int64, gen string) Chunk {
+		t.Helper()
+		c, err := r.Log(t.Context(), st.wave, l.ID, from, 100, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	long := strings.Repeat("a line\n", 2000)
+	for name, replace := range map[string]func(string){
+		"another file": func(text string) {
+			if err := errors.Join(os.WriteFile(path+".new", []byte(text), 0o600), os.Rename(path+".new", path)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"the same file": func(text string) { st.log(l.ID, text) },
+	} {
+		for _, texts := range [][2]string{{"old\n", "new\nmore\n"}, {"old\n", "new\n"}, {"old\nmore\n", "new\n"}, {long, long[:len(long)-2] + "X\nmore\n"}} {
+			replace(texts[0])
+			first := ask(0, "")
+			if first.Reset || first.Text != texts[0] || first.Gen == "" {
+				t.Fatalf("%+v", first)
+			}
+			if c := ask(first.Next, first.Gen); c.Reset || c.Text != "" {
+				t.Errorf("without a change: %+v", c)
+			}
+			st.log(l.ID, texts[0]+"next\n")
+			grown := ask(first.Next, first.Gen)
+			if grown.Reset || grown.Text != "next\n" {
+				t.Errorf("a log that grew: %+v", grown)
+			}
+			replace(texts[1])
+			c := ask(first.Next, first.Gen)
+			if !c.Reset || c.From != 0 || c.Text != texts[1] || c.Gen == first.Gen {
+				t.Errorf("%s: %d bytes from %d, reset %v", name, len(c.Text), c.From, c.Reset)
+			}
+			if again := ask(c.Next, c.Gen); again.Reset || again.Text != "" {
+				t.Errorf("%s: it starts again for ever: %+v", name, again)
+			}
+		}
+	}
+}
+
 func BenchmarkSnapshot(b *testing.B) {
 	for _, old := range []int{0, 10_000} {
 		b.Run(fmt.Sprintf("old=%d", old), func(b *testing.B) {
@@ -385,12 +589,12 @@ func BenchmarkSnapshot(b *testing.B) {
 			}
 			os.Chtimes(filepath.Join(st.store.Dir(), "leases"), past, past)
 			r := NewReader(st.store, scrub)
-			if _, err := r.Snapshot(b.Context(), st.wave, time.Now()); err != nil {
+			if _, err := r.Snapshot(b.Context(), st.wave, time.Now(), Window{}); err != nil {
 				b.Fatal(err)
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				if s, err := r.Snapshot(b.Context(), st.wave, time.Now()); err != nil || s.Total != 50 {
+				if s, err := r.Snapshot(b.Context(), st.wave, time.Now(), Window{}); err != nil || s.Total != 50 {
 					b.Fatal(s.Total, err)
 				}
 			}

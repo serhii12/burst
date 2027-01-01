@@ -96,23 +96,30 @@ func (a *app) looks(ctx context.Context, r *view.Reader, wave string, screen boo
 	}
 	tick := time.NewTicker(every)
 	defer tick.Stop()
+	var told view.Snapshot
 	for {
 		now := time.Now()
-		s, err := r.Snapshot(ctx, wave, now)
+		s, err := r.Snapshot(ctx, wave, now, view.Window{})
 		if err != nil {
 			return last, err
 		}
-		if screen {
+		switch {
+		case screen:
 			err = a.draw(string(view.Frame(s, now)))
-		} else {
-			for _, change := range view.Changes(last, s) {
+		case s.Pending == 0: // a printed line can't be taken back
+			for _, change := range view.Changes(told, s) {
 				a.printf("%s %s\n", now.Format(time.TimeOnly), change)
 			}
-			err = a.stdout.flush()
+			told, err = s, a.stdout.flush()
 		}
-		if last = s; err != nil || !s.Live {
+		if last = s; err != nil || !s.Live && s.Pending == 0 {
 			return last, err
 		}
+		pause := every
+		if s.Pending > 0 {
+			pause = minInterval
+		}
+		tick.Reset(pause)
 		select {
 		case <-ctx.Done():
 			return last, ctx.Err()

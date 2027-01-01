@@ -55,7 +55,10 @@ func title(s Snapshot) string {
 	if len(s.Profiles) > 0 {
 		text += " on " + strings.Join(s.Profiles, ", ")
 	}
-	if s.Partial {
+	switch {
+	case s.Problem != "":
+		text += " (queued jobs unknown: " + s.Problem + ")"
+	case s.Partial:
 		text += " (queued jobs unknown)"
 	}
 	return text
@@ -108,6 +111,12 @@ func Summary(s Snapshot) string {
 	}
 	if s.Damaged > 0 {
 		parts = append(parts, fmt.Sprintf("%d unreadable leases", s.Damaged))
+	}
+	if s.Unreadable > 0 {
+		parts = append(parts, fmt.Sprintf("%d unreadable leases of unknown waves", s.Unreadable))
+	}
+	if s.Pending > 0 {
+		parts = append(parts, fmt.Sprintf("%d leases not read yet", s.Pending))
 	}
 	if len(parts) == 0 {
 		return "no job yet"

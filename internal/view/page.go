@@ -67,7 +67,7 @@ const pageJS = `"use strict";
   const LIMIT = 100, KEEP = 128 * 1024;
   const at = (id) => document.getElementById(id);
   const say = (id, text) => { if (at(id).textContent !== text) at(id).textContent = text; };
-  let page = 0, chosen = "", next = -1, skew = 0;
+  let page = 0, chosen = "", next = -1, gen = "", skew = 0;
 
   const ask = async (path) => {
     const res = await fetch(path, { headers: { Authorization: "Bearer " + token }, cache: "no-store", credentials: "omit", redirect: "error" });
@@ -131,7 +131,9 @@ const pageJS = `"use strict";
     say("title", "wave " + s.wave + (s.profiles.length ? " on " + s.profiles.join(", ") : ""));
     const parts = Object.entries(s.counts).sort((a, b) => b[1] - a[1]).map(([state, n]) => n + " " + state);
     if (s.damaged) parts.push(s.damaged + " unreadable leases");
-    say("summary", (s.live ? "Running. " : "Ended. ") + s.total + " jobs" + (parts.length ? ": " + parts.join(", ") : "") + (s.partial ? " (queued jobs unknown)" : ""));
+    if (s.unreadable) parts.push(s.unreadable + " unreadable leases of unknown waves");
+    if (s.pending) parts.push(s.pending + " leases not read yet");
+    say("summary", (s.live ? "Running. " : "Ended. ") + s.total + " jobs" + (parts.length ? ": " + parts.join(", ") : "") + (s.partial ? " (queued jobs unknown" + (s.problem ? ": " + s.problem : "") + ")" : ""));
     at("stop").hidden = !s.live;
     say("cancel", "burst cancel --wave " + s.wave);
     const held = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.lease : "";
@@ -155,6 +157,7 @@ const pageJS = `"use strict";
     }
     if (end) log.scrollTop = log.scrollHeight;
     next = c.next;
+    gen = c.gen;
   };
 
   const loop = (work) => {
@@ -187,13 +190,14 @@ const pageJS = `"use strict";
   const tail = loop(async () => {
     const id = chosen;
     if (!id) return;
-    const c = await ask("/api/log?lease=" + id + (next < 0 ? "&tail=65536" : "&from=" + next));
+    const c = await ask("/api/log?lease=" + id + (next < 0 ? "&tail=65536" : "&from=" + next + (gen ? "&gen=" + gen : "")));
     if (id === chosen) write(c);
   });
 
   const pick = (row, name) => {
     chosen = row.lease;
     next = -1;
+    gen = "";
     at("pane").hidden = false;
     say("job", name + " (" + row.lease + ")");
     at("log").textContent = "";

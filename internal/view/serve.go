@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,10 +25,12 @@ const (
 
 	maxRequests = 16
 	maxLogReads = 4
+	markSize    = 16
 	rowsUsual   = 50
 	rowsMost    = 100
 	freshFor    = 500 * time.Millisecond
 	stopLimit   = 2 * time.Second
+	drainLimit  = 500 * time.Millisecond
 )
 
 type Site struct {
@@ -56,9 +60,11 @@ func Serve(ctx context.Context, ln net.Listener, r *Reader, site Site) error {
 	if err != nil {
 		return errors.Join(err, ln.Close())
 	}
+	serving, stop := context.WithCancel(ctx)
+	defer stop()
 	srv := &http.Server{
 		Handler: s, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
-		MaxHeaderBytes: 8 << 10, ErrorLog: log.New(warner(site.Warn), "", 0), BaseContext: func(net.Listener) context.Context { return ctx },
+		MaxHeaderBytes: 8 << 10, ErrorLog: log.New(warner(s.Warn), "", 0), BaseContext: func(net.Listener) context.Context { return serving },
 	}
 	ended := make(chan error, 1)
 	go func() { ended <- srv.Serve(ln) }()
@@ -79,10 +85,25 @@ func Serve(ctx context.Context, ln net.Listener, r *Reader, site Site) error {
 	short, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopLimit)
 	defer cancel()
 	if srv.Shutdown(short) != nil {
+		stop()
 		srv.Close()
+		s.drain(ctx)
 	}
 	<-ended
 	return ctx.Err()
+}
+
+// drain waits for the requests that Close left behind, because Close only cuts their connections.
+func (s *server) drain(ctx context.Context) {
+	short, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainLimit)
+	defer cancel()
+	for range maxRequests {
+		select {
+		case s.busy <- struct{}{}:
+		case <-short.Done():
+			return
+		}
+	}
 }
 
 func newServer(authority string, r *Reader, site Site) (*server, error) {
@@ -93,6 +114,12 @@ func newServer(authority string, r *Reader, site Site) (*server, error) {
 	if site.Token == "" {
 		return nil, errors.New("the page needs a token")
 	}
+	if r == nil {
+		return nil, errors.New("the page needs a reader")
+	}
+	if site.Warn == nil {
+		site.Warn = func(string) {}
+	}
 	// A tunnel or an editor may show the same port under another name of this machine.
 	hosts := [3]string{net.JoinHostPort("127.0.0.1", port), net.JoinHostPort("::1", port), net.JoinHostPort("localhost", port)}
 	return &server{Site: site, r: r, hosts: hosts, busy: make(chan struct{}, maxRequests), logs: make(chan struct{}, maxLogReads), used: make(chan struct{}, 1)}, nil
@@ -100,7 +127,10 @@ func newServer(authority string, r *Reader, site Site) (*server, error) {
 
 type warner func(string)
 
-func (w warner) Write(p []byte) (int, error) { w(string(p)); return len(p), nil }
+func (w warner) Write(p []byte) (int, error) {
+	w(strings.TrimRight(string(p), "\r\n"))
+	return len(p), nil
+}
 
 type route struct {
 	open   bool // without the token, because it is the same for everybody
@@ -190,7 +220,7 @@ func (s *server) snapshot(w http.ResponseWriter, r *http.Request) int {
 	if !ok || !okAt || !okLimit || limit < 1 || limit > rowsMost {
 		return http.StatusBadRequest
 	}
-	snap, err := s.fresh(r.Context())
+	snap, err := s.fresh(r.Context(), Window{int(min(at, math.MaxInt32) * limit), int(limit)})
 	if err != nil {
 		return s.refused(err, http.StatusGone)
 	}
@@ -204,13 +234,13 @@ func (s *server) snapshot(w http.ResponseWriter, r *http.Request) int {
 }
 
 // fresh costs at most two looks at the disk in a second, however many pages are open.
-func (s *server) fresh(ctx context.Context) (Snapshot, error) {
+func (s *server) fresh(ctx context.Context, shown Window) (Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if time.Since(s.taken) < freshFor {
 		return s.latest, nil
 	}
-	snap, err := s.r.Snapshot(ctx, s.Wave, time.Now())
+	snap, err := s.r.Snapshot(ctx, s.Wave, time.Now(), shown)
 	if err == nil {
 		s.latest, s.taken = snap, time.Now()
 	}
@@ -218,10 +248,14 @@ func (s *server) fresh(ctx context.Context) (Snapshot, error) {
 }
 
 func (s *server) log(w http.ResponseWriter, r *http.Request) int {
-	q, ok := query(r.URL.RawQuery, "lease", "from", "tail")
+	q, ok := query(r.URL.RawQuery, "lease", "from", "tail", "gen")
 	from, okFrom := q.number("from", -1)
 	tail, okTail := q.number("tail", MaxChunk)
-	if _, both := q["from"]; !ok || !okFrom || !okTail || both && q["tail"] != "" || tail > MaxChunk || !provider.ValidLease(q["lease"]) {
+	_, both := q["from"]
+	if gen, sent := q["gen"]; sent && (!both || len(gen) != markSize) {
+		return http.StatusBadRequest
+	}
+	if !ok || !okFrom || !okTail || both && q["tail"] != "" || tail > MaxChunk || !provider.ValidLease(q["lease"]) {
 		return http.StatusBadRequest
 	}
 	select {
@@ -230,7 +264,7 @@ func (s *server) log(w http.ResponseWriter, r *http.Request) int {
 	default:
 		return http.StatusTooManyRequests
 	}
-	c, err := s.r.Log(r.Context(), s.Wave, q["lease"], from, tail)
+	c, err := s.r.Log(r.Context(), s.Wave, q["lease"], from, tail, q["gen"])
 	if err != nil {
 		return s.refused(err, http.StatusNotFound)
 	}

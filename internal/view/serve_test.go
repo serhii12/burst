@@ -5,14 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,8 +149,63 @@ func TestOnlyThisMachineAndThisPageGetIn(t *testing.T) {
 			t.Errorf("a token in the query: %d", w.Code)
 		}
 	}
-	if _, err := newServer(origin, nil, Site{}); err == nil {
+	if _, err := newServer(origin, s.r, Site{}); err == nil {
 		t.Error("a page without a token")
+	}
+	if _, err := newServer(origin, nil, Site{Token: token}); err == nil {
+		t.Error("a page without a reader")
+	}
+}
+
+func TestWarningsAreOptionalAndOneLine(t *testing.T) {
+	st := newStage(t, "a")
+	s, err := newServer(origin, NewReader(st.store, scrub), Site{Wave: st.wave, Token: token, Idle: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(st.store.WaveDir(st.wave), "lock")
+	if err := errors.Join(os.Rename(lock, lock+".old"), os.Symlink("lock.old", lock)); err != nil {
+		t.Fatal(err)
+	}
+	if code := ask(s, "GET", "/api/snapshot", nil).Code; code != 500 {
+		t.Errorf("a wave that nobody can read: %d", code)
+	}
+	got := ""
+	log.New(warner(func(text string) { got += "<" + text + ">" }), "", 0).Print("http: a\r\n")
+	if got != "<http: a>" {
+		t.Errorf("%q", got)
+	}
+}
+
+// The handler stays in its read until the server gives up on it, and then needs a moment to return.
+func TestServeOutlivesItsRequests(t *testing.T) {
+	st := newStage(t, "a")
+	st.put(0, lease.Running, nil)
+	r := NewReader(st.store, scrub)
+	var returned atomic.Bool
+	r.get = func(ctx context.Context, _ string) (lease.Lease, error) {
+		<-ctx.Done()
+		time.Sleep(100 * time.Millisecond)
+		returned.Store(true)
+		return lease.Lease{}, ctx.Err()
+	}
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	ended := make(chan error, 1)
+	go func() {
+		ended <- Serve(t.Context(), ln, r, Site{Wave: st.wave, Token: token, Idle: 500 * time.Millisecond})
+	}()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	io.WriteString(c, "GET /api/snapshot HTTP/1.1\r\nHost: "+ln.Addr().String()+"\r\nAuthorization: Bearer "+token+"\r\n\r\n")
+	if err := <-ended; err != nil || !returned.Load() || time.Since(began) > 5*time.Second {
+		t.Errorf("after %s: %v, the handler returned: %v", time.Since(began), err, returned.Load())
 	}
 }
 
@@ -161,7 +219,7 @@ func TestQueriesAreStrict(t *testing.T) {
 	for target, want := range map[string]int{
 		"/api/snapshot?page=1": 200, "/api/snapshot?limit=100": 200, "/api/snapshot?limit=101": 400, "/api/snapshot?limit=0": 400, "/api/snapshot?page=-1": 400, "/api/snapshot?page=01": 400,
 		"/api/snapshot?page=9223372036854775807": 200, "/api/snapshot?page=9223372036854775808": 400, "/api/snapshot?page=1&page=1": 400, "/api/snapshot?x=1": 400, "/api/snapshot?page": 400, "/api/snapshot?page=%zz": 400,
-		id: 200, id + "&tail=65536": 200, id + "&tail=65537": 400, id + "&from=2": 200, id + "&from=99999999999": 200, id + "&from=-1": 400, id + "&from=+1": 400, id + "&from=0x1": 400, id + "&from=1&tail=1": 400, id + "&path=x": 400, id + "&lease=" + l.ID: 400,
+		id: 200, id + "&tail=65536": 200, id + "&tail=65537": 400, id + "&from=2": 200, id + "&from=99999999999": 200, id + "&from=-1": 400, id + "&from=+1": 400, id + "&from=0x1": 400, id + "&from=1&tail=1": 400, id + "&path=x": 400, id + "&lease=" + l.ID: 400, id + "&from=2&gen=0123456789abcdef": 200, id + "&from=2&gen=": 400, id + "&from=2&gen=x": 400, id + "&gen=0123456789abcdef": 400,
 		"/api/log": 400, "/api/log?lease=": 400, "/api/log?lease=../" + l.ID: 400, "/api/log?lease=..%2f" + l.ID: 400, "/api/log?lease=" + l.ID[:20]: 400, "/api/log?lease=" + l.ID + "%00": 400, "/api/log?lease=" + strings.ToUpper(l.ID): 400,
 		"/api/log?lease=" + provider.NewLeaseID(): 404, "/api/log?lease=" + other.ID: 404,
 	} {
@@ -329,6 +387,9 @@ func TestThePageIsPlain(t *testing.T) {
 		if !strings.Contains(pageHTML, ` id="`+id[1]+`"`) {
 			t.Errorf("the script wants #%s", id[1])
 		}
+	}
+	if !strings.Contains(pageJS, `"&gen=" + gen`) || !strings.Contains(pageJS, "gen = c.gen;") || strings.Count(pageJS, `gen = ""`) != 2 {
+		t.Error("the page doesn't send the name of the log back")
 	}
 	strip, first := strings.Index(pageJS, "history.replaceState"), strings.Index(pageJS, "fetch(")
 	if strip < 0 || strip > first || !strings.Contains(pageJS, "location.hash.slice(1)") {

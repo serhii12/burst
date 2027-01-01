@@ -128,6 +128,7 @@ A lease is the local record of one job. `burst status` shows its ID.
 
 - `burst watch` draws a table once a second. In a pipe, or with `--plain`, it prints one line for each change. It exits with `0` when every job has an end, and with `1` when the process of the wave died or the wave was removed.
 - `burst ui` prints one link such as `http://127.0.0.1:PORT/#TOKEN`. Open it in a browser or in the preview of your editor. Only `127.0.0.1` and `::1` are possible. Do not share the link, because its token opens the logs. The page ends with Ctrl-C, or after 30 minutes without a reader.
+- One look reads at most 256 leases, and the rows of an open page come first. In a larger wave some rows can be a few seconds old. A wave counts as ended only after `burst` read all of its leases.
 - Both hide the keys of your config and each line that looks like it holds a token. This check can miss a secret of another form.
 
 ### Describe the jobs

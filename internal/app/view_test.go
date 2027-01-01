@@ -204,6 +204,31 @@ func TestViewersRefuseWrongUse(t *testing.T) {
 	}
 }
 
+func TestWatchReadsALargeWaveBeforeItJudges(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "fake")
+	const many = 300
+	_, l, lock := h.liveWave(make([]string, many)...)
+	l.Phase, l.Cleanup, l.Evidence, l.Outcome = lease.Deleted, lease.CleanupConfirmed, lease.EvidenceProvider, lease.OutcomeOK
+	for i := range many {
+		if l.Index = &i; i > 0 {
+			l.ID = provider.NewLeaseID()
+		}
+		raw, err := json.Marshal(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.MkdirAll(h.store().Path(l.ID), 0o700)
+		if err := os.WriteFile(h.store().Path(l.ID, "lease.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lock.Unlock()
+	if code, out, errs := h.run("watch"); code != 0 || strings.Contains(out, "unplaced") || strings.Contains(out, "not read yet") || !strings.HasSuffix(out, "300 jobs: 300 ok\n") {
+		t.Errorf("%d %.300s%s", code, out, errs)
+	}
+}
+
 func TestViewersObeyTheHostPolicy(t *testing.T) {
 	t.Parallel()
 	h := newHost(t, "fake")
