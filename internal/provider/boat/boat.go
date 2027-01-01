@@ -792,11 +792,11 @@ func (a *Adapter) Create(ctx context.Context, s provider.Spec) (provider.Observa
 		return provider.Observation{}, err
 	}
 	made, fields, err := out.decode("create")
+	if made.ID == "" || a.protects(made.ID) { // first, because a broken reply can name one too
+		return provider.Observation{}, cmp.Or(err, error(&provider.Fault{Provider: name, Op: "create", Err: errors.New("the reply names no new sandbox")}))
+	}
 	if err != nil {
 		return provider.Observation{Ref: provider.Ref{ID: made.ID}}, err
-	}
-	if made.ID == "" || a.protects(made.ID) {
-		return provider.Observation{}, &provider.Fault{Provider: name, Op: "create", Err: errors.New("the reply names no new sandbox")}
 	}
 	obs, err := withoutLogins(a.observe(made, provider.Ref{}), fields)
 	if err == nil && obs.Phase == provider.PhaseReady && a.network() != nil {
@@ -880,6 +880,13 @@ func (a *Adapter) Inspect(ctx context.Context, ref provider.Ref) (provider.Obser
 		if code, why := inherited(seen, obs.Owner, fields); code != "" {
 			return refuse(obs, code, why)
 		}
+	}
+	if err := provider.Named(name, "inspect", ref.ID, seen.ID); err != nil { // no request may follow a wrong ID
+		obs.Phase = provider.PhaseUnknown
+		return obs, err
+	}
+	if a.protects(seen.ID) {
+		return refuse(obs, provider.CodeProtected, "the config protects this sandbox (protected_ids)")
 	}
 	pending, code, err := a.proveNetwork(ctx, "inspect", seen.ID, fields["network"])
 	switch {

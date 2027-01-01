@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -525,6 +526,37 @@ echo "export $T=\"/abC123synthetic+xy=\"" >> a.txt`)
 	}
 	if code, _, errs := h.run("apply", "--force", h.leases()[0].ID); code != 1 || !strings.Contains(errs, "ascii_token") {
 		t.Errorf("apply: exit %d %s", code, errs)
+	}
+}
+
+// TestABrokenReplyThatNamesAProtectedSandbox: the cloud makes a sandbox, but its reply has a bad time and
+// names a protected one. The labels have to lead to the real sandbox.
+func TestABrokenReplyThatNamesAProtectedSandbox(t *testing.T) {
+	t.Parallel()
+	const other = "bx_zzzzzzzz"
+	h := newHost(t, "boat")
+	sim := h.clouds["boat"]
+	h.boatOptions(options("boat"), other)
+	var again atomic.Bool
+	sim.Hook = func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+		if r.Method != "POST" || !strings.HasSuffix(r.URL.Path, "/sandboxes") || again.Swap(true) {
+			return false
+		}
+		req, _ := http.NewRequestWithContext(r.Context(), "POST", sim.URL+"/sandboxes", bytes.NewReader(body))
+		req.Header = r.Header.Clone()
+		if reply, err := sim.Transport.RoundTrip(req); err != nil {
+			t.Error(err)
+		} else {
+			reply.Body.Close()
+		}
+		w.WriteHeader(http.StatusAccepted)
+		io.WriteString(w, `{"ok":true,"type":"sandbox.created","sandbox":{"id":"`+other+`","createdAt":"soon"}}`)
+		return true
+	}
+	code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "echo", "ran")
+	l := h.leases()[0]
+	if l.RemoteID == other || l.RemoteID == "" || l.Phase != lease.Deleted || code == 3 || len(sim.Alive()) != 0 || len(sim.Requests("", other)) != 0 {
+		t.Errorf("exit %d, %+v, alive %v\n%s%s", code, l, sim.Alive(), out, errs)
 	}
 }
 

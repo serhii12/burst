@@ -895,6 +895,67 @@ func TestACreateReplyProvesNoNetworkRules(t *testing.T) {
 	}
 }
 
+// TestABrokenCreateReplyNamesNoProtectedSandbox: the ID of a broken reply helps to delete the new
+// sandbox, but a protected one could never be deleted.
+func TestABrokenCreateReplyNamesNoProtectedSandbox(t *testing.T) {
+	const id = "bx_aaaaaaaa"
+	for _, broken := range []string{`"createdAt":"soon"`, `"createdAt":7`, `"labels":7`, `"state":{}`} {
+		for _, protected := range []bool{false, true} {
+			c := providertest.NewBoat(t)
+			c.Hook = func(w http.ResponseWriter, _ *http.Request, _ []byte) bool {
+				w.WriteHeader(http.StatusAccepted)
+				w.Write([]byte(`{"ok":true,"type":"sandbox.created","sandbox":{"id":"` + id + `",` + broken + `}}`))
+				return true
+			}
+			want := provider.Observation{Ref: provider.Ref{ID: id}}
+			a := adapter(t, c, func(c *Config) {
+				if protected {
+					c.ProtectedIDs, want = []string{id}, provider.Observation{}
+				}
+			})
+			obs, err := a.Create(t.Context(), spec(t, time.Hour))
+			if f := provider.AsFault(err); f == nil || f.Effect != provider.EffectUncertain || f.Code != "bad_reply" || obs != want {
+				t.Errorf("%s, protected %v: %+v %v", broken, protected, obs, err)
+			}
+		}
+	}
+}
+
+// TestAWrongIDGetsNoSecondRequest: a reply about another sandbox must not send burst to that one.
+func TestAWrongIDGetsNoSecondRequest(t *testing.T) {
+	const id, protected = "bx_aaaaaaaa", "bx_zzzzzzzz"
+	for _, template := range []string{"", providertest.Template} {
+		for _, tt := range []struct{ asked, named, code string }{
+			{id, protected, provider.CodeWrongSandbox},
+			{id, "bx_bbbbbbbb", provider.CodeWrongSandbox},
+			{id, "", provider.CodeWrongSandbox},
+			{protected, protected, provider.CodeProtected},
+		} {
+			c := providertest.NewBoat(t)
+			s := spec(t, time.Hour)
+			more, _ := json.Marshal(s.Owner.Expires.Add(ttlMargin))
+			body := boxed(t, s.Owner, "ready", `,"holdsCreatorLogins":false,"wipePendingUntilRestart":false,"variables":[],"archiveAfter":`+string(more)+
+				`,"network":{"mode":"deny","allow":[],"inbound":"open","status":"enforced","updatedAt":null}`)
+			c.Hook = func(w http.ResponseWriter, r *http.Request, _ []byte) bool {
+				if strings.HasSuffix(r.URL.Path, "/network") {
+					rulesReply(w, tt.named, `{"mode":"deny","allow":[],"httpsAllow":[],"inboundAllow":[],"inbound":"open","status":"enforced","updatedAt":null}`)
+				} else {
+					w.Write([]byte(`{"ok":true,"type":"sandbox.info","sandbox":` + strings.Replace(body, id, tt.named, 1) + `}`))
+				}
+				return true
+			}
+			a := adapter(t, c, func(c *Config) { c.ForkOf, c.DenyEgress, c.ProtectedIDs = template, true, []string{protected} })
+			obs, err := a.Inspect(t.Context(), provider.Ref{ID: tt.asked})
+			if f := provider.AsFault(err); f == nil || f.Code != tt.code || obs.Phase != provider.PhaseUnknown || obs.Ref.ID != tt.named {
+				t.Errorf("%+v, template %q: %+v %v", tt, template, obs, err)
+			}
+			if n := len(c.Requests("GET", "/network")); n != 0 || len(c.Requests("", "")) != 1 {
+				t.Errorf("%+v, template %q: %d looks at the network rules of %q", tt, template, n, tt.named)
+			}
+		}
+	}
+}
+
 // TestNoRuleHidesASandboxFromTheList: a reaper must see each sandbox, whatever the cloud says
 // about its isolation.
 func TestNoRuleHidesASandboxFromTheList(t *testing.T) {

@@ -187,6 +187,7 @@ func TestAForkReplyNamesOneNewSandbox(t *testing.T) {
 		"no ID inside":       {202, good + `,"sandbox":{"state":"ready"}`, false},
 		"the template":       {202, strings.Replace(good, "bx_aaaaaaaa", providertest.Template, 1), false},
 		"another template":   {202, strings.Replace(good, "bx_aaaaaaaa", "bx_zzzzzzzz", 1) + `,"sandbox":{"id":"bx_zzzzzzzz","state":"provisioning"}`, false},
+		"and it is broken":   {202, strings.Replace(good, "bx_aaaaaaaa", "bx_zzzzzzzz", 1) + `,"sandbox":{"id":"bx_zzzzzzzz","createdAt":"soon"}`, false},
 		"no ID":              {202, strings.Replace(good, "bx_aaaaaaaa", "", 1), false},
 		"a path as ID":       {202, strings.Replace(good, "bx_aaaaaaaa", "../limits", 1), false},
 		"two IDs":            {202, good + `,"ID":"bx_bbbbbbbb"`, false},
