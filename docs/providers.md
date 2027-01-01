@@ -190,7 +190,7 @@ Not tested live: the sizes `medium` and `large`, and the deletion by E2B itself 
 - `template` is required to run jobs. It takes the ID or the name of a template. A host that only reaps needs none.
 - A sandbox inherits the size of its template, so build one template for each `--size`. A resizable template serves only the size of its build. `burst doctor` checks that the two match.
 - The template needs envd 0.12.0 or newer, the user `user` with the home `/home/user`, `bash` and `/bin/sh`. Build an old template again to get a new envd.
-- At the limit of a guest command, E2B would end only one process. `burst` ends the whole process group, and the command gives exit code `124`. A background process that stays in the group counts as a part of the command.
+- At the limit of a guest command, E2B would end only one process. `burst` ends the whole process group, and the command gives exit code `124`.
 - A `SHELLOPTS` or `BASHOPTS` of the template doesn't reach your job.
 - The network is open by default. `"deny_egress": true` closes it. `"egress"` takes domains, `*.domains`, IPv4 addresses and IPv4 ranges.
 - A domain in `egress` also needs `dns`, one to ten IPv4 resolvers matching what the guest queries (e.g. `8.8.8.8`). E2B opens **all** traffic to these addresses, not only DNS. Without the list it would quietly open `8.8.8.8`, so `burst` refuses that.

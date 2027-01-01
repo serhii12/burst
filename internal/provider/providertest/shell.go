@@ -171,10 +171,11 @@ func (g *ShellGuest) spawn(ctx context.Context, argv []string, limit time.Durati
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
 	if g.killPIDOnly { // the script makes process groups of its own, and only the session still holds them all
 		cmd.SysProcAttr, cmd.Cancel = &syscall.SysProcAttr{Setsid: true}, func() error { return cmd.Process.Kill() }
+		cmd.WaitDelay = limit
 	}
-	cmd.WaitDelay = 2 * time.Second
 	err := g.run(cmd)
 	if ctx.Err() != nil {
 		return provider.ExecResult{}, provider.AsFault(ctx.Err())

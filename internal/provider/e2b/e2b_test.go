@@ -1556,11 +1556,8 @@ func TestExecEndsTheWholeCommand(t *testing.T) {
 		stdout, stderr string
 	}{
 		{"overdue", `trap "" TERM; (trap "" TERM; sleep 3; echo late > "$HOME/late") & echo begun; wait`, time.Second, "1", "6000", 124, "begun\n", ""},
-		{"overdue after its shell", `(sleep 1.4; echo late) & exit 0`, time.Second, "1", "6000", 124, "", ""},
-		{"overdue behind the output", `(sleep 3; echo late > "$HOME/late") & echo begun`, time.Second, "1", "6000", 124, "begun\n", ""},
-		{"overdue without a word", `(sleep 3; echo late > "$HOME/late") >/dev/null 2>&1 & exit 7`, time.Second, "1", "6000", 124, "", ""},
-		{"done after its shell", `(sleep 0.3; echo done) & exit 7`, 5 * time.Second, "5", "10000", 7, "done\n", ""},
 		{"no late marker", `sleep 3; ls "$HOME"`, 5 * time.Second, "5", "10000", 0, "", ""},
+		{"done after its shell", `(sleep 0.3; echo done) & exit 7`, 5 * time.Second, "5", "10000", 7, "done\n", ""},
 		{"its own 124", "exit 124", time.Second, "1", "6000", 124, "", ""},
 		{"a signal", "kill -9 $$", time.Second, "1", "6000", 137, "", ""},
 		{"text", "printf '%s\\n' \"it's \\$1\" '$(x) \\'\necho \"two  words\" >&2\nexit 7", 1100 * time.Millisecond, "2", "7000", 7, "it's $1\n$(x) \\\n", "two  words\n"},
@@ -1587,6 +1584,44 @@ func TestExecEndsTheWholeCommand(t *testing.T) {
 			t.Errorf("%s: envd gets %s ms, want %s", tt.about, got, tt.limit)
 		}
 	}
+}
+
+// TestAShellCanLeaveSomethingBehind: the deadline is for a command whose shell still runs. What the
+// shell leaves behind belongs to the sandbox, and only envd's own limit cuts off its output.
+func TestAShellCanLeaveSomethingBehind(t *testing.T) {
+	exec := func(t *testing.T, script string) (*Adapter, provider.Ref, provider.ExecResult, error) {
+		a := adapter(t, providertest.NewE2B(t), nil)
+		ref, _ := started(t, a)
+		res, err := a.Exec(t.Context(), ref, provider.Command{CallID: "l-1", Script: script, Timeout: time.Second})
+		return a, ref, res, err
+	}
+	t.Run("quiet", func(t *testing.T) {
+		t.Parallel()
+		file := t.TempDir() + "/pid"
+		a, ref, res, err := exec(t, "sh -c 'echo $$ > \"$1\"; exec sleep 20' x '"+file+"' >/dev/null 2>&1 & until [ -s '"+file+"' ]; do sleep 0.01; done; exit 7")
+		if err != nil || !res.Completed || res.Exit != 7 {
+			t.Errorf("%+v %v", res, err)
+		}
+		raw, _ := os.ReadFile(file)
+		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil || syscall.Kill(pid, 0) != nil {
+			t.Fatalf("process %q ended with its shell", raw)
+		}
+		if _, err := a.Delete(t.Context(), ref, "k"); err != nil || syscall.Kill(pid, 0) == nil {
+			t.Errorf("it outlives the sandbox: %v", err)
+		}
+	})
+	t.Run("holds the output for a while", func(t *testing.T) {
+		t.Parallel()
+		if _, _, res, err := exec(t, "(sleep 2.5; echo late) & exit 7"); err != nil || !res.Completed || res.Exit != 7 || string(res.Stdout) != "late\n" {
+			t.Errorf("%+v %v", res, err)
+		}
+	})
+	t.Run("holds the output for too long", func(t *testing.T) {
+		t.Parallel()
+		_, _, _, err := exec(t, "(sleep 9; echo late) & exit 7")
+		want(t, "fault", err, provider.FaultRetryable, provider.EffectUncertain, "timed_out")
+	})
 }
 
 // TestSupervisorIgnoresTheTemplate: a template can set what each Bash reads at its start. That is
