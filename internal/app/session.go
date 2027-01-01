@@ -114,7 +114,6 @@ func (a *app) tellSessions(leases ...lease.Lease) error {
 	return w.Flush()
 }
 
-// delivered waits until stdout has everything, and returns the first thing that it refused.
 func (a *app) delivered() error {
 	lost := a.stdout.flush()
 	a.mu.Lock()
@@ -236,7 +235,6 @@ func (a *app) opened(ctx context.Context, s engine.Session) (int, error) {
 	return engine.ExitOK, nil
 }
 
-// scratch exports into a directory that no viewer and no cancel takes for a wave.
 func (a *app) scratch(ctx context.Context, j jobFlags, rd ready) (engine.Source, func(), error) {
 	repo, err := a.repo(ctx, j.repo)
 	if err != nil {
@@ -433,7 +431,6 @@ func oneSession(s *lease.Store, pool, target string) (lease.Lease, error) {
 	return lease.Lease{}, missing
 }
 
-// close ends each target, and prints one record for each.
 func (a *app) close(ctx context.Context, c config, store *lease.Store, targets []lease.Lease, name string) (int, error) {
 	if len(targets) == 0 {
 		return engine.ExitOK, nil

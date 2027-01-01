@@ -268,7 +268,6 @@ func (c config) reapers(s secrets, agent string, build builder) ([]engine.Profil
 	return out, errors.Join(errs...)
 }
 
-// cleaner only lists and deletes, so it needs no profile.
 func (c config) cleaner(s secrets, name, agent string, build builder) (engine.Profile, error) {
 	key, ok := s.accounts[name]
 	if !ok {

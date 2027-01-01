@@ -75,8 +75,6 @@ func (e *Engine) sessionProfile(name string, ttl time.Duration, sourceBytes int6
 	return profiles[0], nil
 }
 
-// Up returns an open session, or an error after it has tried to delete what it made. Once the handoff
-// is on the disk, the lease is free and keeps its slot.
 func (e *Engine) Up(ctx context.Context, s SessionSpec) Session {
 	draft := lease.Lease{Kind: lease.KindSession, Name: s.Name, Pool: e.pool, Size: s.Size}
 	src := Source{}
@@ -202,7 +200,6 @@ func (r *run) handOver(ctx context.Context) error {
 	return r.halted(ctx) // the stop may have come during the write, and the lease is still ours
 }
 
-// Close deletes the sandbox of a session. With a name, the lease must still have it once it is ours.
 func (e *Engine) Close(ctx context.Context, abort <-chan struct{}, id, name string) (lease.Lease, error) {
 	held, l, err := e.take(ctx, id)
 	if held == nil {

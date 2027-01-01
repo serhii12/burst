@@ -661,6 +661,10 @@ func TestCloseTouchesNothingInDoubt(t *testing.T) {
 		"the config guards it": {func(l *lab, f *providertest.Fake, ls lease.Lease) {
 			l.restart(profile("one", provider.Protect(f, []string{ls.RemoteID})))
 		}, 0, true},
+		"the config guards one with a region": {func(l *lab, f *providertest.Fake, ls lease.Lease) {
+			l.rewrite(ls.ID, func(ls *lease.Lease) { ls.RemoteID = "fra/vm_1" })
+			l.restart(profile("one", provider.Protect(f, []string{"fra/vm_1"})))
+		}, 0, true},
 		"no key for its cloud": {func(l *lab, _ *providertest.Fake, _ lease.Lease) {
 			l.restart(profile("one", providertest.NewFake("b")))
 		}, 0, false},
@@ -678,7 +682,7 @@ func TestCloseTouchesNothingInDoubt(t *testing.T) {
 				if err == nil || !got.Debt() || f.Calls("delete") != tt.deletes || errors.Is(err, errForeign) != tt.foreign || (len(l.log("alert")) == 1) != tt.foreign {
 					t.Errorf("%v, %d deletes, %+v, alerts %v", err, f.Calls("delete"), got, l.log("alert"))
 				}
-				if name == "the config guards it" && f.Calls("inspect")+f.Calls("list") != calls {
+				if strings.HasPrefix(name, "the config guards") && f.Calls("inspect")+f.Calls("list") != calls {
 					t.Error("the cloud was asked about a protected sandbox")
 				}
 			})

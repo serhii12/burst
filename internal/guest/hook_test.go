@@ -17,7 +17,6 @@ import (
 	"github.com/serhii12/burst/internal/provider/providertest"
 )
 
-// hooked sends a hook into a probed guest. Every reply of the guest ends up in seen.
 func hooked(t *testing.T, vm *providertest.ShellGuest, h Hook) (g *Guest, run func() error, seen *strings.Builder) {
 	t.Helper()
 	if _, err := exec.LookPath("timeout"); err != nil {

@@ -334,7 +334,6 @@ func null(s string) any {
 
 func stamp(t time.Time) string { return t.Format(time.RFC3339) }
 
-// ends is when a cloud stops a sandbox by itself, or "" if the request didn't ask for that.
 func (vm *simVM) ends(field string) string {
 	secs, _ := vm.body[field].(float64)
 	if secs == 0 {

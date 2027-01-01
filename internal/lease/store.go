@@ -197,7 +197,6 @@ func (s *Store) nameFree(l Lease) error {
 	return nil
 }
 
-// slotHealth tells a slot that a worker gives back from one that its user keeps, and from a debt.
 func (s *Store) slotHealth(a *Account, now time.Time) (held, managed, stuck bool) {
 	for id := range a.Live {
 		l, err := s.Get(id)
@@ -383,8 +382,8 @@ func (h *Held) Reported() error {
 	return h.commit(next, true)
 }
 
-// After a disk error a new phase or an opened session is taken back, but facts stay in memory: a remote ID that can't be
-// written must still reach the delete.
+// After a disk error a new phase or a handoff is taken back, but facts stay in memory: a remote ID
+// that can't be written must still reach the delete.
 func (h *Held) commit(next Lease, durable bool) error {
 	old := h.l
 	h.l = next

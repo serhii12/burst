@@ -2670,7 +2670,7 @@ func TestDocsMatchTheBinary(t *testing.T) {
 			t.Errorf("%s: %s", name, f)
 		}
 	}
-	if checked, findings := checkUsage(usage, g); checked < 16 || len(findings) != 0 {
+	if checked, findings := checkUsage(usage, g); checked < 19 || len(findings) != 0 {
 		t.Errorf("the help: %d commands checked, %v", checked, findings)
 	}
 	for _, f := range checkSkill([]byte(read("skills/burst/SKILL.md")), "burst") {

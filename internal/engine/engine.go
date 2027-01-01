@@ -227,7 +227,6 @@ func (r Result) Debt() bool {
 	return r.Lease.ID != "" && r.Lease.Debt() || errors.Is(r.Err, errStuck)
 }
 
-// Occupied reports that only open sessions keep the job from a slot.
 func (r Result) Occupied() bool { return errors.Is(r.Err, errOccupied) && !r.Debt() }
 
 func (r Result) failed() bool {
