@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,6 +53,10 @@ func (e *Engine) Wave(ctx context.Context, w WaveSpec) ([]Result, error) {
 	if w.RetryAfterStart && profiles[0].posture() != provider.PostureStrict {
 		return nil, errPaysTwice
 	}
+	// The list only helps a viewer, so a wave goes on without it.
+	if err := e.store.PostJobs(rosterOf(w, profiles)); err != nil {
+		e.emit("warning", lease.Lease{}, "no viewer can show the queued jobs: %v", err)
+	}
 	e.ask(ctx, slices.DeleteFunc(slices.Clone(profiles), e.gate.checked))
 	results := make([]Result, len(w.Tasks))
 	queue := make(chan ticket, len(w.Tasks)) // room for all, so a retry never blocks
@@ -89,10 +94,22 @@ func (e *Engine) Wave(ctx context.Context, w WaveSpec) ([]Result, error) {
 	return results, nil
 }
 
+func rosterOf(w WaveSpec, profiles []Profile) lease.Roster {
+	r := lease.Roster{Wave: w.Source.Wave, Parallel: min(max(w.Parallel, 1), len(w.Tasks)), Posture: profiles[0].posture()}
+	for _, p := range profiles {
+		r.Profiles = append(r.Profiles, p.Name)
+	}
+	for i, t := range w.Tasks {
+		name := strings.Join(strings.Fields(Printable(t.Name)), " ")
+		r.Jobs = append(r.Jobs, lease.Job{Index: i, Name: name, TimeoutNS: int64(t.Job.Timeout)})
+	}
+	return r
+}
+
 func (e *Engine) attempt(ctx context.Context, w WaveSpec, profiles []Profile, t ticket, turns slots) Result {
 	task := w.Tasks[t.index]
 	draft := lease.Lease{
-		Wave: w.Source.Wave, Name: task.Name, Pool: e.pool, Repo: w.Source.Repo,
+		Wave: w.Source.Wave, Name: task.Name, Index: &t.index, Pool: e.pool, Repo: w.Source.Repo,
 		NoPatch: task.NoPatch, NeedPatch: task.NeedPatch, AllowBinary: task.AllowBinary, Reports: task.Reports,
 		MaxReport: task.MaxReport, Size: w.Size, TimeoutNS: int64(task.Job.Timeout),
 	}
