@@ -18,8 +18,9 @@ import (
 const undoLimit = 5 * time.Second
 
 type Store struct {
-	dir  string
-	disk fsx.Disk
+	dir    string
+	disk   fsx.Disk
+	listed listing
 }
 
 func Open(dir string) (*Store, error) { return OpenOn(fsx.Disk{}, dir) }
@@ -43,8 +44,14 @@ func (s *Store) Path(id string, elem ...string) string {
 
 func (s *Store) WaveDir(wave string) string { return filepath.Join(s.dir, "waves", wave) }
 
-// The lock keeps Prune away until no more leases will join.
+// The lock keeps Prune away until no more leases will join. Until it is taken, the lock of the store
+// does that.
 func (s *Store) NewWave(ctx context.Context, wave string) (*fsx.FileLock, error) {
+	guard, err := s.disk.Lock(ctx, filepath.Join(s.dir, "store.lock"))
+	if err != nil {
+		return nil, fmt.Errorf("new wave: %w", err)
+	}
+	defer guard.Unlock()
 	if err := s.disk.AddDir(s.WaveDir(wave)); err != nil {
 		return nil, fmt.Errorf("new wave: %w", err)
 	}
