@@ -65,7 +65,7 @@ You need Go 1.27 or newer, Node and a config from `burst init`.
 - Keep `--ttl` at `55m` or less on Hobby. `burst doctor` cannot read the plan, so a longer TTL fails at the first create.
 - A sandbox has the size of its template. Build one template for each `--size` that you use.
 - Your own template needs `bash`, `/bin/sh` and Git.
-- A job that runs over `--timeout` shows the exit code `124`, or `137` when it ignores TERM and has to be killed five seconds later. `burst` itself then exits with `1`, as for each failed job.
+- A job that runs over `--timeout` shows the exit code `124`, or `137` if the template has GNU `timeout` and the job ignores TERM until it is killed five seconds later. `burst` itself then exits with `1`, as for each failed job.
 - A domain in `egress` needs `dns`. List the IPv4 resolvers that the sandbox queries, such as `8.8.8.8`. E2B opens all traffic to these addresses.
 - The network is open without `egress`. Set `"deny_egress": true` to close it.
 - Keys have no scopes, so a Mode B key can create sandboxes too.
