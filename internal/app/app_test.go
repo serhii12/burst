@@ -494,6 +494,40 @@ func TestNoOutputNamesThePortToken(t *testing.T) {
 	}
 }
 
+// TestNoFormOfThePortTokenGetsOut: two assignments in one word go through the log, and a base64 value that
+// starts with a slash through the patch.
+func TestNoFormOfThePortTokenGetsOut(t *testing.T) {
+	t.Parallel()
+	h := newHost(t, "boat")
+	code, out, errs := h.run("run", "--repo", h.repo, "--size", "s", "--", "bash", "-c", `T=ASCII_TOKEN; v=synthetic_value
+printf '%s\n' "$T=old;$T=\"$v\"" "$T=old&&$T='$v'" "$T=old|$T=$v" "$T=\"old\";$T=$v" "$T=old && $T=\"$v\" | $T=$v"
+echo "export $T=\"/abC123synthetic+xy=\"" >> a.txt`)
+	if len(h.leases()) != 1 {
+		t.Fatalf("exit %d\n%s%s", code, out, errs)
+	}
+	want := strings.ReplaceAll(`@[redacted];@"[redacted]"
+@[redacted]&&@'[redacted]'
+@[redacted]|@[redacted]
+@"[redacted]";@[redacted]
+@[redacted] && @"[redacted]" | @[redacted]
+`, "@", "ASCII_TOKEN=")
+	log, err := os.ReadFile(h.store().Path(h.leases()[0].ID, "out.log"))
+	if err != nil || string(log) != want {
+		t.Errorf("log %q %v", log, err)
+	}
+	for line := range strings.Lines(want) {
+		if !strings.Contains(out, line) {
+			t.Errorf("the output has no %q\n%s", line, out)
+		}
+	}
+	if code != 1 || strings.Contains(out+errs, "synthetic") || strings.Contains(out+errs, "=old") {
+		t.Errorf("exit %d\n%s%s", code, out, errs)
+	}
+	if code, _, errs := h.run("apply", "--force", h.leases()[0].ID); code != 1 || !strings.Contains(errs, "ascii_token") {
+		t.Errorf("apply: exit %d %s", code, errs)
+	}
+}
+
 // TestAForkThatNamesAnotherTemplate: the cloud makes a fork, but its reply names a sandbox that the
 // config protects. Nobody could ever delete that one, so the labels have to lead to the real fork.
 func TestAForkThatNamesAnotherTemplate(t *testing.T) {

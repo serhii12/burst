@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	rulesetVersion = "4"
+	rulesetVersion = "5"
 	ownKeyRule     = "own_provider_key"
 	windowSize     = 1 << 20
 	minOverlap     = 256

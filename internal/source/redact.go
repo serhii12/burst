@@ -3,6 +3,7 @@ package source
 import (
 	"bytes"
 	"slices"
+	"strings"
 )
 
 const (
@@ -24,6 +25,7 @@ type Redactor struct {
 	state   redactState
 	quote   byte
 	escaped bool
+	named   int // how much of the name the value ends with
 	seen    bool
 	held    []byte // a tail that may be the start of the name
 }
@@ -46,7 +48,7 @@ func (r *Redactor) Push(b []byte) []byte {
 		}
 		at += len(portToken)
 		out, in = append(out, in[:at]...), in[at:]
-		r.state, r.quote, r.escaped, r.seen = beforeValue, 0, false, true
+		r.state, r.quote, r.escaped, r.named, r.seen = beforeValue, 0, false, 0, true
 	}
 	return out
 }
@@ -64,14 +66,15 @@ func (r *Redactor) Untouched() bool { return !r.seen && len(r.held) == 0 }
 // step returns what to write for c, and 0 if c belongs to the next state.
 func (r *Redactor) step(c byte) (said string, used int) {
 	end := c == '\n' || c == '\r' || c == 0
-	if r.quote == 0 && !r.escaped {
-		end = end || c == ' ' || c == '\t' || c == '\v' || c == '\f'
+	opens := r.state == beforeValue && r.quote == 0 && (c == '$' || c == '\\' || c == '(' || c == '<')
+	if r.quote == 0 && !r.escaped && !opens {
+		end = end || separator(c)
 	}
 	switch {
 	case end:
 		r.state = inText
 		return "", 0
-	case r.state == beforeValue && r.quote == 0 && (c == '$' || c == '\\'):
+	case opens:
 		return string(c), 1
 	case r.state == beforeValue && r.quote == 0 && quoteByte(c):
 		r.quote = c
@@ -83,11 +86,27 @@ func (r *Redactor) step(c byte) (said string, used int) {
 		r.escaped = false
 	case c == '\\':
 		r.escaped = true
+	case r.quote == 0 && quoteByte(c) && r.named == len(portToken):
+		r.quote = c // a=1,b="2" is one word, and this quote opens a value
 	case c == r.quote || r.quote == 0 && quoteByte(c):
 		r.state = inText
 		return "", 0
 	}
+	r.track(c)
 	return "", 1
+}
+
+// The first letter of the name comes only once in it, so no other start gets lost.
+func (r *Redactor) track(c byte) {
+	switch {
+	case r.named == len(portToken) && (c == '$' || c == '\\'):
+	case r.named < len(portToken) && c == portToken[r.named]:
+		r.named++
+	case c == portToken[0]:
+		r.named = 1
+	default:
+		r.named = 0
+	}
 }
 
 func begun(text []byte) int {
@@ -99,6 +118,8 @@ func begun(text []byte) int {
 	return 0
 }
 
+func separator(c byte) bool { return strings.IndexByte(" \t\v\f;&|<>()", c) >= 0 }
+
 func quoteByte(c byte) bool { return c == '"' || c == '\'' || c == '`' }
 
 // A reference such as $ASCII_TOKEN, or code that only builds the text, gives no token away.
@@ -106,9 +127,22 @@ func assigned(rest []byte) bool {
 	if len(rest) > 1 && (rest[0] == '\\' || rest[0] == '$') && quoteByte(rest[1]) {
 		rest = rest[1:]
 	}
-	quoted := len(rest) > 0 && quoteByte(rest[0])
-	if quoted {
+	if len(rest) > 1 && quoteByte(rest[0]) && rest[1] == '+' {
+		return closed(rest[2:], rest[0])
+	}
+	if len(rest) > 0 && quoteByte(rest[0]) {
 		rest = rest[1:]
 	}
-	return len(rest) > 0 && (wordByte(rest[0]) || rest[0] == '-' || !quoted && (rest[0] == '+' || rest[0] == '/'))
+	return len(rest) > 0 && (wordByte(rest[0]) || strings.IndexByte("-+/=", rest[0]) >= 0)
+}
+
+// After a quote, a plus can also join two texts in code. Only a value has its second quote in the same word.
+func closed(rest []byte, quote byte) bool {
+	rest = rest[:min(len(rest), minOverlap/2)]
+	for i, c := range rest {
+		if c == quote || c <= ' ' {
+			return c == quote && i > 0
+		}
+	}
+	return len(rest) == minOverlap/2
 }

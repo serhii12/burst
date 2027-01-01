@@ -1193,6 +1193,31 @@ func TestThePortTokenStaysInTheSandbox(t *testing.T) {
 	}
 }
 
+// TestEachFormOfThePortTokenStaysInTheSandbox: two assignments can share a word, and base64 can start with
+// any of its letters.
+func TestEachFormOfThePortTokenStaysInTheSandbox(t *testing.T) {
+	for _, value := range []string{`"/abC123synthetic+xy="`, `'+abC123synthetic/xy='`, `/abC123synthetic+xy=`} {
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+			f := shellFake(t)
+			l := newDiskLab(t, profile("one", f))
+			l.realSource()
+			l.engine.patchDir = filepath.Join(t.TempDir(), "patches")
+			ls := l.wave(t.Context(), 0, func(w *WaveSpec) {
+				w.Tasks = []Task{task(strings.ReplaceAll("cat >> a.txt <<'E'\n@"+value+"\nE\ncat <<'E'\n@old;@"+value+"\nE", "@", "ASCII_TOKEN="))} // burst has to export this file
+			})[0].Lease
+			log, _ := os.ReadFile(l.store.Path(ls.ID, "out.log"))
+			if text := string(log); strings.Contains(text, "synthetic") || strings.Contains(text, "old") || strings.Count(text, "[redacted]") != 2 {
+				t.Errorf("log %q", text)
+			}
+			v, err := patch.LoadVerdict(t.Context(), l.store.Path(ls.ID, "verdict.json"))
+			if raw := fmt.Sprintf("%+v", v); ls.Outcome != lease.OutcomePatchRejected || ls.Verdict != patch.Reject || err != nil || !strings.Contains(raw, "secret:ascii_token") || strings.Contains(raw, "synthetic") {
+				t.Errorf("%+v %v %v", ls, v, err)
+			}
+		})
+	}
+}
+
 // TestABrokenReviewHidesNoToken: the placeholder of the proxy counts like a key, and the verdict needs
 // no review that works.
 func TestABrokenReviewHidesNoToken(t *testing.T) {

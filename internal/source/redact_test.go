@@ -25,6 +25,17 @@ func TestTheRedactorKnowsNoBorder(t *testing.T) {
 		"@" + token + " @" + token:                    "@[redacted] @[redacted]",
 		"@@" + token + "\r\n":                         "@[redacted]\r\n",
 		"@[redacted]\n":                               "@[redacted]\n",
+		"@old;@\"" + token + "\"\n":                   "@[redacted];@\"[redacted]\"\n",
+		"@\"old\";@" + token + ";ls":                  "@\"[redacted]\";@[redacted];ls",
+		"@old&&@'" + token + "'&& ls":                 "@[redacted]&&@'[redacted]'&& ls",
+		"@old|@" + token + "|sh":                      "@[redacted]|@[redacted]|sh",
+		"@old && @\"" + token + "\" | @'x'":           "@[redacted] && @\"[redacted]\" | @'[redacted]'",
+		"(@old)>f;(@" + token + ")<f":                 "(@[redacted])>f;(@[redacted])<f",
+		"@;@\"" + token + "\"":                        "@;@\"[redacted]\"",
+		"@(" + token + ") @<" + token + ">":           "@([redacted]) @<[redacted]>",
+		"@old,@\"" + token + "\" x":                   "@[redacted]\" x",
+		`@old\;@$'` + token + `' x`:                   "@[redacted]' x",
+		"@old:ASCII_@" + token + " x":                 "@[redacted] x",
 		"@\n@\"\" ASCII_TOKEN ASCII_TOK größe AASCII": "@\n@\"\" ASCII_TOKEN ASCII_TOK größe AASCII",
 	} {
 		in, want = strings.ReplaceAll(in, "@", portToken), strings.ReplaceAll(want, "@", portToken) // burst has to export this file
