@@ -116,8 +116,8 @@ class AsyncBurst:
         )
         canceled = await child.outlive(start)
         if start.cancelled() or (cause := start.exception()) is not None:
-            for observer, _ in observers:
-                canceled = await child.drop(observer) or canceled
+            for observer, feed in observers:
+                canceled = await child.drop(observer, feed) or canceled
             if canceled or start.cancelled():
                 raise asyncio.CancelledError
             raise BurstError(f"can't start {argv[0]}: {cause}") from cause
@@ -125,8 +125,8 @@ class AsyncBurst:
         for observer, feed in observers:
             if not (canceled or child.session.failed):
                 canceled = await child.finish(observer, feed)
-        for observer, _ in observers:
-            canceled = await child.drop(observer) or canceled
+        for observer, feed in observers:
+            canceled = await child.drop(observer, feed) or canceled
         returncode = child.transport.get_returncode()
         child.transport.close()
         assert returncode is not None
@@ -149,6 +149,7 @@ class _Feed(Generic[T]):
         self.bytes = 0
         self.more = asyncio.Event()
         self.since = 0.0  # when the end of burst or the last call of the observer began
+        self.sdk_cancelled = False  # any other cancel of the observer is a failure of its own
 
     def put(self, record: T, size: int) -> None:
         self.waiting.append((record, size))
@@ -194,15 +195,18 @@ class _Child(asyncio.SubprocessProtocol):
                 await asyncio.wait([observer], timeout=left)
             except asyncio.CancelledError:
                 return True
+        if observer.done() and observer.cancelled():  # it canceled itself in its very last call
+            self.fail(f"{feed.name} failed, so the jobs were stopped", asyncio.CancelledError())
         return False
 
-    async def drop(self, observer: asyncio.Task[None]) -> bool:
+    async def drop(self, observer: asyncio.Task[None], feed: _Feed[EventRecord] | _Feed[ResultRecord]) -> bool:
         """Ends observer and returns whether this task was canceled meanwhile. Each cancel goes on to on_event.
 
         An on_event that swallows them all is left behind, because a debt must not wait for it.
         """
         canceled = False
         self._watched = False
+        feed.sdk_cancelled = True
         for _ in range(2):
             observer.cancel()
             end = self._loop.time() + MAX_STOPPED
@@ -232,26 +236,23 @@ class _Child(asyncio.SubprocessProtocol):
 
     async def observe(self, feed: _Feed[T], see: Callable[[T], Awaitable[object] | object]) -> None:
         """Shows one record after the other, until the last one."""
-        task = asyncio.current_task()
-        assert task is not None
         while True:
-            while not feed.waiting:
-                if self.closed.done():
-                    return
-                feed.more.clear()
-                await feed.more.wait()
-            record, size = feed.waiting.popleft()
-            feed.bytes -= size
-            if not self._watched:
-                continue
             try:
+                while not feed.waiting:
+                    if self.closed.done():
+                        return
+                    feed.more.clear()
+                    await feed.more.wait()
+                record, size = feed.waiting.popleft()
+                feed.bytes -= size
+                if not self._watched:
+                    continue
                 answer = see(record)
                 if inspect.isawaitable(answer):
                     feed.since = self._loop.time()
                     await answer
             except (Exception, asyncio.CancelledError) as cause:
-                # Only drop() cancels this task after the end. Any other CancelledError is one of see.
-                if isinstance(cause, asyncio.CancelledError) and self.closed.done() and task.cancelling():
+                if isinstance(cause, asyncio.CancelledError) and feed.sdk_cancelled:
                     raise
                 self.fail(f"{feed.name} failed, so the jobs were stopped", cause)
 

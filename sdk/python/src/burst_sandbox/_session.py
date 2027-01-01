@@ -135,9 +135,8 @@ class Session:
             self.fail("burst printed something that is no record", cause)
         return told
 
-    def end(self, returncode: int) -> Ended:
-        """Judges the end of burst. A return code below 0 is a signal, as in package subprocess."""
-        self.seen.arrange()
+    def judge(self, returncode: int) -> None:
+        """Fails on a bad end of burst. A return code below 0 is a signal, as in package subprocess."""
         exit = self._exit(returncode)
         if not self._broken and self._lines.rest > 0:
             self.fail("the last record of burst was cut")
@@ -147,6 +146,12 @@ class Session:
             self.fail(wrong)
         elif returncode >= 0 and not self.seen.explains(exit):
             self.fail(f"burst ended with {exit} and never said why")
+
+    def end(self, returncode: int) -> Ended:
+        """Returns what burst said, or raises the first failure."""
+        self.judge(returncode)
+        self.seen.arrange()
+        exit = self._exit(returncode)
         if exit is None or self._failure is not None:
             message, cause = self._failure or ("burst ended without an exit code", None)
             raise self._error(message, exit) from cause

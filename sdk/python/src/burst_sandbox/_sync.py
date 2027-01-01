@@ -33,6 +33,8 @@ from ._session import (
 
 OnEvent = Callable[[EventRecord], object]
 OnResult = Callable[[ResultRecord], object]
+#: A signal stays one in the inbox, because one that comes too late for burst is for the caller.
+_Inbox = SimpleQueue[Happening | signal.Signals]
 _CHUNK: Final = 64 * 1024
 
 
@@ -42,7 +44,7 @@ class Stop:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._said: Happening | None = None
-        self._calls: list[SimpleQueue[Happening]] = []
+        self._calls: list[_Inbox] = []
 
     def stop(self) -> None:
         """Stops the jobs, collects what they have, and deletes their sandboxes. The call ends with exit code 130."""
@@ -59,7 +61,7 @@ class Stop:
                 inbox.put(what)
 
     @contextmanager
-    def _heard_by(self, inbox: SimpleQueue[Happening]) -> Iterator[bool]:
+    def _heard_by(self, inbox: _Inbox) -> Iterator[bool]:
         """Yields whether somebody has stopped already. Then nothing may start."""
         with self._lock:
             early = self._said is not None
@@ -104,8 +106,9 @@ class Burst:
 
         on_result sees the result of each job as soon as that job has ended and its sandbox is
         settled, while the others still run. It runs in a thread of its own, one result after the
-        other, so a slow one holds up no event. The call waits for the last one, unless it was
-        stopped. When it raises, the jobs are stopped.
+        other, so a slow one holds up no event. The call waits for the last one. After a stop, a
+        failure, or an end that may leave a sandbox behind, it waits for one second at most. When
+        on_result raises, the jobs are stopped.
         """
         return self._call(_argv.wave(jobs, shards, command, options), on_event, stop, on_result).many()
 
@@ -134,7 +137,7 @@ class Burst:
         return self._call(_argv.doctor(options)).doctor()
 
     def _call(self, call: Invocation, on_event: OnEvent | None = None, stop: Stop | None = None, on_result: OnResult | None = None) -> Ended:
-        inbox: SimpleQueue[Happening] = SimpleQueue()
+        inbox: _Inbox = SimpleQueue()
         session = Session(call)
         with (stop or Stop())._heard_by(inbox) as early:
             if early:
@@ -145,10 +148,10 @@ class Burst:
 
 
 @contextmanager
-def _signals(inbox: SimpleQueue[Happening] | None) -> Iterator[Callable[[], None]]:
-    """Turns signals into happenings. Only the main thread may do that, and only it gets signals.
+def _signals(inbox: _Inbox | None) -> Iterator[Callable[[], None]]:
+    """Puts signals into the inbox. Only the main thread may do that, and only it gets signals.
 
-    It yields what ends that early: without a burst nobody reads the inbox.
+    It yields what ends that early, for a signal that the caller has to handle.
     """
     before: dict[signal.Signals, Any] = {}
     if inbox is not None and threading.current_thread() is threading.main_thread():
@@ -157,7 +160,7 @@ def _signals(inbox: SimpleQueue[Happening] | None) -> Iterator[Callable[[], None
             # None: code outside of Python owns it. SIG_IGN: this is a background job of a shell.
             if old not in (None, signal.SIG_IGN):
                 # put() of a SimpleQueue is safe in a handler, whatever it has interrupted.
-                signal.signal(sig, lambda *_: inbox.put("interrupt"))
+                signal.signal(sig, lambda got, _: inbox.put(signal.Signals(got)))
                 before[sig] = old
 
     def restore() -> None:
@@ -177,7 +180,7 @@ class _Child:
     one runs on_result, and one owns the lifecycle and sends the signals. The caller runs on_event.
     """
 
-    def __init__(self, session: Session, inbox: SimpleQueue[Happening], argv: list[str], cwd: str | os.PathLike[str] | None, stdin: bytes | None, on_event: OnEvent | None, on_result: OnResult | None) -> None:
+    def __init__(self, session: Session, inbox: _Inbox, argv: list[str], cwd: str | os.PathLike[str] | None, stdin: bytes | None, on_event: OnEvent | None, on_result: OnResult | None) -> None:
         self._session = session
         self._inbox = inbox
         self._on_event = on_event
@@ -188,6 +191,7 @@ class _Child:
         self._watching = on_event is not None
         self._stopped = False  # somebody asked burst to stop
         self._over = False  # the call ends now, so nothing may call on_result any more
+        self._late: signal.Signals | None = None  # came while only on_result still ran
         self._popen: subprocess.Popen[bytes] | None = None
         self._decided = threading.Event()  # whether there is a burst
         work: dict[str, Callable[[subprocess.Popen[bytes]], None]] = {"stderr": self._read_stderr, "stdout": self._read_stdout, "steer": self._steer}
@@ -223,7 +227,8 @@ class _Child:
     def wait(self, restore: Callable[[], None]) -> Ended:
         """Runs on_event for each event, up to the end of burst, whatever is raised meanwhile.
 
-        After that it calls restore, so a Ctrl-C ends the wait for on_result like any other wait.
+        A signal after that ends the wait for on_result. It goes on to the handler of the caller,
+        unless a sandbox may still exist: that handler could end this process before anybody knows.
         """
         interrupt: BaseException | None = None
         while True:
@@ -243,29 +248,44 @@ class _Child:
                 self._watching = False
                 interrupt = cause
                 self._inbox.put("interrupt")
+        assert self._popen is not None
         try:
-            restore()
             for name, thread in self._threads.items():
                 if name != "result":
                     thread.join()
-            self._finish()
-        except BaseException as cause:  # a Ctrl-C that gives up on on_result, after the end of burst
+            self._session.judge(self._popen.returncode)  # before the wait, which is short after a failure
+            self._finish(self._session.owed(self._popen.returncode) is not None, restore)
+        except BaseException as cause:  # a Ctrl-C without a handler that gives up on on_result
             interrupt = interrupt or cause
         self._over = True
-        assert self._popen is not None
+        owed = self._session.owed(self._popen.returncode)
+        if self._late is not None and interrupt is None:
+            if owed is None:
+                signal.raise_signal(self._late)
+            else:
+                interrupt = KeyboardInterrupt(self._late.name)
         if interrupt is not None:
-            raise self._session.owed(self._popen.returncode) or interrupt from interrupt
+            raise owed or interrupt from interrupt
         return self._session.end(self._popen.returncode)
 
-    def _finish(self) -> None:
-        """Waits for the last on_result. After a stop or a failure it has only MAX_STOPPED seconds."""
+    def _finish(self, owes: bool, restore: Callable[[], None]) -> None:
+        """Waits for the last on_result. After a stop, a failure or with a debt it has only MAX_STOPPED seconds."""
         thread = self._threads.get("result")
         if thread is None:
             return
         # The steering has ended, so this is the only reader. "wake" is the end of on_result.
-        while not (self._stopped or self._session.failed) and (what := self._inbox.get()) != "wake":
-            self._stopped = what in ("stop", "interrupt", "abort")
+        while not (owes or self._stopped or self._session.failed) and (what := self._inbox.get()) != "wake":
+            self._heed(what)
         thread.join(MAX_STOPPED)
+        if not owes:
+            restore()  # before the last look, so that no signal gets lost between the two
+        while not self._inbox.empty():
+            self._heed(self._inbox.get())
+
+    def _heed(self, what: Happening | signal.Signals) -> None:
+        self._stopped = self._stopped or what != "wake"
+        if isinstance(what, signal.Signals):
+            self._late = what
 
     def _read_stdout(self, popen: subprocess.Popen[bytes]) -> None:
         assert popen.stdout is not None
@@ -321,7 +341,7 @@ class _Child:
                 what = self._inbox.get(timeout=None if wake is None else max(wake - time.monotonic(), 0))
             except Empty:
                 what, wake = "wake", None
-            state, action = step(state, time.monotonic(), what)
+            state, action = step(state, time.monotonic(), "interrupt" if isinstance(what, signal.Signals) else what)
             if action.signal:
                 popen.send_signal(signal.SIGTERM)
             if action.wake_in is not None:
