@@ -140,7 +140,7 @@ umask 077
 no() { printf 'H0 %s\n' "$1"; exit 0; }
 cd "$W" 2>/dev/null || no no_work_dir
 [ -f job.sh ] && [ ! -L job.sh ] && [ ! -L job.env ] || no no_hook
-command -v timeout >/dev/null 2>&1 || no no_timeout
+timeout -k 1 5 true >/dev/null 2>&1 || no no_timeout
 mkdir hook.once 2>/dev/null || no ran_before
 chmod 600 job.sh 2>/dev/null || no setup
 [ ! -f job.env ] || chmod 600 job.env 2>/dev/null || no setup

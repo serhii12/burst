@@ -66,6 +66,12 @@ func (g *Guest) RunHook(ctx context.Context, limit time.Duration) error {
 	if !validWork(g.work) {
 		return provider.Reject(provider.FaultTerminal, "", "exec", "hook: no work directory")
 	}
+	if g.user != "" && !plain(g.user, "._-") {
+		return provider.Reject(provider.FaultTerminal, "", "exec", "hook: the name of the user is not valid")
+	}
+	if limit < time.Second || limit > MaxHookTimeout {
+		return provider.Reject(provider.FaultTerminal, "", "exec", "hook: the timeout must be 1s to %s", MaxHookTimeout)
+	}
 	seconds := strconv.FormatInt(int64((limit+time.Second-1)/time.Second), 10)
 	body := prelude("hook-body", vars{"W": g.work, "U": g.user, "LAUNCH": hookLaunch, "LIMIT": seconds}) + hookBody
 	res, err := g.exec(ctx, prelude("hook", vars{"W": g.work, "U": g.user, "BODY": body})+hookScript, limit+hookMargin)
@@ -89,7 +95,7 @@ func (g *Guest) RunHook(ctx context.Context, limit time.Duration) error {
 	case reply == "H0 timed_out":
 		return said(HookTimedOut, "the hook took longer than %s", limit)
 	case reply == "H0 no_timeout":
-		return said(HookRefused, "the sandbox has no timeout command")
+		return said(HookRefused, "the sandbox has no timeout command that takes -k")
 	case reply == "H0 no_work_dir", reply == "H0 no_hook", reply == "H0 setup":
 		return said(HookRefused, "the sandbox can't take the hook")
 	}

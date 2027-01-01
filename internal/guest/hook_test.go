@@ -155,6 +155,56 @@ func TestAHookIsNotForRoot(t *testing.T) {
 	}
 }
 
+// TestAHookNeedsAWholeTimeout: one without -k would kill nothing, and its own exit code would pass for the one
+// of the hook.
+func TestAHookNeedsAWholeTimeout(t *testing.T) {
+	bin := t.TempDir()
+	stub := "#!/bin/sh\n[ \"$1\" != -k ] || { echo 'unrecognized option: k' >&2; exit 1; }\nshift; exec \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "timeout"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vm := providertest.NewShellGuest(t)
+	vm.Bin = bin
+	g, run, seen := hooked(t, vm, Hook{Command: "echo ran > ran", Timeout: 20 * time.Second})
+	if err := run(); code(err) != HookRefused || seen.String() != "H0 no_timeout\n<nil>" || (&rig{vm: vm, Guest: g}).read("ran") != "" {
+		t.Errorf("%v, the guest said %q", err, seen)
+	}
+}
+
+// TestAHookChecksWhatGoesIntoItsScript: the limit and the user become words of a shell command.
+func TestAHookChecksWhatGoesIntoItsScript(t *testing.T) {
+	for name, tt := range map[string]struct {
+		work, user string
+		limit      time.Duration
+		ok         bool
+	}{
+		"good":               {"/w", "user", 45 * time.Second, true},
+		"no user":            {"/w", "", time.Second, true},
+		"a dotted user":      {"/w", "a.b_c-d1", MaxHookTimeout, true},
+		"no directory":       {"", "user", 45 * time.Second, false},
+		"no limit":           {"/w", "user", 0, false},
+		"a negative limit":   {"/w", "user", -time.Second, false},
+		"a short limit":      {"/w", "user", time.Second - 1, false},
+		"a long limit":       {"/w", "user", MaxHookTimeout + 1, false},
+		"a command as user":  {"/w", "user;id", 45 * time.Second, false},
+		"a substitution":     {"/w", "$(id)", 45 * time.Second, false},
+		"a path as user":     {"/w", "user/..", 45 * time.Second, false},
+		"a space":            {"/w", "a b", 45 * time.Second, false},
+		"a flag as user":     {"/w", "-c", 45 * time.Second, false},
+		"a user of 2 lines":  {"/w", "user\nid", 45 * time.Second, false},
+		"a directory and id": {"/w;id", "user", 45 * time.Second, false},
+	} {
+		calls := 0
+		g := New(func(context.Context, string, time.Duration) (provider.ExecResult, error) {
+			calls++
+			return provider.ExecResult{Completed: true, Stdout: []byte("H1 ok\n")}, nil
+		}, tt.work, tt.user)
+		if err := g.RunHook(t.Context(), tt.limit); (err == nil) != tt.ok || (calls == 1) != tt.ok {
+			t.Errorf("%s: %v after %d calls", name, err, calls)
+		}
+	}
+}
+
 func TestAHookHasLimits(t *testing.T) {
 	good := Hook{Command: strings.Repeat("x", MaxHook), Env: []EnvVar{{"BURST_HOOK_A", ""}}, Timeout: MaxHookTimeout}
 	if err := good.Validate(); err != nil {
