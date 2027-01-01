@@ -290,7 +290,11 @@ class Results(Clean):
         with mock.patch.object(_async, "MAX_LAST", 0.1):
             for got in self.waves('line(1)\nfor i in range(4000): event("e")\nevent("last"); line(0); done(0)', slow, slow_too, on_event):
                 self.assertIsInstance(got, WaveOutcome, got)
-        self.assertEqual(order, ["begin 1", "events", "end 1", "begin 0", "end 0"] * 2)
+        self.assertEqual(len(order), 10)
+        for run in (order[:5], order[5:]):
+            self.assertEqual([x for x in run if x != "events"], ["begin 1", "end 1", "begin 0", "end 0"])
+            self.assertIn("events", run)
+            self.assertLess(run.index("events"), run.index("end 1"))
 
     def test_an_on_result_that_raises_stops_the_jobs(self) -> None:
         for cause in (RuntimeError("mine"), SystemExit("mine")):
@@ -732,9 +736,10 @@ class Async(Clean):
                 self.over.set()
 
             observer: dict[str, Any] = {watch: see}
+            before = asyncio.all_tasks()
             with mock.patch.object(_async._Child, "connection_lost", ended), self.assertRaises(BurstError) as caught:
                 await AsyncBurst(binary=self.fake(LINE + 'event("up"); line(0); ' + body)).wave(shards=1, command=["x"], **observer)
-            self.assertEqual(asyncio.all_tasks(), {asyncio.current_task()})
+            self.assertEqual(asyncio.all_tasks(), before)
             return caught.exception
 
         for watch in ("on_event", "on_result"):

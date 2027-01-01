@@ -1095,8 +1095,8 @@ func TestACancelWinsOverAFreeSlot(t *testing.T) {
 			got := make(chan error)
 			go func() { got <- r.turn(ctx, free) }()
 			synctest.Wait()
-			<-free
 			cancel()
+			<-free
 			if err := <-got; err == nil || len(free) != 0 {
 				t.Fatalf("took a slot together with the cancel: %v, %d taken", err, len(free))
 			}
