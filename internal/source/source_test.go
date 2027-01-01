@@ -342,6 +342,7 @@ func TestSecretsStopTheExport(t *testing.T) {
 		{"heaven project", "a.txt", "hprj_" + strings.Repeat("a1_B", 10), "heaven_key", 1},
 		{"boxd key", "a.txt", "key: bxd_" + strings.Repeat("Ab", 16), "boxd_key", 1}, // a real one may have no digit
 		{"boxd token", "a.txt", "\nbxdm_" + strings.Repeat("Ab", 16), "boxd_token", 2},
+		{"daytona", "a.txt", "\n\nDAYTONA_API_KEY=dtn_" + strings.Repeat("a1", 10), "daytona_key", 3},
 		{"own key in text", "a.txt", "provider-key-0123456789", ownKeyRule, 1},
 		{"own key in a binary", "a.bin", "\x00\x01provider-key-0123456789\x00", ownKeyRule, 1},
 	}
@@ -379,6 +380,7 @@ func TestScannerIsPrecise(t *testing.T) {
 		"integrity sha512-" + strings.Repeat("AKIAabc123+/", 20), "box_sizing: border_box_model_with_a_long_name", "boat_nameoftheverylongvariablewithoutdigits",
 		"ghp_short", "xAKIAABCDEFGH12345678", "AKIAABCDEFGH123456789", "-----BEGIN CERTIFICATE-----", "npm_config_registry_and_other_long_variable_names_here", "sk_live_",
 		"-----BEGIN PUBLIC KEY-----\nPRIVATE KEY-----", "bxd_" + strings.Repeat("a", 31), "abxd_" + strings.Repeat("a", 40), "bxd_a_long_name_with_many_words_in_it", "bxdx_" + strings.Repeat("a", 40),
+		"dtn_" + strings.Repeat("a1", 9) + "a", "dtn_" + strings.Repeat("a", 40), "dtn_" + strings.Repeat("1", 40), "xdtn_" + strings.Repeat("a1", 20), "dtn-" + strings.Repeat("a1", 20), "dtn_sandbox_key_1_of_a_long_name_2", "DTN_" + strings.Repeat("a1", 20),
 	} {
 		if n, _ := s.scan("f", strings.NewReader(clean)); n != 0 {
 			t.Errorf("false positive in %q: %v", clean, s.found)
@@ -390,9 +392,9 @@ func TestScannerIsPrecise(t *testing.T) {
 func TestScannerAcrossWindows(t *testing.T) {
 	key := strings.Repeat("k", 600) + "END" // longer than the default overlap
 	s := newScanner([]fsx.Secret{fsx.NewSecret(key)}, nil)
-	token, boxd := "ghp_"+strings.Repeat("Ab1", 12), "bxdm_"+strings.Repeat("Ab", 16)
+	token, boxd, daytona := "ghp_"+strings.Repeat("Ab1", 12), "bxdm_"+strings.Repeat("Ab", 16), "dtn_"+strings.Repeat("a1", 10)
 	for _, at := range []int{0, windowSize - 300, windowSize - 20, windowSize - 1, windowSize, windowSize + 1, windowSize + 590, 2*windowSize - 7} {
-		for _, secret := range []string{token, boxd, key} {
+		for _, secret := range []string{token, boxd, daytona, key} {
 			s.found = nil
 			data := strings.Repeat("\n", at) + secret + strings.Repeat("\n", 100)
 			for _, r := range []io.Reader{strings.NewReader(data), iotest.HalfReader(strings.NewReader(data))} {
@@ -433,23 +435,27 @@ func TestCacheDiesWithAKeyRotation(t *testing.T) {
 	}
 }
 
-// TestCacheDiesWithTheRuleset: an older burst has called this file clean, because it didn't
-// know each form of the token of a Boat sandbox.
+// TestCacheDiesWithTheRuleset: an older burst has called each of these files clean, because it didn't
+// know this form of a token yet.
 func TestCacheDiesWithTheRuleset(t *testing.T) {
-	r := newRepo(t)
-	r.write("a.txt", portToken+`"/abC123synthetic+xy="`+"\n")
-	r.commit()
-	o := options(t, r)
-	o.CacheDir = filepath.Join(t.TempDir(), "scan")
-	old := loadCache(t.Context(), o.CacheDir, newScanner(nil, nil))
-	old.salt = []byte("4||")
-	old.add(r.git("rev-parse", "HEAD:a.txt"))
-	old.save(t.Context())
-	if info, err := os.Stat(filepath.Join(o.CacheDir, "clean.bin")); err != nil || info.Size() != 32 {
-		t.Fatalf("no old cache: %v", err)
-	}
-	if _, err := Export(t.Context(), o); err == nil {
-		t.Error("the old cache hides a key")
+	for version, text := range map[string]string{"4": portToken + `"/abC123synthetic+xy="`, "7": "dtn_" + strings.Repeat("a1", 16)} {
+		t.Run(version, func(t *testing.T) {
+			r := newRepo(t)
+			r.write("a.txt", text+"\n")
+			r.commit()
+			o := options(t, r)
+			o.CacheDir = filepath.Join(t.TempDir(), "scan")
+			old := loadCache(t.Context(), o.CacheDir, newScanner(nil, nil))
+			old.salt = []byte(version + "||")
+			old.add(r.git("rev-parse", "HEAD:a.txt"))
+			old.save(t.Context())
+			if info, err := os.Stat(filepath.Join(o.CacheDir, "clean.bin")); err != nil || info.Size() != 32 {
+				t.Fatalf("no old cache: %v", err)
+			}
+			if _, err := Export(t.Context(), o); err == nil {
+				t.Error("the old cache hides a key")
+			}
+		})
 	}
 }
 
