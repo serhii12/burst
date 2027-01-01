@@ -176,6 +176,10 @@ func TestAVersionHasOneKind(t *testing.T) {
 		`"version":1,"Account":{"provider":"fake","account_id":"b"}`:                                         damaged,
 		`"version":1,"later":{"a":[{"b":1},{"b":1}]}`:                                                        KindJob,
 		`"version":1,"later":{"a":[{"b":1,"B":1}]}`:                                                          damaged,
+		`"version":1,"later":{"\u0390":1,"\u1fd3":2}`:                                                        damaged,
+		`"version":1,"later":{"\ufb05":1,"\ufb06":2}`:                                                        damaged,
+		`"version":1,"later":{"Key":1,"kEY":2}`:                                                              damaged,
+		`"version":1,"later":{"\u0390":1,"\u03b9":2}`:                                                        KindJob,
 		`"version":1,"later":` + strings.Repeat("[", 5000) + strings.Repeat("]", 5000):                       damaged,
 	} {
 		s, id := openMem(t), provider.NewLeaseID()

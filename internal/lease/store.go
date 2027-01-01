@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/serhii12/burst/internal/fsx"
 	"github.com/serhii12/burst/internal/provider"
@@ -290,6 +291,17 @@ func (d *Damaged) Unwrap() error { return d.Err }
 
 const maxNesting = 64
 
+// Two names fold to the same text exactly when strings.EqualFold holds for them.
+func fold(name string) string {
+	return strings.Map(func(r rune) rune {
+		least := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			least = min(least, next)
+		}
+		return least
+	}, name)
+}
+
 // Package json ignores the case of a name and takes the last of two without a word.
 func unambiguous(dec *json.Decoder, depth int) error {
 	tok, err := dec.Token()
@@ -311,7 +323,7 @@ func unambiguous(dec *json.Decoder, depth int) error {
 				return err
 			}
 			name, _ := key.(string)
-			name = strings.ToLower(strings.ToUpper(name)) // both, for the long s and the sign for Kelvin
+			name = fold(name)
 			if _, twice := names[name]; twice {
 				return errors.New("an object has the same name twice")
 			}
@@ -380,6 +392,17 @@ func (s *Store) RequestCancel(id string) error {
 
 func (s *Store) CancelRequested(id string) bool {
 	return s.disk.Exists(s.Path(id, "cancel"))
+}
+
+// A live holder owns lease.json, so a look at its sandbox has a file of its own.
+func (s *Store) MarkLooked(id string, at time.Time) error {
+	return s.disk.WriteAtomic(s.Path(id, "looked"), []byte(at.UTC().Format(time.RFC3339Nano)+"\n"), 0o600, false)
+}
+
+func (s *Store) LookedAt(id string) time.Time {
+	raw, _ := s.disk.ReadFile(s.Path(id, "looked"))
+	at, _ := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(raw)))
+	return at // without a readable file it is zero, so the sandbox only gets its turn sooner
 }
 
 func (h *Held) Lease() Lease { return h.l }

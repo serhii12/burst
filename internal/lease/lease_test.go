@@ -1,6 +1,7 @@
 package lease
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -407,6 +408,59 @@ func TestPruneKeepsTheLockAndSkipsStrayFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.dir, "waves", "notes")); err != nil {
 		t.Error("prune removed a file that isn't a wave")
+	}
+}
+
+func TestALookLeavesTheLeaseAlone(t *testing.T) {
+	s := open(t)
+	h := reserve(t, s)
+	id, file := h.Lease().ID, s.Path(h.Lease().ID, "looked")
+	before, _ := os.ReadFile(s.Path(id, "lease.json"))
+	if at := s.LookedAt(id); !at.IsZero() {
+		t.Errorf("nobody has looked, but %s", at)
+	}
+	now := time.Now()
+	if err := s.MarkLooked(id, now); err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(s.Dir())
+	if err != nil || !other.LookedAt(id).Equal(now) {
+		t.Errorf("another process reads %s, want %s: %v", other.LookedAt(id), now, err)
+	}
+	info, err := os.Stat(file)
+	after, _ := os.ReadFile(s.Path(id, "lease.json"))
+	if err != nil || info.Mode().Perm() != 0o600 || !bytes.Equal(before, after) {
+		t.Errorf("%v %v, lease.json changed: %v", info, err, !bytes.Equal(before, after))
+	}
+	if ls, err := s.List(); len(ls) != 1 || err != nil {
+		t.Errorf("%v %v", ls, err)
+	}
+	if ids, err := s.Index(t.Context()); len(ids) != 1 || err != nil {
+		t.Errorf("%v %v", ids, err)
+	}
+	if open, err := s.Receipts(); len(open) != 0 || err != nil {
+		t.Errorf("%v %v", open, err)
+	}
+	os.WriteFile(file, []byte("{"), 0o600)
+	if at := s.LookedAt(id); !at.IsZero() {
+		t.Errorf("a damaged file says %s", at)
+	}
+	if err := errors.Join(h.Apply(NothingCreated{}), h.Release(t.Context())); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Prune(t.Context(), 0); n.Leases != 1 || err != nil || s.disk.Exists(s.Path(id)) {
+		t.Errorf("%+v %v", n, err)
+	}
+	if err := s.MarkLooked(id, now); err == nil || s.disk.Exists(s.Path(id)) {
+		t.Errorf("a late look brings the lease back: %v", err)
+	}
+
+	lost := provider.NewLeaseID()
+	if err := errors.Join(s.disk.AddDir(s.Path(lost)), s.MarkLooked(lost, now), os.Chtimes(s.Path(lost), now, now.Add(-2*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Prune(t.Context(), 0); err != nil || s.disk.Exists(s.Path(lost)) {
+		t.Errorf("a directory with nothing but a look stays: %v", err)
 	}
 }
 
