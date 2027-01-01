@@ -20,7 +20,7 @@ A normal `burst` does not contain these three. Their guides show the build comma
 | Provider | Status | Build | Native delete | Template required? | Setup guide |
 |---|---|---|---|---|---|
 | boxd | Verified live 2026-12-31 | `-tags experimental_adapters` | Yes, in any state | No | [boxd.md](boxd.md) |
-| E2B | Simulated (public E2B docs, commit `3b5bddd7`) | `-tags experimental_adapters` | Yes, at the deadline | Yes. Build your own | [e2b.md](e2b.md) |
+| E2B | Verified live 2027-01-01 | `-tags experimental_adapters` | Yes, at the deadline | Yes. Build one for each size | [e2b.md](e2b.md) |
 | Daytona | Simulated (OpenAPI `2.0.0-alpha.6`, pinned 2027-01-01) | `-tags experimental_adapters` | Yes, at the deadline | Yes. Build an image with Git | [daytona.md](daytona.md) |
 
 "Native delete" means that the provider deletes the sandbox at the deadline without `burst`. Run the [reaper](../../README.md#clean-up-with-the-reaper) for every provider. It is required when this column says "No".

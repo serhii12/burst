@@ -4,7 +4,7 @@ Run `burst` jobs on E2B with a template that you build. The Hobby plan ends each
 
 | | |
 |---|---|
-| Status | Simulated (public E2B docs, commit `3b5bddd7`). Nobody has run it on a real account yet |
+| Status | Verified live 2027-01-01 with `-tags experimental_adapters` and the template `burst-base` of step 3, not with a stock image. See [status.md](../status.md) |
 | Build | Experimental. A normal `burst` answers `provider "e2b" is unknown` |
 | At the deadline | E2B deletes the sandbox |
 | Longest TTL | `55m` on Hobby. `burst` accepts up to `23h50m` |
@@ -57,13 +57,15 @@ You need Go 1.27 or newer, Node and a config from `burst init`.
 
    ```bash
    burst doctor
-   burst run --ttl 55m --no-patch -- uname -a
+   burst run --no-patch -- echo "Hello from E2B"
    ```
 
 ## Limits
 
 - Keep `--ttl` at `55m` or less on Hobby. `burst doctor` cannot read the plan, so a longer TTL fails at the first create.
-- A template has one fixed size. Build one template for each size that you use.
+- A sandbox has the size of its template. Build one template for each `--size` that you use.
+- Your own template needs `bash`, `/bin/sh` and Git.
+- A command that runs longer than its limit gives exit code `124`.
 - A domain in `egress` needs `dns`. List the IPv4 resolvers that the sandbox queries, such as `8.8.8.8`. E2B opens all traffic to these addresses.
 - The network is open without `egress`. Set `"deny_egress": true` to close it.
 - Keys have no scopes, so a Mode B key can create sandboxes too.

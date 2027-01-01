@@ -15,7 +15,7 @@
   <a href="https://scorecard.dev/viewer/?uri=github.com/serhii12/burst"><img src="https://api.scorecard.dev/projects/github.com/serhii12/burst/badge" alt="OpenSSF Scorecard"></a>
 </p>
 
-Boat and boxd passed live tests on real accounts on 2026-12-31. The other providers are tested with simulators only. See [docs/status.md](docs/status.md).
+Boat, Heaven, boxd and E2B passed live tests on real accounts on 2026-12-31 or 2027-01-01. The other providers are tested with simulators only. See [docs/status.md](docs/status.md).
 
 **Contents:** [What it is](#what-it-is) · [What you get](#what-you-get) · [Quick start](#quick-start) · [Providers](#providers) · [Use](#use) · [Open a session](#open-a-session) · [Use from TypeScript or Python](#use-from-typescript-or-python) · [Review a patch](#review-a-patch) · [Clean up with the reaper](#clean-up-with-the-reaper) · [Update and verify](#update-and-verify) · [Guides](#guides) · [Layout](#layout) · [Live checks](#live-checks-make-live) · [Contributing, security and license](#contributing-security-and-license)
 
@@ -99,7 +99,7 @@ go install github.com/serhii12/burst/cmd/burst@latest
 | InstaBox | Simulated | Yes | Yes | [Set up InstaBox](docs/providers/instabox.md) |
 | Agent37 | Simulated | No | No | [Set up Agent37](docs/providers/agent37.md) |
 | boxd (experimental build) | Verified live 2026-12-31 | Yes | No | [Set up boxd](docs/providers/boxd.md) |
-| E2B (experimental build) | Simulated | Yes | Yes | [Set up E2B](docs/providers/e2b.md) |
+| E2B (experimental build) | Verified live 2027-01-01 | Yes | Yes | [Set up E2B](docs/providers/e2b.md) |
 
 "Native delete" means that the provider deletes the sandbox at the deadline without `burst`. To allow only these providers, set `"policy": { "require_native_delete": true }` in the config.
 
